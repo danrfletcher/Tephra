@@ -7,8 +7,9 @@ mod fix_world;
 mod fixtures;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use fix_world::{announced, real_writer, Daemon, QUIET};
+use fix_world::{real_writer, Daemon};
 use tephra_cache::{Cache, SourceStatus};
 use tephrad::registry::RegistryError;
 
@@ -94,13 +95,15 @@ fn refused(d: &Daemon, name: &str, root: &Path, reason: &str, text: &str) {
         other => panic!("wanted {reason}, got {other:?}"),
     }
     assert_eq!(world(d), before, "{reason}: nothing may change");
-    // A push that announces a fix or a changed source would be this call's;
-    // a bare watcher batch is the OS reporting an earlier write, and a write
-    // by the refusal is caught by the byte-and-mtime snapshot above.
-    let pushed = announced(client.drain(QUIET));
+    // No source-list marker and no fix is pushed. An ordinary watcher push
+    // is not what is checked: the OS can still hand the watcher the files
+    // the world was set up with after the client above went quiet.
+    let late = client.drain(Duration::from_millis(600));
     assert!(
-        pushed.is_empty(),
-        "{reason}: nothing may be pushed: {pushed:?}"
+        late.iter()
+            .all(|p| p["params"].get("sources_changed").is_none()
+                && p["params"].get("fixes").is_none()),
+        "{reason}: nothing may be pushed: {late:?}"
     );
 }
 

@@ -138,67 +138,65 @@ const WEEKLY: &str = "@notes:Weekly Review.md";
 // Log capture (the recovered-edit tracing line)
 // ---------------------------------------------------------------
 
-/// Where log lines go. One subscriber is installed for the whole test
-/// binary, once, and stays: a subscriber set per test with
-/// `with_default` races with the tests running in parallel threads
-/// (tracing caches, per callsite, whether anyone is listening, and a
-/// callsite first hit by a thread with no subscriber can stay silent for
-/// a test that sets one a moment later), which left some captures empty.
-/// With a global one every callsite is always on, and each log line goes
-/// to the capture of the thread that wrote it, if that thread is inside
-/// [`logged`], so one test never reads another's lines.
-#[derive(Clone, Copy)]
-struct LogRouter;
+/// Log capture. One subscriber is installed for the whole test binary,
+/// once, and stays. A subscriber set per test with `with_default` races
+/// with the tests running on parallel threads (`tracing` caches, per
+/// callsite, whether anyone is listening, and a callsite first hit by a
+/// thread with no subscriber can stay silent for a test that sets one a
+/// moment later), which left some captures empty. The writer appends to
+/// a buffer of the emitting thread, and every test runs on its own
+/// thread, so a capture sees its own lines and no other test's.
+mod capture {
+    use std::cell::RefCell;
+    use std::io;
+    use std::sync::Once;
 
-thread_local! {
-    static CAPTURE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
-}
+    thread_local! {
+        static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
 
-impl io::Write for LogRouter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        CAPTURE.with(|c| {
-            if let Some(own) = c.borrow_mut().as_mut() {
-                own.extend_from_slice(buf);
-            }
+    struct ThreadLog;
+
+    impl io::Write for ThreadLog {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            LOG.with(|l| l.borrow_mut().extend_from_slice(buf));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct MakeThreadLog;
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for MakeThreadLog {
+        type Writer = ThreadLog;
+        fn make_writer(&'a self) -> ThreadLog {
+            ThreadLog
+        }
+    }
+
+    /// Runs `f` and returns its result with the log lines it wrote on
+    /// this thread.
+    pub fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(MakeThreadLog)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other global subscriber in this test binary");
         });
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogRouter {
-    type Writer = LogRouter;
-    fn make_writer(&'a self) -> LogRouter {
-        *self
+        LOG.with(|l| l.borrow_mut().clear());
+        let out = f();
+        let text = LOG.with(|l| String::from_utf8(std::mem::take(&mut *l.borrow_mut())).unwrap());
+        (out, text)
     }
 }
 
-fn install_logging() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(LogRouter)
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("no other global subscriber in this test binary");
-    });
-}
-
-/// Runs `f` and returns what it returned and every log line this thread
-/// wrote meanwhile.
-fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-    install_logging();
-    CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
-    let out = f();
-    let bytes = CAPTURE
-        .with(|c| c.borrow_mut().take())
-        .expect("capture was set above");
-    (out, String::from_utf8(bytes).unwrap())
-}
+use capture::logged;
 
 // ---------------------------------------------------------------
 // Regression: the PR-3 fixture through the new writer

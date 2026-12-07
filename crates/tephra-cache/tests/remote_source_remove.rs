@@ -11,8 +11,9 @@ use tephra_cache::{Cache, CloneState, UnsentWork, REMOTE_SOURCE_TABLES, REMOTE_T
 
 /// Tables that have a `source` column and are not the remote's: the link
 /// fixes (`pending_fixes`, `promoted_roots`) are the vault's history and
-/// stay when a source goes.
-const NOT_REMOTE: [&str; 2] = ["pending_fixes", "promoted_roots"];
+/// stay when a source goes, and `held_renames` holds the files a local
+/// watcher saw vanish (a remote source has no watcher).
+const NOT_REMOTE: [&str; 3] = ["pending_fixes", "promoted_roots", "held_renames"];
 
 fn seed_remote(cache: &Cache, name: &str, kind: &str) {
     cache

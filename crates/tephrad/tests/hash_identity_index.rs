@@ -291,31 +291,27 @@ fn the_real_watcher_refreshes_the_hash_of_only_the_file_that_changed() {
     let (a0, b0) = (read("a.md"), read("b.md"));
     assert!(a0.hash.is_some() && a0.inode.is_some() && a0.device.is_some());
 
-    // An event the OS watcher drops under load is not delivered again, so
-    // the edit is made again (new text each time) until the cache shows the
-    // new hash of a.md: the wait is on the change itself, not on whichever
-    // event comes first.
-    let mut refreshed = false;
-    for round in 1..=4 {
-        fixture.write(
-            "a.md",
-            &format!("edited by the watcher test, take {round}\n"),
-        );
-        refreshed = wait_until(Duration::from_secs(5), || read("a.md").hash != a0.hash);
-        if refreshed {
-            break;
-        }
-    }
-    assert!(refreshed, "the watcher never refreshed a.md after the edit");
+    fixture.write("a.md", "edited by the watcher test\n");
+    // Wait for the edit to be indexed, not for the first event: the OS can
+    // hand the watcher the files written to set the source up as a batch
+    // of its own after it started, and that batch re-indexes both files
+    // before the edit's batch comes.
+    let fired = wait_until(Duration::from_secs(10), || {
+        while events.try_recv().is_ok() {}
+        read("a.md").hash != a0.hash
+    });
+    assert!(fired, "the edit was never indexed");
 
     let (a1, b1) = (read("a.md"), read("b.md"));
-    assert_ne!(a1.hash, a0.hash);
     assert!(a1.hash.is_some());
     assert_eq!((a1.inode, a1.device), (a0.inode, a0.device));
-    // b.md is the same file with the same content, mtime and identity. Its
-    // row id is a surrogate key that a late batch for an unchanged file can
-    // still replace, so the comparison leaves it out.
-    assert_eq!(UnitRow { id: b0.id, ..b1 }, b0);
+    // b.md was not written: its row says the same of the file. (A batch
+    // for the setup writes may have indexed it again under a new row id,
+    // which is not a change to the file.)
+    assert_eq!(
+        (b1.hash, b1.mtime, b1.size, b1.inode, b1.device),
+        (b0.hash, b0.mtime, b0.size, b0.inode, b0.device)
+    );
     registry.unregister("notes").unwrap();
 }
 

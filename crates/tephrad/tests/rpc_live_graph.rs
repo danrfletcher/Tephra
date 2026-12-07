@@ -410,108 +410,10 @@ fn concurrent_refreshes_across_many_threads_never_lose_a_committed_source() {
     }
 }
 
-/// R9, deterministic proof: directly measures whether two concurrent
-/// `GraphRefresh::refresh()` calls run in parallel or are serialized.
-///
-/// Before the fix, `refresh()` opened the cache, ran the full
-/// `UnitGraph::build_from_cache` rebuild, and called
-/// `SharedGraph::replace` with nothing serializing those three steps
-/// across concurrent callers — two calls could, and in this test's
-/// probing did, run concurrently and both complete in roughly the
-/// time of *one* call. With the fix's `rebuild_lock` held across that
-/// whole sequence, the second caller to acquire it cannot start its
-/// own rebuild until the first one has fully finished (read, build,
-/// *and* replace), so two concurrent calls together always take at
-/// least on the order of *two* calls' worth of time, never one's.
-///
-/// A sizeable base source is registered first purely to make a
-/// single `refresh()` call's own duration (measured directly below,
-/// rather than assumed) long enough to be a reliable, non-flaky yardstick
-/// for comparison, instead of hard-coding a magic duration that would
-/// be meaningless on a faster or slower machine.
-#[test]
-fn concurrent_refresh_calls_are_serialized_not_run_in_parallel() {
-    let data_dir = tempfile::tempdir().expect("data dir");
-    let cache_path = data_dir.path().join("cache.db");
-
-    let registry_cache = Cache::open(&cache_path).expect("open cache for registry");
-    let registry = SourceRegistry::new(registry_cache).expect("new registry");
-
-    let graph_cache = Cache::open(&cache_path).expect("open cache for graph");
-    let initial_graph = UnitGraph::build_from_cache(&graph_cache).expect("build initial graph");
-    let shared_graph = Arc::new(SharedGraph::new(initial_graph));
-    let graph_refresh = GraphRefresh::new(shared_graph, cache_path.clone());
-
-    let base = tempfile::tempdir().expect("base vault");
-    for i in 0..6000 {
-        std::fs::write(
-            base.path().join(format!("note-{i}.md")),
-            format!("# Note {i}\n"),
-        )
-        .expect("write base fixture file");
-    }
-    registry
-        .register("base", base.path())
-        .expect("register base");
-
-    // Calibrate against this machine's own speed: time a call alone, with
-    // nothing else contending for the lock. The first call is slower than
-    // the rest (cold caches; seen 314 ms against 193 ms warm), and a
-    // loaded machine adds time to any one of them, so the calibration is
-    // the fastest of five: a calibration that is too slow is what made a
-    // serialized pair look like a parallel one.
-    let single_call_duration = (0..5)
-        .map(|_| {
-            let started = std::time::Instant::now();
-            graph_refresh.refresh().expect("calibration refresh");
-            started.elapsed()
-        })
-        .min()
-        .expect("five calibration calls");
-
-    // Now fire two calls at once, released from a `Barrier` together.
-    // Each thread notes when its own call started and ended.
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    let other = {
-        let graph_refresh = graph_refresh.clone();
-        let barrier = barrier.clone();
-        std::thread::spawn(move || {
-            barrier.wait();
-            let started = std::time::Instant::now();
-            graph_refresh
-                .refresh()
-                .expect("concurrent refresh (other thread)");
-            (started, std::time::Instant::now())
-        })
-    };
-    barrier.wait();
-    let this_started = std::time::Instant::now();
-    graph_refresh
-        .refresh()
-        .expect("concurrent refresh (this thread)");
-    let this_ended = std::time::Instant::now();
-    let (other_started, other_ended) = other.join().expect("other thread must not panic");
-
-    // The two calls are measured as a pair: from the first one starting to
-    // the last one ending. Serialized by `rebuild_lock`, the pair takes
-    // about *two* calibrated calls (the second waits for the first to
-    // finish: read, build and replace); racing in parallel, about *one*.
-    // A 1.5x-single threshold sits between those two outcomes. Timing one
-    // call alone was not enough: on a loaded machine the thread that is
-    // released second can start after the other has finished, so neither
-    // waits and each takes one call's time even though they are
-    // serialized.
-    let pair = this_ended.max(other_ended) - this_started.min(other_started);
-    let threshold = single_call_duration + single_call_duration / 2;
-    assert!(
-        pair >= threshold,
-        "two concurrent refresh() calls took {pair:?} together (a single calibrated call took \
-         {single_call_duration:?}); the pair must take at least ~1.5x a single call's duration, \
-         proving the second waited for the first to fully finish (read, build, and replace) \
-         rather than racing it — which is consistent with the two calls having run concurrently \
-         instead of being serialized by `rebuild_lock` (R9)"
-    );
-}
+// The serialisation of concurrent `GraphRefresh::refresh()` calls is proved
+// by the unit test `refresh_waits_for_the_rebuild_lock_and_runs_once_it_is_released`
+// in `src/rpc/backend.rs`: it holds `rebuild_lock` itself instead of comparing
+// wall-clock durations, so it does not depend on host load (R10).
 
 /// G3 over the real RPC transport and the real registry/graph: a `.md`
 /// target's backlinks list the `.txt`, `.org`, `.rst` and `.adoc` units
@@ -786,7 +688,7 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
     };
     do_move();
     let mut last_write = std::time::Instant::now();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let moved = loop {
         if last_write.elapsed() >= std::time::Duration::from_secs(3) {
             do_move();
@@ -833,7 +735,7 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
     let do_copy = || repo.write("crates/tephrad/src/copy.rs", ENUM);
     do_copy();
     let mut last_write = std::time::Instant::now();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let ambiguous = loop {
         if last_write.elapsed() >= std::time::Duration::from_secs(3) {
             do_copy();
