@@ -1,0 +1,5 @@
+{
+  "kind": "folder",
+  "status": "unpinned",
+  "unit": "@github-atlas:docs/"
+}

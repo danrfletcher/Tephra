@@ -1,0 +1,6 @@
+{
+  "path": "/data/tephra/remote/github-atlas/clone/README.md",
+  "size": 54,
+  "state": "cached",
+  "unit": "@github-atlas:README.md"
+}

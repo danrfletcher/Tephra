@@ -269,6 +269,20 @@ fn the_real_watcher_refreshes_the_hash_of_only_the_file_that_changed() {
     let mut events = registry.subscribe();
     registry.register("notes", fixture.root()).unwrap();
 
+    // The OS reports the fixture's own creation late under load, as a batch
+    // that upserts a.md and b.md again (the rows get new ids). Take that as
+    // the baseline: wait until the source has been quiet, and only then read
+    // the rows the edit is compared with.
+    let mut quiet_since = Instant::now();
+    let settle_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < settle_deadline && quiet_since.elapsed() < Duration::from_millis(1500) {
+        if events.try_recv().is_ok() {
+            quiet_since = Instant::now();
+        } else {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     let read = |rel: &str| -> UnitRow {
         let cache = Cache::open(&cache_path).unwrap();
         let source = cache.get_source("notes").unwrap().unwrap();

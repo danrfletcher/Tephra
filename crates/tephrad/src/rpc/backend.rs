@@ -246,6 +246,64 @@ pub struct SourceRowWire {
     pub path: String,
     pub status: String,
     pub last_scanned_at: Option<i64>,
+    /// The remote half of a row: present for a remote source only, and left
+    /// out of the JSON for a local one, so a local row keeps its wire shape
+    /// byte for byte.
+    #[serde(flatten)]
+    pub remote: Option<RemoteRowWire>,
+}
+
+/// The extra fields of a remote `source.list` row. For a remote source
+/// `path` is `<kind>:<owner/repo>` (there is no folder), `status` is
+/// `indexing`, `active`, `offline`, `syncing`, `auth_required` or
+/// `needs_attention` (with `status_reason` saying why), and
+/// `last_scanned_at` is the last sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteRowWire {
+    pub kind: String,
+    pub repo: String,
+    pub branch: Option<String>,
+    pub cache: bool,
+    pub cache_bytes: u64,
+    pub git_bytes: u64,
+    /// Text files read so far, and the text files to read.
+    pub index_done: usize,
+    pub index_total: usize,
+    /// Files of the clone that differ from the remote tip (G13): edits, new
+    /// and deleted files and files only in unpushed commits. 0 with no clone.
+    pub not_pushed: u64,
+    /// Commits of the tracked branch the clone has not got (G15). 0 with no
+    /// clone.
+    pub behind: u64,
+    /// How many of `behind` are Tephra's own link-fix commits (E26). Left
+    /// out when 0, so a row without them keeps its wire shape.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fix_behind: u64,
+    /// A Drive source's items waiting to be uploaded (PR-11, G14). Left out
+    /// when there are none, so a GitHub row keeps its wire shape.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pending_upload: u64,
+    /// A Drive source's items that need attention (`changed on Drive`, a
+    /// refused upload): the whole number. Left out when there are none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub needs_attention: u64,
+    /// The first few of them with their reason (see `needs_attention` for
+    /// how many there are). Left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attention: Vec<HeldItemWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+}
+
+/// One item of a Drive source that needs attention, in a `source.list` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HeldItemWire {
+    pub path: String,
+    pub reason: String,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl From<SourceRow> for SourceRowWire {
@@ -255,6 +313,7 @@ impl From<SourceRow> for SourceRowWire {
             path: r.path,
             status: status_str(r.status).to_string(),
             last_scanned_at: r.last_scanned_at,
+            remote: None,
         }
     }
 }
@@ -266,6 +325,33 @@ impl From<SourceListing> for SourceRowWire {
         let status = l.status_str().to_string();
         let mut wire = SourceRowWire::from(l.row);
         wire.status = status;
+        if let Some(remote) = l.remote {
+            wire.path = format!("{}:{}", remote.kind, remote.repo);
+            wire.status = remote.status;
+            wire.last_scanned_at = remote.last_sync_at;
+            wire.remote = Some(RemoteRowWire {
+                kind: remote.kind,
+                repo: remote.repo,
+                branch: remote.branch,
+                cache: remote.cache,
+                cache_bytes: remote.cache_bytes,
+                git_bytes: remote.git_bytes,
+                index_done: remote.index_done,
+                index_total: remote.index_total,
+                not_pushed: remote.not_pushed,
+                behind: remote.behind,
+                fix_behind: remote.fix_behind,
+                pending_upload: remote.holds.pending_upload,
+                needs_attention: remote.holds.needs_attention,
+                attention: remote
+                    .holds
+                    .attention
+                    .into_iter()
+                    .map(|(path, reason)| HeldItemWire { path, reason })
+                    .collect(),
+                status_reason: remote.status_reason,
+            });
+        }
         wire
     }
 }
@@ -296,8 +382,120 @@ pub trait SourceBackend: Send + Sync {
         self.register(name, root).map_err(PromoteRpcError::Failed)
     }
     fn unregister(&self, name: &str) -> Result<(), String>;
+
+    /// [`SourceBackend::unregister`] with `force` (PR-13), and a refusal that
+    /// carries its counts: what the dispatcher calls. A remote source that
+    /// holds work the remote does not have is [`UnregisterError::UnsentWork`]
+    /// unless `force`. The default has no refusals to give (a test double):
+    /// it unregisters the plain way and ignores `force`.
+    fn unregister_checked(&self, name: &str, _force: bool) -> Result<(), UnregisterError> {
+        self.unregister(name).map_err(UnregisterError::Failed)
+    }
     fn list(&self) -> Result<Vec<SourceRowWire>, String>;
     fn rescan(&self, name: &str) -> Result<ScanStatsWire, String>;
+    /// `source.add_github` (PR-5): one repository on one branch. The
+    /// default refuses, so a test double needn't implement it.
+    fn register_github(
+        &self,
+        _name: &str,
+        _repo: &str,
+        _branch: Option<&str>,
+    ) -> Result<serde_json::Value, PromoteRpcError> {
+        Err(PromoteRpcError::Failed(
+            "source.add_github is not supported by this source backend".to_string(),
+        ))
+    }
+    /// `source.add_drive` (PR-10): one picked Drive folder. The default
+    /// refuses, so a test double needn't implement it.
+    fn register_drive(
+        &self,
+        _name: &str,
+        _folder: &str,
+    ) -> Result<serde_json::Value, PromoteRpcError> {
+        Err(PromoteRpcError::Failed(
+            "source.add_drive is not supported by this source backend".to_string(),
+        ))
+    }
+    /// `unit.fetch` (G10): puts the file of a remote unit in the content
+    /// cache and answers where it is. Blocks until it is there. The default
+    /// refuses, so a test double needn't implement it.
+    fn fetch_unit(
+        &self,
+        _unit: &str,
+    ) -> Result<crate::remote::fetch::FetchWire, crate::remote::fetch::FetchRpcError> {
+        Err(crate::remote::fetch::FetchRpcError {
+            reason: "fetch_unavailable",
+            message: "unit.fetch is not supported by this source backend".to_string(),
+            url: None,
+            kind: None,
+        })
+    }
+    /// `unit.pin` (PR-12, G11): stores a pin and starts the background
+    /// download; does not wait for the files. The default refuses.
+    fn pin_unit(
+        &self,
+        _unit: &str,
+        _confirm: bool,
+    ) -> Result<crate::remote::pin::PinWire, crate::remote::fetch::FetchRpcError> {
+        Err(crate::remote::fetch::FetchRpcError {
+            reason: "pin_unavailable",
+            message: "unit.pin is not supported by this source backend".to_string(),
+            url: None,
+            kind: None,
+        })
+    }
+    /// `unit.unpin` (PR-12): removes a pin. The default refuses.
+    fn unpin_unit(
+        &self,
+        _unit: &str,
+    ) -> Result<crate::remote::pin::UnpinWire, crate::remote::fetch::FetchRpcError> {
+        Err(crate::remote::fetch::FetchRpcError {
+            reason: "pin_unavailable",
+            message: "unit.unpin is not supported by this source backend".to_string(),
+            url: None,
+            kind: None,
+        })
+    }
+    /// `resolve` (PR-11): clears the Drive conflict of a unit. Blocks. The
+    /// default refuses.
+    fn resolve_conflict(
+        &self,
+        _unit: &str,
+        _keep: crate::remote::upload::Keep,
+    ) -> Result<crate::remote::upload::ResolveWire, crate::remote::upload::ResolveRpcError> {
+        Err(crate::remote::upload::ResolveRpcError {
+            reason: "resolve_unavailable",
+            message: "resolve is not supported by this source backend".to_string(),
+        })
+    }
+    /// `cache.status` (PR-8): what the remote content cache takes, against
+    /// its cap. The default refuses.
+    fn cache_status(&self) -> Result<crate::remote::evict::CacheStatusWire, PromoteRpcError> {
+        Err(PromoteRpcError::Failed(
+            "cache.status is not supported by this source backend".to_string(),
+        ))
+    }
+    /// `cache.set_limit` (PR-8): saves and applies a new cap, then runs an
+    /// eviction pass. The default refuses.
+    fn set_cache_limit(
+        &self,
+        _limit: &str,
+    ) -> Result<crate::remote::evict::CacheSetLimitWire, PromoteRpcError> {
+        Err(PromoteRpcError::Failed(
+            "cache.set_limit is not supported by this source backend".to_string(),
+        ))
+    }
+    /// `source.set_cache` (PR-8, G20): a remote source's cache flag. The
+    /// default refuses.
+    fn set_source_cache(
+        &self,
+        _name: &str,
+        _on: bool,
+    ) -> Result<crate::remote::evict::SourceCacheWire, PromoteRpcError> {
+        Err(PromoteRpcError::Failed(
+            "source.set_cache is not supported by this source backend".to_string(),
+        ))
+    }
     /// `unit.list` (G1): one folder of `source` (`folder` already
     /// normalized by the dispatcher; `""` is the root). The default
     /// refuses, so a test double that only exercises the other four
@@ -354,6 +552,25 @@ pub trait SourceBackend: Send + Sync {
     }
 }
 
+/// Why `source.unregister` did not remove the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnregisterError {
+    /// The source holds work the remote does not have, and `force` was not
+    /// given (PR-13). Nothing was changed.
+    UnsentWork {
+        message: String,
+        work: tephra_cache::UnsentWork,
+    },
+    /// Refused for another reason, with its stable `reason`.
+    Refused {
+        reason: &'static str,
+        message: String,
+    },
+    /// No such source (another removal got there first).
+    NotFound(String),
+    Failed(String),
+}
+
 impl SourceBackend for SourceRegistry {
     fn register(&self, name: &str, root: &str) -> Result<ScanStatsWire, String> {
         SourceRegistry::register(self, name, root)
@@ -371,8 +588,61 @@ impl SourceBackend for SourceRegistry {
                 e => PromoteRpcError::Failed(e.to_string()),
             })
     }
+    fn register_github(
+        &self,
+        name: &str,
+        repo: &str,
+        branch: Option<&str>,
+    ) -> Result<serde_json::Value, PromoteRpcError> {
+        SourceRegistry::register_github(self, name, repo, branch)
+            .map(|added| serde_json::to_value(added).expect("RemoteAddWire always serializes"))
+            .map_err(|e| match e {
+                RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                    reason,
+                    message,
+                }) => PromoteRpcError::Refused { reason, message },
+                RegistryError::Validation(v) => PromoteRpcError::Refused {
+                    reason: v.reason(),
+                    message: v.to_string(),
+                },
+                e => PromoteRpcError::Failed(e.to_string()),
+            })
+    }
+    fn register_drive(
+        &self,
+        name: &str,
+        folder: &str,
+    ) -> Result<serde_json::Value, PromoteRpcError> {
+        SourceRegistry::register_drive(self, name, folder)
+            .map(|added| serde_json::to_value(added).expect("DriveAddWire always serializes"))
+            .map_err(|e| match e {
+                RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                    reason,
+                    message,
+                }) => PromoteRpcError::Refused { reason, message },
+                RegistryError::Validation(v) => PromoteRpcError::Refused {
+                    reason: v.reason(),
+                    message: v.to_string(),
+                },
+                e => PromoteRpcError::Failed(e.to_string()),
+            })
+    }
     fn unregister(&self, name: &str) -> Result<(), String> {
         SourceRegistry::unregister(self, name).map_err(registry_err_to_string)
+    }
+    fn unregister_checked(&self, name: &str, force: bool) -> Result<(), UnregisterError> {
+        SourceRegistry::unregister_with(self, name, force).map_err(|e| match e {
+            RegistryError::UnsentWork { work, .. } => UnregisterError::UnsentWork {
+                message: e.to_string(),
+                work,
+            },
+            RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                reason,
+                message,
+            }) => UnregisterError::Refused { reason, message },
+            e @ RegistryError::NotFound(_) => UnregisterError::NotFound(e.to_string()),
+            e => UnregisterError::Failed(registry_err_to_string(e)),
+        })
     }
     fn list(&self) -> Result<Vec<SourceRowWire>, String> {
         SourceRegistry::list_with_runtime_status(self)
@@ -391,6 +661,48 @@ impl SourceBackend for SourceRegistry {
         recursive: bool,
     ) -> Result<UnitListWire, UnitListError> {
         SourceRegistry::list_units(self, source, folder, recursive)
+    }
+    fn fetch_unit(
+        &self,
+        unit: &str,
+    ) -> Result<crate::remote::fetch::FetchWire, crate::remote::fetch::FetchRpcError> {
+        SourceRegistry::fetch_unit(self, unit)
+    }
+    fn pin_unit(
+        &self,
+        unit: &str,
+        confirm: bool,
+    ) -> Result<crate::remote::pin::PinWire, crate::remote::fetch::FetchRpcError> {
+        SourceRegistry::pin_unit(self, unit, confirm)
+    }
+    fn unpin_unit(
+        &self,
+        unit: &str,
+    ) -> Result<crate::remote::pin::UnpinWire, crate::remote::fetch::FetchRpcError> {
+        SourceRegistry::unpin_unit(self, unit)
+    }
+    fn resolve_conflict(
+        &self,
+        unit: &str,
+        keep: crate::remote::upload::Keep,
+    ) -> Result<crate::remote::upload::ResolveWire, crate::remote::upload::ResolveRpcError> {
+        SourceRegistry::resolve_conflict(self, unit, keep)
+    }
+    fn cache_status(&self) -> Result<crate::remote::evict::CacheStatusWire, PromoteRpcError> {
+        SourceRegistry::cache_status(self)
+    }
+    fn set_cache_limit(
+        &self,
+        limit: &str,
+    ) -> Result<crate::remote::evict::CacheSetLimitWire, PromoteRpcError> {
+        SourceRegistry::set_cache_limit(self, limit)
+    }
+    fn set_source_cache(
+        &self,
+        name: &str,
+        on: bool,
+    ) -> Result<crate::remote::evict::SourceCacheWire, PromoteRpcError> {
+        SourceRegistry::set_source_cache(self, name, on)
     }
     fn search_names(&self, query: &str, limit: usize) -> Result<Vec<SearchHitWire>, SearchError> {
         SourceRegistry::search_names(self, query, limit)

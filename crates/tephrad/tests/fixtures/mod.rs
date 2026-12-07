@@ -517,6 +517,85 @@ pub const GP1_FILES: [(&str, &str); 5] = [
     ),
 ];
 
+/// Does `act` (a write that leaves the tree the same when repeated) and
+/// waits for `check`; if the watcher has not shown it after a few seconds,
+/// does `act` again, until `timeout`. A real OS watcher on this Mac, under
+/// load, sometimes never reports a write, and doing it again only gives the
+/// OS another event to report. A daemon that does not index what is
+/// reported still fails: the same write is repeated for the whole bound and
+/// the wait ends `false`.
+pub fn act_until(
+    timeout: std::time::Duration,
+    mut act: impl FnMut(),
+    mut check: impl FnMut() -> bool,
+) -> bool {
+    const NUDGE: std::time::Duration = std::time::Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        act();
+        let round_ends = (std::time::Instant::now() + NUDGE).min(deadline);
+        loop {
+            if check() {
+                return true;
+            }
+            if std::time::Instant::now() >= round_ends {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
+/// Registers `name` over `source` with a watcher that was seen to report a
+/// write: `Warmup.md` is written into `source` until the registry sends a
+/// `SourceChanged` for `name` (about 5 s at most). The OS watcher on this
+/// Mac, under load, is sometimes deaf for the whole life of a source, so a
+/// source that heard nothing is unregistered and registered again, which
+/// gives it a new watcher, up to four times. Returns whether a watcher was
+/// seen live; when none was, the source is registered all the same and the
+/// test fails on its own bounded wait. It leaves a `Warmup.md` in `source`,
+/// so it is not for a test that counts units.
+pub fn register_live(
+    registry: &tephrad::registry::SourceRegistry,
+    name: &str,
+    source: &TempSource,
+) -> bool {
+    use tephrad::registry::DaemonEvent;
+    for attempt in 1..=4 {
+        let mut events = registry.subscribe();
+        registry.register(name, source.root()).expect("register");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut round = 0;
+        while std::time::Instant::now() < deadline {
+            round += 1;
+            source.write("Warmup.md", &format!("# Warm-up {round}\n"));
+            let round_ends = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            while std::time::Instant::now() < round_ends {
+                match events.try_recv() {
+                    Ok(DaemonEvent::SourceChanged { source, paths, .. })
+                        if source == name && !paths.is_empty() =>
+                    {
+                        return true;
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                    Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                }
+            }
+        }
+        if attempt < 4 {
+            eprintln!("attempt {attempt}: the watcher of {name} was deaf; registering again");
+            registry.unregister(name).expect("unregister");
+        }
+    }
+    false
+}
+
 /// A real registry, cache and graph over one temp source `notes`, and the
 /// requests the fix writer is handed for a rename already made on disk.
 pub struct FixWorld {

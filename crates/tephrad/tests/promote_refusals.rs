@@ -82,7 +82,10 @@ fn world(d: &Daemon) -> World {
 /// contains `text`, and checks nothing at all changed or was pushed.
 fn refused(d: &Daemon, name: &str, root: &Path, reason: &str, text: &str) {
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    // The watcher still owes pushes for the warm-up file and the earlier
+    // refusals' snapshots; under load they land late. Take them as the
+    // baseline, not as something this refusal pushed.
+    let _ = client.settle();
     let before = world(d);
     match d.registry.promote(name, root, &d.engine) {
         Err(RegistryError::Promote(e)) => {

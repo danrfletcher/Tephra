@@ -29,6 +29,7 @@ mod stage {
     pub const CONFIG: &str = "config";
     pub const DIRECTORY: &str = "directory";
     pub const TOKEN: &str = "token";
+    pub const CREDENTIALS: &str = "credentials";
     pub const CACHE: &str = "cache";
     pub const LISTENER: &str = "listener";
 }
@@ -144,6 +145,30 @@ fn main() -> ExitCode {
     }
     // The token value itself is never logged, at any level, above.
 
+    // Stage 3b: the credential store and the remote cache limit. Choosing
+    // a store reads nothing from it (no Keychain prompt at startup); a
+    // build without a store logs that, and every credential call later
+    // reports it. `cache_limit` was validated by the config stage, so the
+    // conversion cannot fail here; it is logged in bytes. No secret is
+    // read, held or logged at this stage.
+    let credential_store = match tephrad::credentials::open_store(
+        cfg.test_credential_file.as_deref(),
+        &cfg.data_dir,
+    ) {
+        Ok((store, kind)) => {
+            tracing::info!(store = kind.as_str(), "credential store selected");
+            if kind == tephrad::credentials::StoreKind::Unavailable {
+                tracing::warn!("this build has no credential store; remote sources cannot sign in");
+            }
+            std::sync::Arc::<dyn tephrad::credentials::CredentialStore>::from(store)
+        }
+        Err(e) => return fail(stage::CREDENTIALS, e),
+    };
+    match cfg.cache_limit_bytes() {
+        Ok(bytes) => tracing::info!(cache_limit_bytes = bytes, "remote cache limit"),
+        Err(e) => return fail(stage::CONFIG, format!("cache_limit {e}")),
+    }
+
     // Stage 4: cache open. Creates `<data_dir>/cache.db` if absent
     // (parent directory included), applies the WAL pragmas, and runs
     // the schema-version check/rebuild (G5) — see `tephra_cache::Cache::open`.
@@ -194,11 +219,43 @@ fn main() -> ExitCode {
         tracing::info!("qualify_ambiguous_links is on: link fixes write the fuller same-source path for a name that also exists in another source");
     }
 
+    // The GitHub adapter reads the token from the store on each call and
+    // never holds it. Building it makes no request.
+    // `cache set-limit` saves the new limit to this config file, in place.
+    let limit_file = config_path.clone();
+    let limit_saver: tephrad::remote_github::LimitSaver =
+        std::sync::Arc::new(move |text| config::write_cache_limit(&limit_file, text));
+    let cache_limit_text = cfg.cache_limit.trim().to_string();
+    let cache_limit_value = cfg.cache_limit_bytes().unwrap_or_default();
+    let remote_hub = match tephrad::remote_github::RemoteHub::new(
+        credential_store,
+        cfg.github_api_url.as_deref(),
+        std::sync::Arc::new(tephra_remote::SystemClock),
+        cfg.data_dir.clone(),
+    )
+    .and_then(|hub| hub.with_drive_api_url(cfg.drive_api_url.as_deref()))
+    .map(|hub| {
+        let hub = hub
+            .with_cache_limit(&cache_limit_text, cache_limit_value)
+            .with_limit_saver(limit_saver);
+        match cfg.cache_idle_seconds {
+            Some(secs) => hub.with_cache_idle_secs(secs),
+            None => hub,
+        }
+    }) {
+        Ok(hub) => Some(std::sync::Arc::new(hub)),
+        Err(e) => {
+            tracing::warn!(error = %e, "the GitHub adapter could not be built; GitHub sources are off");
+            None
+        }
+    };
+
     run_server(
         &cfg.listen_addr,
         &cache_path,
         &cfg.data_dir.join("token"),
         cfg.qualify_ambiguous_links,
+        remote_hub,
     )
 }
 
@@ -288,6 +345,7 @@ fn run_server(
     cache_path: &std::path::Path,
     token_path: &std::path::Path,
     qualify_ambiguous_links: bool,
+    remote_hub: Option<std::sync::Arc<tephrad::remote_github::RemoteHub>>,
 ) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -375,6 +433,10 @@ fn run_server(
             Ok(r) => Arc::new(r),
             Err(e) => return (fail(stage::CACHE, e), None),
         };
+        let github_hub = remote_hub.clone();
+        if let Some(hub) = remote_hub {
+            registry.set_remote_hub(hub);
+        }
 
         // R8 fix: sweep every registered source's root for stale
         // `.{name}.tephra-tmp-{n}` leftovers right here, at startup —
@@ -399,6 +461,10 @@ fn run_server(
             }
             let rows = registry_for_sweep.list().map_err(|e| e.to_string())?;
             for row in rows {
+                // A remote source has no folder on disk to sweep.
+                if row.is_remote() {
+                    continue;
+                }
                 if registry_for_sweep.is_permission_denied(&row.name) {
                     // Nothing to sweep in a tree we can't list.
                     continue;
@@ -467,6 +533,13 @@ fn run_server(
         // G1: a rename a watcher sees is fixed by this engine, with no
         // client involved.
         registry.set_rename_fixer(fix_engine.clone());
+        // PR-14: the links to a file renamed on GitHub are fixed by a commit
+        // to GitHub, made through the hub's committer.
+        if let Some(hub) = github_hub {
+            fix_engine.set_github_port(Arc::new(
+                tephrad::remote::github_fix::GithubFixer::new(hub),
+            ));
+        }
         // G17/E17: what a fix writes is indexed again by the registry and
         // announced as one `graph:changed` with the `fixes` list; the
         // engine's writes are recorded as Tephra's own, so the watcher
@@ -552,6 +625,12 @@ fn run_server(
                 rescan_registry.start_all(|| *rescan_shutdown_rx.borrow())
             };
             let started_count = started.len();
+            // PR-5: remote sources answer from the cache; index again from
+            // scratch any whose first index was cut short. No adapter call
+            // otherwise.
+            if !*rescan_shutdown_rx.borrow() {
+                rescan_registry.resume_remote_sources();
+            }
             drop(rescan_registry);
             // G9: with the scans done, retry every pending fix of every
             // source. Rows of an offline source wait.

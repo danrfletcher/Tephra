@@ -342,3 +342,48 @@ fn the_binary_refuses_bad_arguments_with_no_round_trip() {
         assert_eq!(server.call_count(), 0, "{args:?}: no RPC may be made");
     }
 }
+
+// ---- remote units ------------------------------------------------------
+
+#[test]
+fn a_unit_of_a_github_or_drive_source_is_sent_as_it_is_and_printed_the_same() {
+    for unit in [
+        "@github-atlas:docs/setup.md",
+        "@github-atlas:src/lib.rs",
+        "@gdrive:Notes/Plan (2).md",
+        "@gdrive:Plan.md",
+    ] {
+        let parsed = parse(&["block-id", unit, "--line", "3"]).unwrap();
+        let command = parsed.command;
+        let server = serve(ok_envelope(json!({
+            "id": "k3f9a2", "link": "[[@gdrive:Plan#^k3f9a2]]", "created": true
+        })));
+        let outcome = run(&server, &command, false);
+        assert_eq!(outcome.exit_code, 0, "{unit}: {}", outcome.stderr);
+        assert_eq!(outcome.stdout, "[[@gdrive:Plan#^k3f9a2]]\n", "{unit}");
+        let received = server.received();
+        assert_eq!(received[0].body["method"], "block.ensure_id");
+        assert_eq!(received[0].body["params"], json!({"unit": unit, "line": 3}));
+    }
+}
+
+#[test]
+fn the_refusals_of_a_remote_file_are_printed_as_the_daemon_words_them() {
+    for message in [
+        "file changed, try again",
+        "rate limited by GitHub until 14:05 UTC: try again then",
+        "@gdrive:Doc is a Google document, so Tephra will not write to it",
+    ] {
+        for json in [false, true] {
+            let server = serve(err_envelope(-32013, message, None));
+            let command = Command::BlockId {
+                unit: "@gdrive:Doc.md".to_string(),
+                target: BlockTarget::Line(3),
+            };
+            let outcome = run(&server, &command, json);
+            assert_ne!(outcome.exit_code, 0);
+            assert_eq!(outcome.stdout, "");
+            assert!(outcome.stderr.contains(message), "{}", outcome.stderr);
+        }
+    }
+}

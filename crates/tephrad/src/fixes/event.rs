@@ -42,6 +42,9 @@ use crate::ignore::IgnoreRules;
 use crate::refactor::fix_write::{FileFixRequest, WriteStatus};
 use crate::registry::SourceRegistry;
 
+/// A test for whether a source-relative path exists in a source now.
+type Exists<'a> = Box<dyn Fn(&str) -> bool + 'a>;
+
 /// What an entry of the log says when the event names a file that
 /// vanished from the sources altogether.
 pub const MSG_MOVED_OUTSIDE: &str = "vanished, moved outside sources";
@@ -308,6 +311,41 @@ impl FixEngine {
             .ok_or_else(|| FixError::Refused(format!("no source named '{source}' is registered")))
     }
 
+    /// Whether a source-relative path exists in `source` now: on disk under
+    /// `root`, or, for a GitHub source, in its index. A GitHub source's clone
+    /// is Dan's working tree and only catches up with GitHub when it
+    /// fast-forwards, so it still has a renamed file's old name: what GitHub
+    /// has now is what the index says (PR-14).
+    fn exists_in<'a>(
+        &self,
+        cache: &Cache,
+        source: &str,
+        root: &'a Path,
+    ) -> Result<Exists<'a>, FixError> {
+        let remote = cache.remote_source(source)?.is_some_and(|row| {
+            row.kind == crate::remote_github::GITHUB_KIND
+                || row.kind == crate::remote_github::DRIVE_KIND
+        });
+        if !remote {
+            return Ok(Box::new(move |p: &str| {
+                root.join(p).symlink_metadata().is_ok()
+            }));
+        }
+        let paths: std::collections::BTreeSet<String> = cache
+            .remote_items(source)?
+            .into_iter()
+            .filter(|row| !tephra_cache::is_kept_deleted(row))
+            .map(|row| row.path)
+            .collect();
+        Ok(Box::new(move |p: &str| {
+            paths.contains(p)
+                || paths
+                    .range(format!("{p}/")..)
+                    .next()
+                    .is_some_and(|q| q.starts_with(&format!("{p}/")))
+        }))
+    }
+
     /// `source`'s renames in the log, oldest first, as the decision
     /// reads them. Entries that cross sources are no part of a chain.
     pub(crate) fn log_recs(&self, cache: &Cache, source: &str) -> Result<Vec<LogRec>, FixError> {
@@ -350,7 +388,7 @@ impl FixEngine {
         let cache = self.open()?;
         let root = self.source_root(&cache, source)?;
         let log = self.log_recs(&cache, source)?;
-        let exists = |p: &str| root.join(p).symlink_metadata().is_ok();
+        let exists = self.exists_in(&cache, source, &root)?;
         Ok(match decide(&log, old, new, false, &exists) {
             Decision::Apply { target, .. } => Some(target),
             Decision::Override { .. } => unreachable!("only an exact event overrides"),
@@ -375,7 +413,7 @@ impl FixEngine {
         let cache = self.open()?;
         let root = self.source_root(&cache, source)?;
         let log = self.log_recs(&cache, source)?;
-        let exists = |p: &str| root.join(p).symlink_metadata().is_ok();
+        let exists = self.exists_in(&cache, source, &root)?;
         match decide(&log, old_dir, new_dir, false, &exists) {
             Decision::Apply { .. } => {}
             _ => return Ok(None),
@@ -621,6 +659,8 @@ impl RenameEvents {
             .map_err(|e| RenameEventError::Failed(e.to_string()))?;
         let roots: Vec<(String, PathBuf)> = rows
             .iter()
+            // A remote source has no folder: its root is a marker.
+            .filter(|r| !r.is_remote())
             .map(|r| (r.name.clone(), PathBuf::from(&r.path)))
             .collect();
         let offline = |source: &str| {

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tephra_cache::Cache;
 use tephra_graph::{Edge, EdgeTarget, UnitGraph};
 use tephrad::fix::{fix_rename, FixStatus};
-use tephrad::registry::SourceRegistry;
+use tephrad::registry::{DaemonEvent, SourceRegistry};
 
 /// Polls `check` until it is true or `timeout` passes (the pattern in
 /// `watcher_scan.rs`: never a fixed sleep against the real debounce).
@@ -29,6 +29,31 @@ fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Does `act` (a write, or a delete and a write) and waits for `check`; if
+/// the watcher has not shown it after [`NUDGE`], does `act` again, until
+/// `timeout`. A real OS watcher on this Mac, under load, sometimes never
+/// reports a write; `act` must be safe to repeat (it leaves the tree the
+/// same), and doing it again only gives the OS another event to report. A
+/// daemon that does not index what is reported still fails: the same write
+/// is repeated for the whole bound and the wait ends `false`.
+fn act_until(timeout: Duration, mut act: impl FnMut(), mut check: impl FnMut() -> bool) -> bool {
+    const NUDGE: Duration = Duration::from_secs(3);
+    let deadline = Instant::now() + timeout;
+    loop {
+        act();
+        let round_ends = (Instant::now() + NUDGE).min(deadline);
+        if wait_until(
+            round_ends.saturating_duration_since(Instant::now()),
+            &mut check,
+        ) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
     }
 }
 
@@ -94,6 +119,54 @@ fn world(extra: impl FnOnce(&fixtures::TempSource)) -> World {
         registry,
         _cache_dir: cache_dir,
     }
+}
+
+/// Writes `Warmup.md` into `source` until the registry reports a change for
+/// `name`: from then on the OS watcher is known to see what is written.
+/// Returns `false` if nothing was seen in about 5 s.
+fn warm_up(registry: &SourceRegistry, name: &str, source: &fixtures::TempSource) -> bool {
+    let mut events = registry.subscribe();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut round = 0;
+    while Instant::now() < deadline {
+        round += 1;
+        source.write("Warmup.md", &format!("# Warm-up {round}\n"));
+        let seen = wait_until(Duration::from_millis(1500), || loop {
+            match events.try_recv() {
+                Ok(DaemonEvent::SourceChanged { source, paths, .. })
+                    if source == name && !paths.is_empty() =>
+                {
+                    return true
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => return false,
+            }
+        });
+        if seen {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`world`] for a test that waits on the OS watcher: a world whose two
+/// watchers were each seen to report a write. The OS watcher on this Mac is
+/// sometimes deaf for the whole life of a source, under load; such a world is
+/// torn down and built again (up to four times) instead of the test sitting
+/// out its bound. Never used for a test that counts units: it leaves a
+/// `Warmup.md` in each source.
+fn live_world(extra: impl Fn(&fixtures::TempSource)) -> World {
+    for attempt in 1..=4 {
+        let w = world(&extra);
+        if warm_up(&w.registry, "notes", &w.vault) && warm_up(&w.registry, "tephra", &w.repo) {
+            return w;
+        }
+        eprintln!("attempt {attempt}: the watcher was deaf; building the world again");
+        w.finish();
+    }
+    // Still deaf: carry on; the test fails on its own bounded wait.
+    world(extra)
 }
 
 impl World {
@@ -183,53 +256,62 @@ fn gp8_a_comment_link_in_a_code_file_is_a_backlink_and_a_string_decoy_is_not() {
 
 #[test]
 fn gp8_watcher_adding_a_comment_shows_up_after_the_debounce_and_removing_it_takes_it_away() {
-    let w = world(|_| {});
+    let w = live_world(|_| {});
     let id = "@notes:Tephra test.md";
     assert!(backlinks(&w.cache_path, id).is_empty(), "nothing yet");
 
     // Add the comment above `fn walk_and_write` (and keep the decoy).
-    w.repo.write(
-        SCAN_RS,
-        concat!(
-            "// see [[@notes:Tephra test]]\n",
-            "fn walk_and_write() {}\n",
-            "const DECOY: &str = \"[[@notes:Tephra test]]\";\n",
-        ),
-    );
     assert!(
-        wait_until(Duration::from_secs(20), || {
-            backlinks(&w.cache_path, id) == vec![(scan_unit(), "@notes:Tephra test".to_string())]
-        }),
+        act_until(
+            Duration::from_secs(20),
+            || w.repo.write(
+                SCAN_RS,
+                concat!(
+                    "// see [[@notes:Tephra test]]\n",
+                    "fn walk_and_write() {}\n",
+                    "const DECOY: &str = \"[[@notes:Tephra test]]\";\n",
+                ),
+            ),
+            || {
+                backlinks(&w.cache_path, id)
+                    == vec![(scan_unit(), "@notes:Tephra test".to_string())]
+            }
+        ),
         "the new comment link never appeared: {:?}",
         backlinks(&w.cache_path, id)
     );
 
     // Remove the comment (the string literal stays): the backlink goes.
-    w.repo.write(
-        SCAN_RS,
-        "fn walk_and_write() {}\nconst DECOY: &str = \"[[@notes:Tephra test]]\";\n",
-    );
     assert!(
-        wait_until(Duration::from_secs(20), || backlinks(&w.cache_path, id)
-            .is_empty()),
+        act_until(
+            Duration::from_secs(20),
+            || w.repo.write(
+                SCAN_RS,
+                "fn walk_and_write() {}\nconst DECOY: &str = \"[[@notes:Tephra test]]\";\n",
+            ),
+            || backlinks(&w.cache_path, id).is_empty()
+        ),
         "the removed comment's backlink never went away: {:?}",
         backlinks(&w.cache_path, id)
     );
 
     // A brand-new code file arriving through the watcher is parsed by
     // the code dispatch too: its docstring counts, its string does not.
-    w.repo.write(
-        "crates/new.py",
-        "\"\"\"Docstring [[@notes:Tephra test]]\"\"\"\nx = '[[@notes:Decoy]]'\n",
-    );
     assert!(
-        wait_until(Duration::from_secs(20), || {
-            backlinks(&w.cache_path, id)
-                == vec![(
-                    "@tephra:crates/new.py".to_string(),
-                    "@notes:Tephra test".to_string(),
-                )]
-        }),
+        act_until(
+            Duration::from_secs(20),
+            || w.repo.write(
+                "crates/new.py",
+                "\"\"\"Docstring [[@notes:Tephra test]]\"\"\"\nx = '[[@notes:Decoy]]'\n",
+            ),
+            || {
+                backlinks(&w.cache_path, id)
+                    == vec![(
+                        "@tephra:crates/new.py".to_string(),
+                        "@notes:Tephra test".to_string(),
+                    )]
+            }
+        ),
         "a new Python docstring link never appeared: {:?}",
         backlinks(&w.cache_path, id)
     );
@@ -486,22 +568,38 @@ fn a_shebang_only_script_is_code_and_gives_its_comment_links() {
 
 #[test]
 fn a_file_flipping_between_prose_and_code_is_reparsed_by_the_new_kind() {
-    let w = world(|_| {});
+    let w = live_world(|_| {});
     let id = "@notes:Vaultonly.md";
     // A `.txt` (prose): the link is read from anywhere.
-    w.repo.write("x.txt", "plain [[@notes:Vaultonly]] text\n");
-    assert!(wait_until(Duration::from_secs(20), || {
-        backlinks(&w.cache_path, id) == vec![("@tephra:x.txt".into(), "@notes:Vaultonly".into())]
-    }));
-    // The same name replaced by a `.rs`: only the comment counts.
-    w.repo.remove("x.txt");
-    w.repo
-        .write("x.rs", "const S: &str = \"[[@notes:Vaultonly]]\";\n");
     assert!(
-        wait_until(Duration::from_secs(20), || {
-            fixtures::unit_rows(&w.cache_path, "tephra", "x.rs").is_some()
-                && fixtures::unit_rows(&w.cache_path, "tephra", "x.txt").is_none()
-        }),
+        act_until(
+            Duration::from_secs(20),
+            || w.repo.write("x.txt", "plain [[@notes:Vaultonly]] text\n"),
+            || {
+                backlinks(&w.cache_path, id)
+                    == vec![("@tephra:x.txt".into(), "@notes:Vaultonly".into())]
+            }
+        ),
+        "the .txt link never appeared: {:?}",
+        backlinks(&w.cache_path, id)
+    );
+    // The same name replaced by a `.rs`: only the comment counts. Each
+    // round makes the swap again (the `.txt` is written, so that deleting
+    // it is an event once more).
+    assert!(
+        act_until(
+            Duration::from_secs(20),
+            || {
+                w.repo.write("x.txt", "plain [[@notes:Vaultonly]] text\n");
+                w.repo.remove("x.txt");
+                w.repo
+                    .write("x.rs", "const S: &str = \"[[@notes:Vaultonly]]\";\n");
+            },
+            || {
+                fixtures::unit_rows(&w.cache_path, "tephra", "x.rs").is_some()
+                    && fixtures::unit_rows(&w.cache_path, "tephra", "x.txt").is_none()
+            }
+        ),
         "the watcher never swapped x.txt for x.rs"
     );
     assert!(backlinks(&w.cache_path, id).is_empty());

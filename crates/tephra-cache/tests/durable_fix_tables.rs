@@ -1,7 +1,8 @@
-//! `fix_log`, `pending_fixes` and `promoted_roots` are durable: created
-//! like `sources`, never dropped by a schema rebuild, and free of any
-//! foreign key into `sources` or `units` (which a rebuild drops and
-//! recreates). Real SQLite in a tempdir.
+//! `fix_log`, `pending_fixes` and `promoted_roots` (and, since the remote
+//! sources work, the five remote tables, which `remote_tables.rs` covers
+//! in depth) are durable: created like `sources`, never dropped by a
+//! schema rebuild, and free of any foreign key into `sources` or `units`
+//! (which a rebuild drops and recreates). Real SQLite in a tempdir.
 
 mod common;
 
@@ -25,7 +26,7 @@ fn seeded(dir: &tempfile::TempDir) -> Cache {
 }
 
 #[test]
-fn rows_in_all_three_tables_survive_cache_rebuild_byte_for_byte() {
+fn rows_in_every_durable_table_survive_cache_rebuild_byte_for_byte() {
     let dir = tempfile::tempdir().unwrap();
     let mut cache = seeded(&dir);
     common::seed_source_with_units(&cache, "notes", "/vault/notes", SourceStatus::Active);
@@ -273,4 +274,41 @@ fn a_failed_rebuild_on_open_of_a_v2_file_leaves_it_v2_and_the_open_after_it_upgr
 
     let cache = Cache::open(&db_path).unwrap();
     assert_eq!(cache.schema_version().unwrap(), Some(3));
+}
+
+/// A fix for a file of a GitHub source (PR-14): its rows wait in the same
+/// `pending_fixes` table as any other and are not dropped with the core
+/// tables, nor is the count of Tephra fix commits the clone is behind by.
+#[test]
+fn pending_rows_of_a_github_source_and_the_count_of_fix_commits_survive_a_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cache = common::open_temp_cache(&dir);
+    let conn = cache.connection();
+    conn.execute_batch(
+        "INSERT INTO fix_log (created_at, kind, status, old_source, old_path, new_source,
+                              new_path, files_changed, detail_json)
+            VALUES (1700000300, 'rename', 'partial', 'gh', 'docs/setup.md', 'gh',
+                    'docs/install.md', 0, NULL);
+         INSERT INTO pending_fixes (fix_id, source, file_path, old_source, old_path, new_source,
+                                    new_path, state, reason, attempts, created_at, updated_at)
+            VALUES (1, 'gh', 'README.md', 'gh', 'docs/setup.md', 'gh', 'docs/install.md',
+                    'pending', 'committing to GitHub', 0, 1700000300, 1700000300),
+                   (1, 'gh', 'notes/other.md', 'gh', 'docs/setup.md', 'gh', 'docs/install.md',
+                    'pending', 'branch protected', 1, 1700000300, 1700000310);
+         INSERT INTO remote_clone_fixes (source, behind_fix) VALUES ('gh', 2);",
+    )
+    .unwrap();
+    let rows = |c: &Cache| c.pending_fixes(Some("gh"), None).unwrap();
+    let before = rows(&cache);
+    assert_eq!(before.len(), 2);
+    let log_before = common::dump_table(cache.connection(), "fix_log");
+
+    cache.rebuild(&FaultInjector::none()).expect("rebuild");
+
+    assert_eq!(rows(&cache), before);
+    assert_eq!(
+        common::dump_table(cache.connection(), "fix_log"),
+        log_before
+    );
+    assert_eq!(cache.remote_clone_fix_behind("gh").unwrap(), 2);
 }

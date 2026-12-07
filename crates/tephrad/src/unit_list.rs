@@ -54,6 +54,30 @@ pub struct UnitEntryWire {
     pub mtime: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Present for an entry of a remote source only, and left out of the
+    /// JSON for a local one: a local entry keeps its wire shape.
+    #[serde(flatten)]
+    pub remote: Option<RemoteEntryWire>,
+}
+
+/// What a remote source adds to a `unit.list` entry (G8). `state` is the
+/// file's state (`remote` until PR-7's fetch makes it anything else);
+/// a folder has none. `cache_bytes` is what the file takes in Tephra's
+/// cache: 0 until it is fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteEntryWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    pub cache_bytes: u64,
+    /// A pin covers this file or folder (PR-12): a file shows it from the
+    /// moment the pin is stored, before its bytes are down. Absent when no
+    /// pin covers it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Why a file is listed by name only (`symlink`, `submodule`,
+    /// `lfs_pointer`, `not_found`), when it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The `unit.list` result. `offline` and `needs_rescan` are on the
@@ -69,6 +93,21 @@ pub struct UnitListWire {
     /// has not been rescanned, so its kind is a guess from the extension
     /// and its size is null.
     pub needs_rescan: bool,
+    /// A remote source's cache flag (G20): `false` means a fetched file is
+    /// dropped about ten minutes after its last use. Left out for a local
+    /// source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<bool>,
+    /// A GitHub source with a git clone (G13): the files that differ from
+    /// the remote tip, the number `source.list` reports. Left out for a
+    /// source with no clone. Each such file's entry has `state`
+    /// `not_pushed`, unless it needs attention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_pushed: Option<u64>,
+    /// Commits of the tracked branch the clone has not got (G15). Left out
+    /// like `not_pushed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
     pub entries: Vec<UnitEntryWire>,
 }
 
@@ -131,6 +170,9 @@ pub fn list_units(
         .get_source(source)
         .map_err(source_error)?
         .ok_or_else(|| UnitListError::Source(format!("no such source: {source}")))?;
+    if row.is_remote() {
+        return list_remote(&cache, source, &folder, recursive);
+    }
     let root = Path::new(&row.path);
 
     // `Missing` is an unmounted or moved root the watcher hasn't noticed
@@ -170,6 +212,86 @@ pub fn list_units(
         recursive,
         offline,
         needs_rescan: listing.needs_rescan,
+        cache: None,
+        not_pushed: None,
+        behind: None,
+        entries,
+    })
+}
+
+/// A remote source, from the cache alone: no adapter call, no disk access.
+/// Folders are derived from the cached paths, as for an offline source, but
+/// the source is not offline. Each file carries its state and the bytes it
+/// takes in the cache (0 until it is fetched).
+fn list_remote(
+    cache: &Cache,
+    source: &str,
+    folder: &str,
+    recursive: bool,
+) -> Result<UnitListWire, UnitListError> {
+    let listing = cache
+        .list_folder(source, folder, recursive)
+        .map_err(source_error)?;
+    match listing.state {
+        FolderState::Missing => return Err(no_such_folder(folder)),
+        FolderState::File => return Err(not_a_folder(folder)),
+        FolderState::Folder => {}
+    }
+    let items: HashMap<String, tephra_cache::RemoteItemRow> = cache
+        .remote_items(source)
+        .map_err(source_error)?
+        .into_iter()
+        .map(|i| (i.path.clone(), i))
+        .collect();
+    let pins = cache.remote_pins(source).map_err(source_error)?;
+    let entries = listing
+        .entries
+        .into_iter()
+        .map(|e| {
+            let item = items.get(&e.rel_path);
+            let is_folder = e.is_folder();
+            let pinned = pins
+                .iter()
+                .any(|p| tephra_cache::pin_covers(&p.path, p.is_folder, &e.rel_path));
+            let remote = RemoteEntryWire {
+                pinned,
+                state: item.map(|i| i.state.clone()).filter(|_| !is_folder),
+                cache_bytes: item
+                    .filter(|_| !is_folder)
+                    .map_or(0, |i| tephra_cache::item_cache_bytes(&i.state, i.size)),
+                // A symlink and a submodule are `binary` units listed by
+                // name; the reason says which.
+                reason: item.and_then(|i| match i.kind.as_deref() {
+                    Some(k @ ("symlink" | "submodule")) => Some(k.to_string()),
+                    _ => i.reason.clone(),
+                }),
+            };
+            let drive_kind = item
+                .filter(|_| !is_folder)
+                .and_then(|i| i.kind.as_deref())
+                .filter(|k| tephra_cache::is_drive_item_kind(k))
+                .map(str::to_string);
+            let mut wire = wire_entry(source, e);
+            // A Google file shows what Drive calls it (`gdoc`, `gsheet`,
+            // `gslides`, `gform`, `gdrawing`, `gshortcut`), not the graph
+            // kind it is stored under (`prose`, `binary`).
+            if let Some(kind) = drive_kind {
+                wire.kind = kind;
+            }
+            wire.remote = Some(remote);
+            wire
+        })
+        .collect();
+    let clone = cache.remote_clone_state(source).ok().flatten();
+    Ok(UnitListWire {
+        source: source.to_string(),
+        folder: folder.to_string(),
+        recursive,
+        offline: false,
+        needs_rescan: false,
+        cache: cache.remote_source(source).ok().flatten().map(|s| s.cache),
+        not_pushed: clone.as_ref().map(|c| c.not_pushed),
+        behind: clone.as_ref().map(|c| c.behind),
         entries,
     })
 }
@@ -195,6 +317,7 @@ fn wire_entry(source: &str, e: FolderEntry) -> UnitEntryWire {
         size: e.size,
         mtime: e.mtime,
         title: e.title,
+        remote: None,
     }
 }
 
@@ -376,6 +499,7 @@ impl Walk<'_> {
                         size: Some(size),
                         mtime: folder.mtime,
                         title: None,
+                        remote: None,
                     });
                     if self.recursive {
                         // An unreadable subfolder lists as empty rather

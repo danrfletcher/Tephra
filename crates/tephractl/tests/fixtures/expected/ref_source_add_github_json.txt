@@ -1,0 +1,11 @@
+{
+  "branch": "main",
+  "commit": "572b889ce77d41ddeddfe6d384e2b1f100e5f73d",
+  "files": 4,
+  "index_done": 0,
+  "index_total": 3,
+  "kind": "github",
+  "name": "github-atlas",
+  "repo": "danrfletcher/atlas",
+  "status": "indexing"
+}

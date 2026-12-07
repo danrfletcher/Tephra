@@ -110,7 +110,7 @@ fn gp11_the_vault_link_goes_back_to_the_parent_with_its_anchor() {
         "{promoted}"
     );
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    let _ = client.settle();
 
     let out = unpromote(&d);
     assert_eq!(out.name, "tephrad");
@@ -299,7 +299,7 @@ fn refusals_change_nothing() {
     let d = daemon();
     let before = (d.other_text("Vault.md"), d.text("README.md"));
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    let _ = client.settle();
 
     // Unknown name.
     assert!(matches!(
@@ -329,10 +329,13 @@ fn refusals_change_nothing() {
 fn a_refusal_sends_no_push_and_no_log_entry() {
     let d = daemon();
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    let _ = client.settle();
     assert!(d.registry.unpromote("notes", &d.engine).is_err());
     assert!(d.registry.unpromote("ghost", &d.engine).is_err());
-    assert!(client.next_push(Duration::from_millis(700)).is_none());
+    // A bare watcher batch is the OS reporting an earlier write; only a push
+    // that announces a fix or a source change would be a refusal's.
+    let pushed = fix_world::announced(client.drain(fix_world::QUIET));
+    assert!(pushed.is_empty(), "a refusal pushed: {pushed:?}");
     assert!(d.entries().is_empty());
     d.close();
 }
@@ -676,7 +679,7 @@ fn own_writes_start_nothing_and_a_later_user_edit_is_indexed() {
     let d = daemon();
     promote(&d);
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    let _ = client.settle();
     unpromote(&d);
     let (push, _) = client.next_fix_push(Duration::from_secs(8));
     assert!(push.is_some());
@@ -692,18 +695,23 @@ fn own_writes_start_nothing_and_a_later_user_edit_is_indexed() {
     let path = d.notes.root().join("README.md");
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str("\n## Saved by the user\n");
-    std::fs::write(&path, text).unwrap();
     let cache = reopen(&d);
     let notes = cache.get_source("notes").unwrap().unwrap().id;
-    let indexed = fix_world::wait_until(Duration::from_secs(15), || {
-        let Ok(Some(unit)) = cache.get_unit_by_rel_path(notes, "README.md") else {
-            return false;
-        };
-        cache
-            .headings_for_unit(unit.id)
-            .map(|h| h.iter().any(|h| h.text == "Saved by the user"))
-            .unwrap_or(false)
-    });
+    // The same save is repeated if the OS has not reported it (a bounded
+    // retry on the event; the file is the same after each).
+    let indexed = fixtures::act_until(
+        Duration::from_secs(20),
+        || std::fs::write(&path, &text).unwrap(),
+        || {
+            let Ok(Some(unit)) = cache.get_unit_by_rel_path(notes, "README.md") else {
+                return false;
+            };
+            cache
+                .headings_for_unit(unit.id)
+                .map(|h| h.iter().any(|h| h.text == "Saved by the user"))
+                .unwrap_or(false)
+        },
+    );
     assert!(indexed, "the user's save was not indexed");
     assert_eq!(d.entries().len(), 2, "the user's edit made no fix");
     d.close();

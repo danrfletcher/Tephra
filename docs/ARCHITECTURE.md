@@ -21,7 +21,8 @@ This page describes `main`. What is not built yet is listed in [Not built yet](#
 | `tephra-parser` | Pure parsing, no I/O and no resolving. Markdown (`pulldown-cmark`): frontmatter, headings, `[[wikilinks]]` (including `[[@source:path]]` and `[[path#^id]]`), `[markdown](links)`, `#tags` and `^block` ids, with every occurrence of an ID kept. Code (tree-sitter, 13 languages): symbols, comment blocks and `// ^id`, `# ^id` and `-- ^id` block IDs. Text of `.docx`, `.pptx` and PDF documents by paragraph, slide or page. |
 | `tephra-cache` | The SQLite database (WAL mode): sources, units (each with a kind, size and `too_large` flag), links, tags, blocks, headings, symbols, a trigram full-text table and per-source scan state. Schema version 2. Versioned: on a schema change it drops and rebuilds rather than migrating, and tries to keep the rows of offline sources. |
 | `tephra-graph` | The in-memory link graph built from the cache: forward links, backlinks, tags, and the link resolver. |
-| `tephractl` | The CLI client: `source add/remove/list`, `status`, `ls`, `search`, `link resolve`, `link refactor`, `block-id`, `backlinks` and `daemon install/uninstall/status`. Holds no state; every change to your files is made by the daemon (see [What Tephra writes](#what-tephra-writes)). |
+| `tephra-remote` | Adapters for GitHub and Google Drive (read side, plus the one Drive upload of PR-11), and what they stand on: the credential-store trait (macOS Keychain; a file store only behind the `test-credential-store` feature) and the API-URL rule, both re-exported by `tephrad`. The adapters read one named repo or one Drive folder; the only write there is is `DriveUploader::replace_media` (new content for a Drive file that exists, one `PATCH` of the media route; nothing creates, deletes, trashes, renames or moves, and the GitHub adapter never writes, enforced by `tests/fence_adapter_surface.rs`). They never follow a redirect and never sleep: a rate limit (E1) is answered as `RateLimited { retry_at }` and a rejected token (E2) as `AuthRejected`, latched until the stored token changes. A non-default base URL is accepted only for a loopback host. In-process fake GitHub and Drive servers (feature `test-support`, loopback only) back the tests. Depends on neither `tephrad` nor `tephra-cache`. |
+| `tephractl` | The CLI client: `source add/remove/list` (GitHub and Drive too), `status`, `ls`, `search`, `fetch`, `pin`/`unpin`, `resolve`, `cache status/set-limit/on/off`, `fixes`, `link resolve`, `link refactor`, `block-id`, `backlinks`, `daemon install/uninstall/status` and `auth github/google/status/logout`. Holds no state (the `auth` commands keep the GitHub and Google credentials in the macOS Keychain through `tephra-remote`, need no daemon and open a socket only for `auth google`'s loopback redirect on `127.0.0.1`); every change to your files is made by the daemon (see [What Tephra writes](#what-tephra-writes)). |
 
 ## How a source plugs in
 
@@ -43,16 +44,28 @@ Sources are independent: a missing or broken source does not corrupt another.
 
 ## The RPC surface
 
-JSON-RPC 2.0 over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) on `127.0.0.1:4812`. Every call needs the local bearer token (a file in the daemon's data directory, mode 0600); it is re-read and checked on every HTTP request and every WebSocket message. The method set is a closed list of 18 (`METHOD_NAMES` in `crates/tephrad/src/rpc/dispatch.rs`, with a test that the dispatch table is exactly that set):
+JSON-RPC 2.0 over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) on `127.0.0.1:4812`. Every call needs the local bearer token (a file in the daemon's data directory, mode 0600); it is re-read and checked on every HTTP request and every WebSocket message. The method set is a closed list of 27 (`METHOD_NAMES` in `crates/tephrad/src/rpc/dispatch.rs`, with a test that the dispatch table is exactly that set). The calls of a GitHub or Drive source, with a captured sample of each answer and refusal, are in [Remote sources](#remote-sources):
 
 - `source.register`, `source.unregister`, `source.list`, `source.rescan`
+- `source.add_github` (`{name, repo, branch?}`): register ONE GitHub repository on ONE branch (default: the repo's default branch). `repo` must be exactly `owner/repo`: an owner alone, `owner/*`, `*/*`, a URL or `owner/repo/extra` is refused with `data.reason` `pick_one_repo` and no request is made to GitHub (no list-all-repos call exists). The name follows the local rules (same checks, same case-insensitive collisions, across local and remote sources). Before anything is stored the daemon checks, with plain reasons in `data.reason` (`auth_required` for no token and for a rejected one, `permission_denied`, `not_found` (no access looks the same as not found, and the message says so), `unknown_branch`, `repo_moved`, `rate_limited`, `invalid_name`, `name_taken`; any other failure is `could not reach GitHub`): the token, the repo, the branch, then lists the WHOLE tree at the branch's head commit (a truncated recursive listing is finished level by level, so no file is lost or doubled; an empty repo, which GitHub answers with 409, registers with 0 files). A refusal changes nothing. The listing is stored as units in state `remote` (kind from the file name alone; size from the tree; 0 bytes cached; no path on disk; symlinks and submodules listed by name, never followed or fetched) and the call returns `{name, kind: "github", repo, branch, commit, files, status, index_done, index_total}` within seconds. A background job then reads each text file once through the API by the blob sha taken at listing (so a branch that moves mid-index never mixes commits), parses it with the same parsers as a local file into links, headings, blocks and symbols, and drops the bytes: no file is created under the data dir. A file over the index cap, a known-binary extension, an LFS pointer and a submodule are listed by name only and never read. `source.list` shows the row with `kind`, `repo`, `branch`, `cache`, `cache_bytes`, `git_bytes`, `status` (`indexing` with `index_done`/`index_total`, then `active`) and `last_scanned_at`; `unit.list` shows `state`, `cache_bytes` and `reason` per entry and never calls GitHub. A rate-limit answer during indexing backs off and the index goes on; a token that goes bad sets `auth_required`. At the next start the daemon answers `source.list` and `unit.list` from the cache with no GitHub call, and a first index that was interrupted is finished then (polling and offline handling come later). A remote source is not renamed, removed, rescanned or watched in this version, and no remote file is ever written, moved or renamed. A vault link `[[@<name>:README.md]]` resolves like any other, and backlinks work both ways. `tephractl source add github <name> <owner/repo> [--branch <b>]` calls it.
+- `source.add_drive` (`{name, folder}`): register ONE Google Drive folder of My Drive. `folder` is a path from My Drive (`Notes/2026`), a file id or a `drive.google.com` folder URL; the name follows the local rules. Before anything is stored the daemon checks, with plain reasons in `data.reason` (`auth_required` for no token and for a rejected one, `permission_denied`, `not_found`, `shared_drive` (a folder in a Shared Drive is refused: only My Drive folders are added), `rate_limited`, `invalid_name`, `name_taken`, `not_a_folder`, `invalid_folder`, `ambiguous_folder` (two folders answer to that path), `whole_drive` (the root of Drive is not a folder to add)): the token, then the folder (one metadata read of the picked folder only), then takes the changes feed's start position, THEN lists the whole folder (breadth first, every page; a shortcut is listed and never followed; a file with two parents is listed once, under the first parent inside the folder; trashed files are left out). The call returns `{name, kind: "drive", folder, folder_name, files, status, index_done, index_total}` within seconds with every entry `remote`, 0 bytes cached, no `alt=media` and no export made. A background job then reads each text kind once (Markdown, text and code by media download; a Google Doc through the `text/markdown` export), parses it for links, headings and blocks and drops the bytes; nothing is written under `remote/<name>/`. Sheets, Slides, Forms, Drawings, shortcuts, binaries and files over 20 MB are listed by name only (kinds `gdoc`, `gsheet`, `gslides`, `gform`, `gdrawing`, `gshortcut`, `document`, `binary`, `prose`, `code`). Two files with one name in a folder: the later (created time, then file id) is `name (2)` for good, the same string in its unit id; a link to the plain name is ambiguous and names both; `[[@src:Plan (2)]]` reaches the later one only. About every 60 s the changes feed is polled: every page is drained, every changed text file read, and the whole result is applied in one transaction together with the new position, so a failure part-way keeps the old position and the page replays. Added, edited, renamed (same file id; the parsed row moves with it and the rename is recorded in the fix log), moved, trashed and deleted files reach the index, and connected clients get one `graph:changed`. A position Drive no longer accepts, or an index cut short before it finished, indexes the folder again from scratch; a finished index survives a restart and resumes from its position. A rate limit shows `syncing` with the retry time; a rejected token shows `auth_required` (`tephractl auth google`); neither removes anything. `tephractl source add drive <name> <folder>` calls it.
+- `unit.fetch` (`{unit}`; `unit` is `@source:path`): puts one file of a remote source in Tephra's content cache, `<data_dir>/remote/<source>/` (GitHub files under `clone/`), at the same relative path, and answers `{unit, path, state, size}` once it is there: `path` is absolute, `state` is `cached` (or the file's own state when it holds edits that are not pushed yet: such a file is returned as it is and never overwritten). It is the only call that downloads a file: nothing is fetched in the background. The body is streamed to a temporary file in the same directory, checked against the listing (size and git blob id), fsynced, renamed into place and the directory fsynced, so a reader never sees half a file; a failure leaves no file and no temporary file, the item `remote`, and the reason in `unit.list` (`reason`, starting `fetch failed:`). Fetches of one file at the same time share one download and one result. Every remote name is mapped to a safe path: `/`-separated parts only, `.`/`..`/empty/control characters/`\\` escaped as `%XX`, `%` itself as `%25`, a `.git` part as `%2Egit`, a name over 255 bytes cut with a hash tail, names that differ only by case kept apart; the mapping is deterministic and never leaves the cache root, and a symlink inside it is never followed. A refusal is a `SOURCE_ERROR` (-32011) with `data.reason`: `unknown_unit`, `not_remote` (a file of a local source), `not_fetchable` (a Google Doc, Sheet, Slides, Forms or Drawing, a shortcut, a symlink, a submodule or a Git LFS pointer; `data.url` is where to open a Google file, `data.kind` says what it is), or why a download failed (`auth_required`, `permission_denied`, `remote_missing`, `server_error`, `rate_limited`, `offline`, `connection_dropped`, `corrupt_body`, `disk_full`, `disk_error`, `unsafe_path`, `in_the_way`). No credential is in any of them.
+- `resolve` (`{unit, keep}`; `unit` is `@source:path`, `keep` is `mine` or `theirs`; atlas-27 PR-11): settles a Drive file that is `needs_attention` with the reason `changed on Drive`. `mine` queues the edit again on the revision Drive has now and answers once it has gone up (up to 10 s; `state` is `cached`, or `pending_upload` when it is still waiting); `theirs` copies the edited file to `<name>.mine` first (`<name>.mine.2`, `.3` … when that name is taken), clears the hold, drops the queue entry and fetches the file from Drive, answering `{unit, keep, state, mine_path, path}` (`fetch_failed` instead of `path` when Drive could not be reached: the hold is cleared all the same and `fetch` brings the file). Refused, with nothing changed, as a `SOURCE_ERROR` with `data.reason` `unknown_unit`, `not_drive` (not a file of a Drive source) or `nothing_to_resolve` (no conflict held for that file, including a second `resolve` of the same one). `tephractl resolve <id> --mine|--theirs` calls it.
+- `unit.pin` (`{unit, confirm?}`) and `unit.unpin` (`{unit}`; atlas-27 PR-12): keep a remote file or folder downloaded. `unit` is `@source:path`; a trailing `/` marks a folder, and the pin is stored as a path prefix (one row per pin in `remote_pins`, keyed by source name, not tied to the items, and kept across a cache schema rebuild), so a folder pin covers the files under it now and the ones a later sync adds, and a file under a pinned folder is never matched by a sibling that only shares the name's start (`Trip Plans` does not cover `Trip Plans-old`). `unit.pin` plans from the index alone, with no request to the remote, and answers `{unit, status, kind, files, total_bytes, skipped, cap_bytes, warning?}`: `files` and `total_bytes` count the files a fetch would download, and `skipped` counts by kind what it refuses (Google Docs, Sheets, Slides and Forms, shortcuts, symlinks, submodules, Git LFS pointers), which is never counted or requested. `status` is `needs_confirm` when `confirm` is not `true` and the total is more than a fifth of the cache limit (exactly a fifth does not ask): nothing is written and nothing is downloaded. Otherwise it stores the pin and answers `pinned` at once, or `already_pinned` with nothing changed; the files then go `remote`, `downloading`, `pinned` in the background, one source at a time through the same coalesced download as `unit.fetch`, and a file added or changed by a later sync is fetched after that sync with no new call. A download that fails leaves the file `remote` with the reason, the other files go on, the pin stays and the next sync tries again; pins and downloads cut off by a restart are finished at the next start. A pin that takes the pins past the cache limit only adds a `warning`: nothing is refused and a pinned file is never dropped (`cache.status` then shows `over_limit` and its own `warning`). A pinned file with edits not sent yet shows `pending_upload`, and `unit.list` marks a covered entry `pinned: true` as soon as the pin is stored. A file deleted on the remote takes its own pin row with it; a deleted file inside a pinned folder drops only that item and its edited copy is kept as `needs_attention`. A Drive file renamed or moved keeps its pin (the pin row gets the new path in the same transaction as the sync, and the file is fetched again under it), and a Drive folder renamed keeps its pin when every file that was under it moved to one other folder that held nothing else; a file that only left a pinned folder is not followed. A pinned GitHub path that is renamed is, for now, a delete plus an add, so its pin is lost. `unit.unpin` removes the pin and nothing else: the files stay cached, are evictable again (unless another pin still covers them), and stay listed with their backlinks; it answers `unpinned`, or `not_pinned` with nothing changed (and `covered_by`, the folder whose pin keeps a file). Both are idempotent, neither writes to the remote nor runs a git command, and a refusal writes no row: `unknown_unit`, `not_remote`, `not_found` (no such path in the source), `invalid_path` (`..`, an absolute or empty part, a path outside the source) and `not_fetchable` (a Google Doc, Sheet, Slide or Form, a symlink, a submodule or an LFS pointer, with `data.url` and `data.kind` as for `unit.fetch`). `tephractl pin <id> [--yes]` calls `unit.pin` and `tephractl unpin <id>` calls `unit.unpin`; neither is replayed after a lost reply.
+- Drive edits (atlas-27 PR-11, G13 and G14). A save into a cached Drive file in `<data_dir>/remote/<source>/` (also a file that was dropped from the cache and is back on disk, E24) is seen by a watcher on that directory, with a scan at start and every 5 s as a net for a dropped event: a copy whose bytes differ from the hash noted when it was fetched becomes `pending_upload`, with one row in the `upload_queue` table (one per file; a second save leaves the row and its `base_revision`, the revision the copy was fetched at, as they are, and the newest bytes are read when they are sent). `pending_upload` outranks `downloading`, `pinned` and `cached` and is outranked only by `needs_attention`. The worker reads Drive's `headRevisionId` right before each upload: equal to the base, the bytes go (one `PATCH` of the media route, read from the cache file as they go out) and the new revision is stored as the item's own; different, no byte is sent and the item is `needs_attention` with `changed on Drive` (a file put back to Drive's own bytes sends nothing and makes no revision). A network error, a 5xx and a 429 retry with the wait 1, 2, 4 … s capped at 60 s and no limit on the tries (a 429's own retry time wins when it is later); the count and the next time are in the row, so the schedule survives a restart, and a rejected token (E2) keeps the entry and goes on after `tephractl auth google`. Drive saying no (404, 403, any other status) is `needs_attention` with `Drive refused the upload: …` and is not retried. The row carries `sending:<md5 of the bytes>` once a send began, so after a kill (E14) a head that moved to exactly those bytes is the upload that landed (the entry completes, no second revision) and a head that moved to anything else is a conflict. A file in `pending_upload` or `needs_attention` is never evicted; a poll never clears the hold. `unit.list` shows the state and the reason of each file; `source.list` gives a Drive source's `pending_upload` count, its `needs_attention` count and the first 20 held files with their reason (`attention`), each left out when there is none, and `tephractl source list` prints `<name>: N pending upload` and `<name>: <path>: needs attention: <reason>`. Neither reads a file body.
+- `cache.status` (no params): what the content cache of remote sources takes, read-only: `{cache_bytes, limit, limit_bytes, over_limit, pinned_bytes, git_bytes, idle_seconds, warning?, sources: [{name, cache, cache_bytes, git_bytes}]}`. `cache_bytes` is the total of the files in state `cached` (the bytes the limit is measured against). `over_limit` is true while `cache_bytes` is above `limit_bytes` and says nothing else. `git_bytes` is what the `.git` folders of the clones take: it is NOT counted toward the limit, is shown on its own and is never evicted (a GitHub source holds plain downloaded files under `clone/`, so it reads 0, until Dan makes a real git clone there: then it is that clone's `.git`). `warning` appears when pinned files alone take more than the limit: nothing pinned is ever dropped, so the cache stays over the limit and the unpinned files go first.
+- `cache.set_limit` (`{limit}`): changes the limit at once, saves it to `cache_limit` in `config.toml` (the whole file is checked and written through a temporary file and a rename, so a failed save leaves the old file and the old limit), and runs an eviction pass without waiting. `limit` is a number and a unit: `MB` and `GB` (1000-based), `MiB` and `GiB` (1024-based), case-sensitive, one optional space; `0` is accepted (it drops every file that is allowed to go; the same rule loads a `cache_limit = "0"` from the config file). `abc`, `-5MB`, `1.5.2GB`, an empty value, a number without a unit and a value above the largest `u64` are refused with a `SOURCE_ERROR` (-32011) whose `data.reason` is `bad_limit` and whose message says why and names the limit that stays; nothing changes. It answers what `cache.status` does plus `{previous, dropped, freed_bytes}` for the pass it ran. The default limit is 10 GB.
+- `source.set_cache` (`{name, cache}`, `cache` a boolean): the per-source cache flag, default on, kept across restarts in the cache index. With it on, a fetched file stays until the limit needs the room. With it off, a fetched file is dropped about 10 minutes after it was last used, whether or not the cache is over the limit; turning it on again ends those drops. It answers `{name, cache, was, dropped}` and runs a pass at once. A name that is not a source is `unknown_source` and a source on a local folder is `not_remote`, both with a plain message and nothing changed. `source.list` and `unit.list` show the flag as `cache`, with `cache_bytes` and `git_bytes`. `tephractl cache on|off <source>` calls it.
+- Eviction (G12, G20). A pass runs every 30 seconds and right after `cache.set_limit` and `source.set_cache`. It drops cached files, least recently used first (`last_used`, set by `unit.fetch`), until the total is at or under the limit; a source with its flag off has every idle file dropped whatever the total. A file is NEVER dropped when: it is pinned, or sits under a pinned folder (a pin wins over the limit and over the flag); it holds edits that are not pushed (`pending_upload`, `not_pushed`, or a queued edit); it is being downloaded; or it was used in the last 10 minutes. So the cap is soft: a fetch never fails or waits because of it, the cache can sit over the limit for up to 10 minutes, and a pass that finds nothing to drop writes nothing. Dropping a file means: check that the copy is still what Tephra wrote (a GitHub file by git blob id; a Drive file by a hash of its bytes noted in the cache index when it was downloaded, because a Drive listing has no checksum and a size alone misses an edit of the same length; a changed file, or a Drive file with no hash noted, is treated as a local edit and kept), claim the row with one conditional update (`cached` to `remote`; a fetch that touched `last_used` after the pick wins and the file stays), check again, delete the file through the same path rules as `unit.fetch` (never outside `<data_dir>/remote/<source>/`, a symlink is never followed), then remove the folders it left empty, up to but never including the cache root or a `.git`. The item goes back to `remote`: it stays in `unit.list`, keeps its size and its backlinks, and `unit.fetch` brings it back. A delete that fails (permission, I/O) puts the row back to `cached` and logs the reason; a crash between the delete and the row update is repaired at the next start (a `cached` row whose file is gone becomes `remote`; a `remote` row whose file is still there and is still what Tephra wrote becomes `cached` again, so it counts toward the limit and can be dropped again; a file that differs is left exactly as it is), with no byte counted twice or below zero. Eviction makes no request at all to the remote: it works with the source `offline` or `auth_required`, and it never deletes, moves or renames anything on GitHub or Drive. It writes no git data, and a clone that has a `.git` is never evicted from (its files are Dan's working tree, not a cache). The test-only config key `cache_idle_seconds` (1 to 86400) shortens the 10 minutes; it is not meant for use.
+- A GitHub source's git clone (G13, G15, E12, E23). Tephra never creates a clone: when Dan has made one himself at `<data_dir>/remote/<source>/clone/` (a `.git` directly in it, not a link), the daemon looks after it; a `clone/` without a `.git` is the plain cache above and none of this applies. The numbers: `source.list` and `unit.list` carry `not_pushed` (the files that differ from the remote tip) and `behind` (commits of the tracked branch the clone lacks), both left out of `unit.list` and 0 in `source.list` for a source with no clone. `not_pushed` counts every file Dan changed since the merge base of his HEAD and the tip: edits (staged or not), new files, deleted files, and files that exist only in unpushed commits; a file edited and committed counts once, and an untracked file that is byte for byte the tip's own does not count (decided from one `git diff --raw` of HEAD and the tip: no git call per file, so 10,000 new files count in well under 5 s). Each counted file has item state `not_pushed` (precedence `needs_attention` > `not_pushed` > `downloading` > `pinned` > `cached` > `remote`; a `pending_upload`, `downloading` or other-reason `needs_attention` file keeps its own state), and goes back to `pinned`, `cached` or `remote` when its content is the tip's again. `tephractl source list` prints `<name>: N changes not pushed` (`1 change not pushed` for one, no line for 0) and `<name>: behind by N` under the source. The count is redone after every sync (the 60 s poll, whether or not the API poll found anything) and about 250 ms to 1 s after a save in the clone (the watcher's debounce; events under `.git` are dropped), and it survives a restart in the `remote_clone_state` table. The pull rules, on every sync: `git fetch` of the tracked branch (it writes only inside `.git`); then, ONLY when the clone is on the tracked branch, clean (no tracked edit, no untracked file) and strictly behind (behind, not ahead), `git merge --ff-only --no-overwrite-ignore` (git then also refuses to replace one of Dan's ignored files, such as a `.env` upstream starts tracking; the pass leaves it, and the clone stays behind), after which cached files hold the new content, the listing updates and `graph:changed` goes out. In every other state (local commits, edits, untracked files, ahead and behind, another branch) nothing in the clone moves: the working tree, index, HEAD, branch and reflog are exactly as they were, and `source list` shows `behind by N`. When both sides have commits the other lacks, the source stays `active` and carries the note `the clone and GitHub have diverged; ... run `git pull --rebase` in the clone yourself`: that note is the only guidance, Tephra merges and rebases nothing, and `git rev-list --merges` stays empty. A file changed on both sides since the merge base is `needs_attention` with the reason `changed locally and on GitHub; run `git pull --rebase` in the clone yourself ...`; a file changed on one side keeps its normal state. A force-push (the tip recorded at the last good pass is not an ancestor of the new tip, whether the branch was replaced or moved back so the new tip is an ancestor of the old one) is never pulled, whatever the clone's state: the source goes `needs_attention` with the reason `history rewritten on GitHub; ... run `git pull --rebase` yourself ...`, nothing in the clone is touched, and the old tip stays recorded so the flag stays until Dan's own git moves the clone off the old history (HEAD no longer holds the old tip and is the new tip or has it below his commits). A clone that is not on the tracked branch, a failed fetch (`offline` or `auth_required` with a reason starting `git fetch failed:`; the last counts are kept) and a clone in the middle of a rebase, merge, cherry-pick or revert (or holding `index.lock`: that pass is skipped) are told the same way or left alone. These statuses are written only over `active` or over a status this pass wrote, so the poller's own statuses and this pass never overwrite each other, and a poll that sees a file deleted on GitHub never deletes a file in a clone. Tephra never commits, pushes, rebases, resets, stashes, checks out or force-fetches: the only git commands the daemon runs are `fetch`, `rev-parse`, `rev-list`, `merge-base`, `diff`, `status`, `ls-files` and `merge --ff-only --no-overwrite-ignore <ref>`, checked against an allowlist before a process starts (`crates/tephrad/src/remote/clone_state.rs`), with no token on any command line (git uses the clone's own `origin` and credential helper). A `git` program other than the one on the path is a test hook only.
 - `source.promote` (`{name, root}`): a folder strictly inside a registered source becomes the source `name`. `root` is made canonical like `source.register`'s (a symlink out of the parent is refused as `not_inside_a_source`). Ownership of a file is the deepest registered root containing it, so the folder's files leave the parent and the parent never scans, watches or lists the folder again (the `promoted_roots` table, which a cache rebuild never drops, says which folders a source gave up). It works at any depth and for a folder inside an Obsidian vault; a folder that already holds a promoted source is fine, and that source stays its own. The order is fixed: one transaction writes the registry row, the exclusion, the fix-log entry (kind `promote`: `old` is the folder's path in the parent, `new` is `@name:`) and the pending list of every link that has to change; then the cached units are re-owned in place (no file is ever in two sources); then each file is rewritten by the same write loop as any fix, with no approval step (a link that crosses the new border gains or changes its `@source:` prefix, and one inside the folder spelled from the parent's root becomes relative to the new root, shortest unique; anchors and aliases stay; only wikilinks change); then the new source is scanned and watched and ONE `graph:changed` goes out, with `sources_changed: [{kind: "promoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start (the rows are re-owned, then the pending list is retried). A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `is_a_source_root`, `not_inside_a_source`, `not_a_folder`, `not_readable`, `source_offline`, `invalid_name` or `name_taken` (compared without regard to case). `source.register` still refuses a root nested in, or above, a registered one: promote is the only way to nest. The reply is `{name, root, parent, folder, units_moved, files_changed, deferred, status}`. `tephractl source promote <name> <path>` calls it.
+- `source.unregister` (`{name, force?}`) of a GitHub or Drive source (atlas-27 PR-13): the daemon decides. It looks at the clone (a pass that makes no request) or the Drive cache as they are on disk, and counts what the remote does not have, the same rows `source.list` shows: `not_pushed` (GitHub), `pending_upload` (a Drive item or a queued upload) and `needs_attention` (a Drive conflict holding the person's version). Without `force` a non-zero count is refused with nothing changed and no event: a `SOURCE_ERROR` whose `data` is `{reason: "unsent_work", not_pushed, pending_upload, needs_attention}`. `force` must be the JSON boolean `true` (or `false`, or absent); any other value is invalid params and nothing is removed. After the first look the source's workers are paused (no poll request, no upload, downloads stop at their next chunk, clone passes wait on the clone lock) and the count is taken again just before the delete, so an edit saved in between is refused and survives. Then, in order: `remote/<name>/` is deleted (a link in it is unlinked, never followed; a failure leaves the source whole so a retry finishes), the watchers stop, every row of the source goes in ONE transaction (`remote_sources`, `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`, `remote_copy_stamps`, `remote_copy_revisions`, `remote_clone_state`), the hub's in-memory state for the name is dropped (a source added again under it starts fresh and is served by a new poller), and ONE `graph:changed` carries `sources_changed: [{kind: "removed", name}]`. A removal makes no request to GitHub or Drive (offline or `auth_required` too), never runs a writing `git` command (a clone is discarded by deleting its directory), and never touches the credential store. At start-up a directory under `remote/` that no source owns (a removal cut short) is deleted. Local sources are unchanged; `force` does nothing for them. `tephractl source remove <name> [--force]` calls it.
 - `source.unpromote` (`{name}`): the reverse of `source.promote`. The promoted source `name` folds back into the source it was promoted out of, and the link rewrite goes the other way. The order is the promote's, with one difference: ONE transaction writes the fix-log entry (kind `unpromote`: `old` is `@name:`, `new` is the folder's path in the parent) and the pending list of every link that has to change, moves the cached files back to the parent under the folder, and removes the source's registry row, its `promoted_roots` row and the parent's exclusion of the folder (a file row cannot outlive its source, so the move is inside the transaction, not after it); then the promoted source's watcher stops and the parent's reads the folder again; then each file is rewritten by the same write loop as any fix, with no approval step (a link that crossed the border returns to `@parent:full/path` or to a shortest-unique name within one source; a link inside the folder loses the `@parent:` prefix, and one spelled from the folder's root becomes relative to the parent's root; anchors and aliases stay; only wikilinks change); then ONE `graph:changed` goes out, with `sources_changed: [{kind: "unpromoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start from the pending list. A source that was itself promoted out of `name` stays promoted and becomes a child of `name`'s parent. A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `unknown_source`, `not_promoted` (a normally registered source, or a promoted one whose parent was unregistered: it is top-level) or `source_offline` (the parent is offline). `source.unregister` of a promoted source does exactly this (same rewrites, same log entry, same push); of any other source it only deletes its rows, and an unregistered parent leaves the sources promoted out of it as independent top-level sources, with no rewrites. The reply is `{name, parent, folder, units_moved, files_changed, deferred, status}`. It is not an undo: the `promote` entry stays in the fix log, `unpromote` is a second entry above it, and there is no method that undoes or reverts a fix. `tephractl source unpromote <name>` calls it.
 - `source.rename` (`{name, new_name}`): the source `name` is called `new_name` from now on, and every `@name:` link in every source is rewritten to `@new_name:`. It works for a normal source and for a promoted one. The order is the promote's: validate (a refusal changes nothing and sends nothing); pause the watchers; then ONE transaction renames the registry row and everything the cache holds by name (the `promoted_roots` rows and the pending list), writes the fix-log entry (kind `source_rename`: `old` is `@name:`, `new` is `@new_name:`) and stores the pending list of every file with a link to rewrite, so a kill after it is finished at the next start; the units and scan state belong to the source by id and do not move, so every `unit.list` and `source.list` id reads `@new_name:` at once and `@name:` no longer resolves; the source's watcher moves to the new name; then each file is rewritten by the same write loop as any fix, with no approval step; then ONE `graph:changed` goes out, with `sources_changed: [{kind: "renamed", name: new_name, old_name: name}]` and the entry in `fixes`. Only the prefix of a link changes: wikilinks, embeds (`![[@name:...]]`), frontmatter-property links and block links (`[[@name:path#^id]]`, anchor kept) are all rewritten, an alias is kept, a link in a code file changes in its comment text only, and a plain Markdown link or any prose around a link is never touched. A document (PDF, Word, PowerPoint) is never written: its links are logged `needs_manual_fix`. A file that is read-only, changed under the write loop, or in an unwritable folder is left (or retried, with bounded back-off) and the reply is `partial` with `deferred` set; the other files are rewritten. The rename's own writes are recorded as Tephra's own (path, size, mtime), so they start no watcher fix and no second log entry. `source.rename` to the source's own name is a success that does nothing: no rewrite, no log entry, no push. Rename, promote, unpromote and every other fix are serialised by one gate, never interleaved. The reply is `{name, new_name, files_changed, deferred, status}`. `tephractl source rename <old> <new>` calls it.
 - Refusals (G14). Every refusal of `source.register`, `source.promote`, `source.unpromote` and `source.rename` is a `SOURCE_ERROR` (-32011) with a plain-English sentence in `error.message` and a stable string in `error.data.reason`, the same over HTTP and WebSocket. A client matches `data.reason`: `invalid_name`, `name_taken`, `not_inside_a_source`, `is_a_source_root`, `not_a_folder`, `source_offline`, `nested_source`, `unknown_source` or `not_promoted` (`source.register` and `source.promote` also answer `not_readable` for a root or folder they cannot read). `source.rename` can answer `invalid_name`, `name_taken`, `unknown_source` and `source_offline`; `source.promote` the path reasons and the name reasons; `source.unpromote` `unknown_source`, `not_promoted` and `source_offline`; only `source.register` answers `nested_source` (a root inside, or above, a registered one) or `is_a_source_root` (the same root). A new name is not empty, at most 64 characters, has no whitespace or control character, none of `/ \ @ : # ^ | [ ] *`, and is not `.` or `..`; it is compared without regard to case with every existing name, so `Notes` is taken when `notes` exists. The name rules apply to a new name only: a source registered under a name that breaks them is never re-checked, and can be renamed away. A refusal changes nothing: the registry, the cache, the files, the fix log and the pushes are as they were.
 - `unit.resolve_link`, `graph.get_backlinks`, `graph.get_forward_links`, `graph.get_edges`
 - `link.preview_refactor` and `link.apply_refactor` (`{source, old_path, new_path}`): the links a file move would break, and the rewrite that fixes them. See [What Tephra writes](#what-tephra-writes).
-- `block.ensure_id` (`{unit, line}` or `{unit, symbol}`): gives a block an ID, or returns the one it has, as `{id, link, created}`. See [What Tephra writes](#what-tephra-writes).
+- `block.ensure_id` (`{unit, line}` or `{unit, symbol}`): gives a block an ID, or returns the one it has, as `{id, link, created}`; `unit` may be a file of a GitHub or Drive source, which is written by one commit or one new revision (see [Remote files](#remote-files-atlas-27-pr-15)). See [What Tephra writes](#what-tephra-writes).
 - `fix.list` (`{since?, limit?}`): the fix log, newest first, as `[{id, time, kind, sources, old, new, files_changed, status}]`. `time` is epoch seconds; `kind` is `rename`, `move`, `promote`, `unpromote`, `source_rename` or `uncertain`; `new` is `null` for an `uncertain` entry, which also has a `message` saying why (for example `vanished, no certain pair: links broken`); no other kind has a `message`; `status` is `applied`, `partial`, `needs_manual_fix` or `uncertain`. `since` (epoch seconds, 0 or more) keeps the entries at or after it. `limit` is 1 or more, default 50, and anything over 1000 is cut to 1000; a `limit` of 0, a negative or fractional number, or a `since` that is not a non-negative integer is `invalid_params`. It only reads. `tephractl fixes` prints it. See [The fix log and pending fixes](#the-fix-log-and-pending-fixes).
 - `link.rename_event` (`{old_path, new_path}`, two absolute paths): a client says a file or folder was renamed, and Tephra fixes the links to it now. It is exact: the two paths are the rename, and nothing is guessed from names or content. Each path is made canonical like `source.register`'s and placed in the source with the longest root (a symlinked or `..` route is the same source). The reply is exactly one of `{status: \"applied\", files_changed}`, `{status: \"partial\", files_changed, deferred: [{file, reason}]}`, `{status: \"already_applied\"}` or `{status: \"nothing_to_fix\"}`, never a bare acknowledgement. `files_changed` counts the linking files written (for a folder, the total over all its files). `partial` is sent only after the files left over are in `pending_fixes`; the reply is sent after the writes and the log entry and before any rescan, and the daemon's own `graph:changed` push (with the `fixes` entry) follows. The fix log decides what an event means: the same rename again, or an earlier one of a chain, is `already_applied`; a late `A to B` whose file has since moved to `C` is fixed to `C`; a rename back (`Plan` to `Training Plan` to `Plan`) is a new fix because its entry is newer; an event that disagrees with a hash-guess fix the watcher already made wins, and the links the guess wrote are re-pointed. A case-only rename (`Plan.md` to `plan.md`) is a rename on any disk: the old name counts as in use only when it is on disk spelled exactly so, which a case-insensitive disk's `stat` does not tell, and the last segment of each path keeps the case the client gave. A rename that no file links to is still logged (the entry is what makes a repeat `already_applied`) and is answered `{status: \"applied\", files_changed: 0}`, not `nothing_to_fix`: `files_changed: 0` is not an error. `nothing_to_fix` is an equal pair, an old name that is a file again, a new path that is neither on disk nor in the log, a path in an ignored directory or `.tephraignore`, and a file moved outside every source (that one is also logged `uncertain`, \"vanished, moved outside sources\"). A path in no source is a `SOURCE_ERROR` (-32011) with `data.reason` `not_inside_a_source`. A missing, empty, relative or non-string path is `INVALID_PARAMS`. The watcher's own pairing of the same rename asks the same log first, so the two signals fix a rename once whichever comes first.
 - `unit.list`: one folder of a source (`{source, folder?, recursive?}`), each entry `{id, name, rel_path, kind, size, mtime, title?}`, folders first then by name. Files come from the cache through a read-only connection; folders of an online source come from the disk (so empty folders show), and an offline source is listed from the cache alone with `offline: true`. `tephractl ls <source> [folder] [-r]` prints it.
@@ -71,7 +84,7 @@ Every automatic link fix is recorded, and work that could not be finished is kep
 
 ## What Tephra writes
 
-Tephra reads your files and never changes them, except through exactly four writers. Nothing else (a scan, a search, a resolve, `ls`) writes to a source. Each of the four writes a temp file beside the original, syncs it and renames it into place, and checks the file's size and mtime first: if the file changed since it was read, nothing is written.
+Tephra reads your files and never changes them, except through exactly four writers (for a GitHub or Drive source see [Remote files](#remote-files-atlas-27-pr-15) below). Nothing else (a scan, a search, a resolve, `ls`) writes to a source. Each of the four writes a temp file beside the original, syncs it and renames it into place, and checks the file's size and mtime first: if the file changed since it was read, nothing is written.
 
 1. **`link.apply_refactor`** rewrites the links in other files that a moved file would break. It never moves the file itself.
 2. **`block.ensure_id`** adds an ID to one block: ` ^id` at the end of a note paragraph, or `// ^id`, `# ^id` or `-- ^id` at the end of a code symbol's definition line. It changes nothing else, and never creates a duplicate.
@@ -86,6 +99,1256 @@ Tephra reads your files and never changes them, except through exactly four writ
 
 4. **The automatic link fix** (see [The fix log and pending fixes](#the-fix-log-and-pending-fixes)). After a rename, a move, a `source.promote`, a `source.unpromote` or a `source.rename`, it rewrites only the wikilinks that named the old target in the files that linked to it, and changes nothing else in them. Each fix is one log entry; a file it cannot write is kept in `pending_fixes`, never written half-way. A document (`.docx`, `.pptx`, PDF) is never opened for writing; it is kept as `needs_manual_fix`.
 
+### Remote files (atlas-27 PR-15)
+
+The writers above that rewrite a file also reach the text files of a GitHub or Google Drive source, but never through a file on disk and never through the clone or the content cache. A writer that reaches a remote file does the one thing the remote allows and nothing else.
+
+- **`block.ensure_id` on a remote unit** (`@github-atlas:docs/setup.md`, `@gdrive:Notes/Plan.md`) takes the same arguments and gives the same `{id, link, created}` as for a local file, with the same placing rules (a paragraph gets ` ^id`, a code definition gets `// ^id`, `# ^id` or `-- ^id`; a heading, a blank line, frontmatter, a code fence and a table rule line are refused or answered with `id: null`; CRLF, a missing final newline and multibyte text are kept). It does the work in one attempt and queues nothing: a refusal changes nothing, and the same call made again later is the retry.
+  - **GitHub:** the file is read at the tip of the tracked branch through the API, and ONE non-forced commit of that one file is made on that branch (git-data calls for the blob, tree and commit, then one `PATCH` of the branch's ref; the file's mode is kept). The clone is not written: its `HEAD`, index, working tree and reflog are as they were and `tephractl source list` shows it `behind by 1` until Dan's own pull. The call is refused, with nothing sent, when the clone holds an unsaved or unpushed change to that file. A branch that moved while the commit was made, a protected branch, a rate limit, a rejected token and an unreachable GitHub are each refused with the reason, and nothing is committed.
+  - **Drive:** the file's head revision is read, and ONE new revision is made with `DriveUploader::replace_media` after a last check that the head has not moved (`file changed, try again` when it has). A file that has an edit waiting to be sent (`pending_upload` or `needs_attention`) is refused. A native Google Doc, Sheet, Slides, Form or shortcut, a file over 20 MB and a non-UTF-8 file are refused with no request made. A file named by its Drive id is written by that id, so two files with one name each get their own revision, and a name that is unsafe as a path is never used as one. The upload carries the ETag of the read just before it as `If-Match`, so a change that lands while the bytes are on their way is refused (412, `file changed, try again`). That header has been checked only against the in-process fake: whether Google Drive honours `If-Match` on `PATCH /upload/drive/v3/files/{id}?uploadType=media` is NOT confirmed against the real service (Drive v3 documents no ETag on the file resource and no precondition on media uploads), and a `files.get` that sends no ETag sends no precondition. So the write is also checked AFTER it: the file's revision list (`files.revisions.list`, ids only) must have the revision the write made right after the one it was planned on. If another revision came between, the write replaced that edit: the new text stays (it is not undone or sent again), the copy and the index follow it, and the answer says the other edit is in the file's version history in Google Drive (a block ID is refused with that message; a link fix's row becomes `needs_manual_fix` with it). A revision list that cannot be read, or has no such pair, claims nothing.
+  - **Both:** a file that is not UTF-8 text, a Git LFS pointer, a symlink and a submodule are refused. The index, the file's revision or blob sha and the size are updated together with the new text, so the new ID is found by `graph.get_backlinks` and `search "^^"` at once. A cached copy is refreshed and stays `cached`; an uncached file stays `remote` with 0 bytes kept (the read drops its bytes). Two calls at once on one file are serialised by the per-file lock, and the second reads what the first wrote.
+- **The link fix after a rename** (the second writer's remote side). A rename, a move or a folder rename seen by the poll of a Drive source is logged and fixed like a GitHub one (`fix.list`): each text file that links to the renamed file gets ONE new revision with its links changed and nothing else, and the renamed file and its folder are not touched. A linking file with an edit waiting to be sent, or one that changed since the index read it, waits and is fixed at a later sync; a Google Doc that links is left, with the reason in the entry. A fix that waits shows as `partial` until it is done.
+- **What stays fenced.** Nothing is deleted, moved or renamed on a remote (Drive's only write is a `replace_media` upload to a file's own id; GitHub's only writes are the git-data calls of one commit and the `PATCH` of the tracked branch's ref, never forced). A native Google Doc is never read or written by these paths. A read for a block ID or a fix drops its bytes again. No credential is in an answer, a refusal or a file of the data directory.
+
+## Remote sources
+
+This is the reference for the calls, answers, refusals, states and pushes of a GitHub or Google Drive source (atlas-27). It is written for a client such as Atlas, the separate app that talks to the daemon over the RPC below; Tephra itself has no window, tray or file-system mount (see [What stays out](#what-stays-out)). Every JSON block in this section is what a real `tephrad` answered in `crates/tephrad/tests/remote_rpc_reference.rs`, which starts a daemon in front of a fake GitHub and a fake Drive and compares each block with the answer, key by key and string by string. The only values compared by type are the times, the commit id and the size of a clone's `.git`, which change from run to run. The data directory is shown as `/data/tephra`. If a block here and the daemon ever disagree, that test fails.
+
+Each block names itself in `sample`. A call has a `request` (`method` and `params`) and a `response`: `result`, or `error` with `code`, `message` and, usually, `data.reason`. A refusal is `-32011` (`SOURCE_ERROR`) unless the sample shows another code. Refusals change nothing. The same calls over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) answer the same.
+
+### Sign-in and where the daemon talks
+
+- **No credential is ever in an answer.** A token lives only in the credential store (the macOS Keychain). It is never in `config.toml`, the cache database, a log line, an RPC answer, an error message or a file of the data directory. `crates/tephrad/tests/remote_reference_no_secrets.rs` runs every call of this section, and a refusal for each reason, with a token that is a known string, and searches every answer, the logs and the whole data directory for it.
+- **The credential store is a trait.** `CredentialStore` in `crates/tephra-remote/src/credentials/mod.rs` has `get`, `set` and `delete` for one secret per provider (`github`, `google`). The macOS Keychain is the one the product uses. A file store exists only in a build with the `test-credential-store` feature, and `test_credential_file` in `config.toml` is a startup error in any other build. `tephractl auth status` reads the store and prints `signed in` or `auth_required` per provider; `tephractl auth github`, `auth google` and `auth logout` write it. No RPC method signs in.
+- **The adapters read their base URLs from config.** Nothing is compiled in but the defaults, `https://api.github.com` and the Google endpoints. `github_api_url` and `drive_api_url` in `config.toml` replace them; each must be `https://`, or `http://` on a loopback address (`127.0.0.1`, `::1`, `localhost`), and anything else is a startup error. They exist so a test can point the daemon at a fake server, and are marked TEST ONLY in the config file `tephrad` writes. `google_client_json` (the path to your own Google OAuth client file) and `cache_limit` (a number and a unit, default `10 GB`) are the two keys a person sets.
+- **Test-only keys:** `github_api_url`, `drive_api_url`, `test_credential_file` and `cache_idle_seconds`. The fake servers listen on `127.0.0.1` only, and every test picks its own ports and data directory, so tests run side by side.
+
+### Adding a source
+
+`source.add_github` takes `{name, repo, branch?}` and `source.add_drive` takes `{name, folder}`. Each answers within seconds, with every file listed and nothing on disk, and the text of the files is read once in the background (`status` `indexing`, then `active`). `index_done` and `index_total` count the text files read. The first call below is the GitHub answer (`commit` is the tip the listing was made at); the second is Drive's (`folder` is the folder's Drive id, `folder_name` its name).
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "result": {
+      "branch": "main",
+      "commit": "572b889ce77d41ddeddfe6d384e2b1f100e5f73d",
+      "files": 4,
+      "index_done": 0,
+      "index_total": 3,
+      "kind": "github",
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas",
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_github"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "folder": "Notes",
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "result": {
+      "files": 5,
+      "folder": "fld",
+      "folder_name": "Notes",
+      "index_done": 0,
+      "index_total": 3,
+      "kind": "drive",
+      "name": "gdrive",
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_drive"
+}
+```
+
+A call is refused, with nothing registered, with one of these `data.reason` values. `auth_required` means no token is stored, or the provider rejected it. `permission_denied` and `not_found` are told apart where the provider tells them apart (GitHub answers the same for a missing repo and one the token cannot see). `unknown_branch` and `repo_moved` are GitHub's; `shared_drive`, `not_a_folder`, `invalid_folder`, `ambiguous_folder` and `whole_drive` are Drive's. `rate_limited`, `invalid_name` and `name_taken` apply to both, and `pick_one_repo` is the refusal of anything but `owner/repo`. When the provider cannot be reached the refusal has no `data.reason`: the message starts `could not reach`.
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "missing",
+      "repo": "danrfletcher/missing"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "not_found"
+      },
+      "message": "danrfletcher/missing was not found: GitHub answers the same when the repository does not exist and when the token has no access to it"
+    }
+  },
+  "sample": "source.add_github refused: not_found"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "everything",
+      "repo": "danrfletcher"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "pick_one_repo"
+      },
+      "message": "\"danrfletcher\" is not one repository: give owner/repo (pick one repo; a whole account or a list of repos cannot be added)"
+    }
+  },
+  "sample": "source.add_github refused: pick_one_repo"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "notes/work",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "invalid_name"
+      },
+      "message": "\"notes/work\" is not a usable source name: it must not contain any of / \\ @ : # ^ | [ ] *"
+    }
+  },
+  "sample": "source.add_github refused: invalid_name"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "GitHub-Atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "name_taken"
+      },
+      "message": "a source named \"GitHub-Atlas\" (or differing only in case) already exists"
+    }
+  },
+  "sample": "source.add_github refused: name_taken"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "folder": "No Such Folder",
+      "name": "nothing"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "not_found"
+      },
+      "message": "no folder named \"No Such Folder\" in My Drive"
+    }
+  },
+  "sample": "source.add_drive refused: not_found"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "auth_required"
+      },
+      "message": "no GitHub token is stored: run `tephractl auth github` first"
+    }
+  },
+  "sample": "source.add_github refused: auth_required"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "folder": "Notes",
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "auth_required"
+      },
+      "message": "no Google sign-in is stored: run `tephractl auth google` first"
+    }
+  },
+  "sample": "source.add_drive refused: auth_required"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "rate_limited"
+      },
+      "message": "GitHub is rate limiting this token: try again in a few minutes"
+    }
+  },
+  "sample": "source.add_github refused: rate_limited"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "message": "could not reach GitHub: unreachable: connection failed"
+    }
+  },
+  "sample": "source.add_github refused: offline"
+}
+```
+
+### Listing
+
+`unit.list` (`{source, folder?, recursive?}`) never calls the remote. A remote file has `state` and `cache_bytes`; a folder has neither. A file that is not cached has **no path on disk and no path field in the answer**: nothing is written under `<data_dir>/remote/<source>/` until a file is fetched or pinned (`crates/tephrad/tests/remote_fence_no_path.rs` lists that directory after the listing and the index and finds it empty). `size` is the remote's size. `reason` is added when the state needs one, `pinned: true` when a pin covers the file, `not_pushed` and `behind` on the answer when a GitHub source has a clone, and `cache` (the source's cache flag) on every answer for a remote source.
+
+```json
+{
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "docs",
+      "source": "github-atlas"
+    }
+  },
+  "response": {
+    "result": {
+      "cache": true,
+      "entries": [
+        {
+          "cache_bytes": 0,
+          "id": "@github-atlas:docs/Guide.md",
+          "kind": "prose",
+          "mtime": null,
+          "name": "Guide.md",
+          "rel_path": "docs/Guide.md",
+          "size": 29,
+          "state": "remote",
+          "title": "Guide"
+        }
+      ],
+      "folder": "docs",
+      "needs_rescan": false,
+      "offline": false,
+      "recursive": false,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 0,
+    "id": "@github-atlas:README.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "README.md",
+    "rel_path": "README.md",
+    "size": 54,
+    "state": "remote",
+    "title": "Atlas"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: remote"
+}
+```
+
+`source.list` has one row per source. A remote row carries `kind` (`github` or `drive`), `repo` (the Drive folder id for a Drive source), `branch` (`null` for Drive), `path` (`github:owner/repo` or `drive:<folder id>`), `status`, `last_scanned_at` (the last good sync, epoch seconds), `cache`, `cache_bytes`, `git_bytes`, `index_done`, `index_total`, `not_pushed` and `behind`. A Drive row adds `pending_upload`, `needs_attention` and `attention` (the first 20 held files, each `{path, reason}`) when there are any, and a row adds `status_reason` when the status needs one.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "github-atlas",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "active"
+  },
+  "sample": "source.list row: github, active"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132800,
+    "name": "gdrive",
+    "not_pushed": 0,
+    "path": "drive:fld",
+    "repo": "fld",
+    "status": "active"
+  },
+  "sample": "source.list row: drive, active"
+}
+```
+
+### The five statuses of a source
+
+A remote source is in one of these, and the status says nothing is lost: the index, `unit.list` and links keep answering in every one of them.
+
+- `indexing`: the first read of the text files is going on, `index_done` of `index_total`.
+- `active`: the source is in step with the remote as of `last_scanned_at`.
+- `syncing`: the provider is rate limiting the token. `status_reason` says when polling resumes (`HH:MM UTC`); the retry time is the one the provider gave.
+- `offline`: the provider cannot be reached. Nothing downloads; the next good poll returns the source to `active` with no new index.
+- `auth_required`: the provider rejected the token. Run `tephractl auth github` or `tephractl auth google`; nothing is removed meanwhile.
+
+A sixth, `needs_attention`, is a GitHub source whose history was rewritten on GitHub (a force-push) while Dan has a clone: Tephra never pulls it and says what to run.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 0,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132800,
+    "name": "gdrive",
+    "not_pushed": 0,
+    "path": "drive:fld",
+    "repo": "fld",
+    "status": "indexing"
+  },
+  "sample": "source.list row: drive, indexing"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "github-atlas",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "syncing",
+    "status_reason": "rate limited by GitHub; polling resumes at 00:05 UTC"
+  },
+  "sample": "source.list row: github, syncing"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "github-atlas",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "offline",
+    "status_reason": "cannot reach GitHub (connection failed)"
+  },
+  "sample": "source.list row: github, offline"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "github-atlas",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "auth_required",
+    "status_reason": "GitHub rejected the token: run `tephractl auth github`"
+  },
+  "sample": "source.list row: github, auth_required"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 1,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 54,
+    "git_bytes": 29025,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132983,
+    "name": "github-atlas",
+    "not_pushed": 1,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "needs_attention",
+    "status_reason": "history rewritten on GitHub; nothing in the clone was changed, run `git pull --rebase` yourself to bring it to the new history"
+  },
+  "sample": "source.list row: github, needs_attention"
+}
+```
+
+### The eight states of a file
+
+`state` of a remote file is one of `remote`, `downloading`, `cached`, `pinned`, `pending_upload`, `not_pushed`, `needs_attention` and `missing`.
+
+- `remote`: listed, not on disk, `cache_bytes` 0. The state after the listing, after the cache drops a file, and after a failed download (with `reason`).
+- `downloading`: a pinned file is on its way.
+- `cached`: the file is in Tephra's content cache.
+- `pinned`: the file is cached and the cache never drops it.
+- `pending_upload`: a Drive file with an edit saved in the cache that has not gone up yet.
+- `not_pushed`: a file of Dan's own git clone that differs from the tip of the branch on GitHub.
+- `needs_attention`: Tephra will not act without you, with `reason`: `changed on Drive`, `Drive refused the upload: ...`, `deleted on GitHub`, or `changed locally and on GitHub; ...`.
+- `missing`: the file is gone from the remote and its row is kept. The cache index accepts the state and `unit.list` shows it, but nothing in the daemon sets it today: the sample below is a row written to the cache index by the test, not an answer to a change on the remote, and a client should treat the state as reserved.
+
+When more than one applies the highest wins: `needs_attention`, then `pending_upload` and `not_pushed` (equal), then `downloading`, then `pinned`, then `cached`, then `remote`. `crates/tephrad/tests/state_precedence.rs` checks every pair. `missing` is outside the order.
+
+```json
+{
+  "entry": {
+    "cache_bytes": 54,
+    "id": "@github-atlas:README.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "README.md",
+    "rel_path": "README.md",
+    "size": 54,
+    "state": "cached",
+    "title": "Atlas"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: cached"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 29,
+    "id": "@github-atlas:docs/Guide.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "Guide.md",
+    "pinned": true,
+    "rel_path": "docs/Guide.md",
+    "size": 29,
+    "state": "pinned",
+    "title": "Guide"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: pinned"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 0,
+    "id": "@gdrive:Plan.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "Plan.md",
+    "pinned": true,
+    "rel_path": "Plan.md",
+    "size": 25,
+    "state": "downloading",
+    "title": "Plan"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "gdrive"
+    }
+  },
+  "sample": "unit.list entry: downloading"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 25,
+    "id": "@gdrive:Plan.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "Plan.md",
+    "rel_path": "Plan.md",
+    "size": 25,
+    "state": "pending_upload",
+    "title": "Plan"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "gdrive"
+    }
+  },
+  "sample": "unit.list entry: pending_upload"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 54,
+    "id": "@github-atlas:README.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "README.md",
+    "rel_path": "README.md",
+    "size": 54,
+    "state": "not_pushed",
+    "title": "Atlas"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: not_pushed"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 0,
+    "id": "@gdrive:Roadmap.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "Roadmap.md",
+    "reason": "changed on Drive",
+    "rel_path": "Roadmap.md",
+    "size": 23,
+    "state": "needs_attention",
+    "title": "Roadmap"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "gdrive"
+    }
+  },
+  "sample": "unit.list entry: needs_attention"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 0,
+    "id": "@github-atlas:assets/logo.png",
+    "kind": "binary",
+    "mtime": null,
+    "name": "logo.png",
+    "rel_path": "assets/logo.png",
+    "size": 7,
+    "state": "missing"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: missing"
+}
+```
+
+`source.list` shows the same states in sum: a Drive source's held files, and a GitHub source with a clone `not_pushed`.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 25,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132800,
+    "name": "gdrive",
+    "not_pushed": 0,
+    "path": "drive:fld",
+    "pending_upload": 1,
+    "repo": "fld",
+    "status": "active"
+  },
+  "sample": "source.list row: drive, pending_upload"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "attention": [
+      {
+        "path": "Roadmap.md",
+        "reason": "changed on Drive"
+      }
+    ],
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132861,
+    "name": "gdrive",
+    "needs_attention": 1,
+    "not_pushed": 0,
+    "path": "drive:fld",
+    "repo": "fld",
+    "status": "active"
+  },
+  "sample": "source.list row: drive, needs_attention"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 54,
+    "git_bytes": 28448,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132922,
+    "name": "github-atlas",
+    "not_pushed": 1,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "active"
+  },
+  "sample": "source.list row: github, not_pushed"
+}
+```
+
+### Fetching, pinning, settling
+
+`unit.fetch` (`{unit}`) is the only call that downloads a file. It answers with the absolute `path` in Tephra's cache. A Google Doc, Sheet, Slides, Form or Drawing, a shortcut, a symlink, a submodule and a Git LFS pointer have no file: the refusal is `not_fetchable`, with `data.kind` (what it is) and `data.url` (where to open a Google file in the browser).
+
+```json
+{
+  "request": {
+    "method": "unit.fetch",
+    "params": {
+      "unit": "@github-atlas:README.md"
+    }
+  },
+  "response": {
+    "result": {
+      "path": "/data/tephra/remote/github-atlas/clone/README.md",
+      "size": 54,
+      "state": "cached",
+      "unit": "@github-atlas:README.md"
+    }
+  },
+  "sample": "unit.fetch"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "unit.fetch",
+    "params": {
+      "unit": "@gdrive:Budget"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "kind": "gsheet",
+        "reason": "not_fetchable",
+        "url": "https://docs.google.com/spreadsheets/d/s1/edit"
+      },
+      "message": "a Google Sheet has no file to download; open it at https://docs.google.com/spreadsheets/d/s1/edit"
+    }
+  },
+  "sample": "unit.fetch refused: not_fetchable, Google Sheet"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "unit.fetch",
+    "params": {
+      "unit": "@gdrive:Meeting.md"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "kind": "gdoc",
+        "reason": "not_fetchable",
+        "url": "https://docs.google.com/document/d/d1/edit"
+      },
+      "message": "a Google Doc has no file to download; open it at https://docs.google.com/document/d/d1/edit"
+    }
+  },
+  "sample": "unit.fetch refused: not_fetchable, Google Doc"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "unit.fetch",
+    "params": {
+      "unit": "@github-atlas:nothing.md"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "unknown_unit"
+      },
+      "message": "no such unit: @github-atlas:nothing.md"
+    }
+  },
+  "sample": "unit.fetch refused: unknown_unit"
+}
+```
+
+A download that fails refuses with `auth_required`, `permission_denied`, `remote_missing`, `server_error`, `rate_limited`, `offline`, `connection_dropped`, `corrupt_body`, `disk_full`, `disk_error`, `unsafe_path` or `in_the_way`; the file stays `remote`. `not_remote` is a file of a local source.
+
+`unit.pin` plans from the index and, past a fifth of the cache limit, answers `needs_confirm` until it is called again with `confirm: true`. `unit.unpin` removes the pin and leaves the files cached.
+
+```json
+{
+  "request": {
+    "method": "unit.pin",
+    "params": {
+      "unit": "@github-atlas:docs/"
+    }
+  },
+  "response": {
+    "result": {
+      "cap_bytes": 10000000000,
+      "files": 1,
+      "kind": "folder",
+      "skipped": {},
+      "status": "pinned",
+      "total_bytes": 29,
+      "unit": "@github-atlas:docs/"
+    }
+  },
+  "sample": "unit.pin"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "unit.unpin",
+    "params": {
+      "unit": "@github-atlas:docs/"
+    }
+  },
+  "response": {
+    "result": {
+      "kind": "folder",
+      "status": "unpinned",
+      "unit": "@github-atlas:docs/"
+    }
+  },
+  "sample": "unit.unpin"
+}
+```
+
+`resolve` (`{unit, keep}`, `keep` is `mine` or `theirs`) settles a Drive file held as `changed on Drive`. Settling a file twice is refused with `nothing_to_resolve`.
+
+```json
+{
+  "request": {
+    "method": "resolve",
+    "params": {
+      "keep": "theirs",
+      "unit": "@gdrive:Roadmap.md"
+    }
+  },
+  "response": {
+    "result": {
+      "keep": "theirs",
+      "mine_path": "/data/tephra/remote/gdrive/Roadmap.md.mine",
+      "path": "/data/tephra/remote/gdrive/Roadmap.md",
+      "state": "cached",
+      "unit": "@gdrive:Roadmap.md"
+    }
+  },
+  "sample": "resolve"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "resolve",
+    "params": {
+      "keep": "theirs",
+      "unit": "@gdrive:Roadmap.md"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "nothing_to_resolve"
+      },
+      "message": "@gdrive:Roadmap.md is not held for a change on Drive: there is nothing to resolve"
+    }
+  },
+  "sample": "resolve refused: nothing_to_resolve"
+}
+```
+
+### The cache
+
+`cache.status` reads what the content cache of remote files takes. `cache_bytes` is measured against `limit_bytes`; `git_bytes` (the `.git` of a clone) is not. `cache.set_limit` changes the limit now, saves `cache_limit` to `config.toml` and runs a pass; a value that is not a number and a unit is refused with `bad_limit`. `source.set_cache` turns the per-source flag on or off; with it off a fetched file is dropped about ten minutes after its last use.
+
+```json
+{
+  "request": {
+    "method": "cache.status",
+    "params": {}
+  },
+  "response": {
+    "result": {
+      "cache_bytes": 83,
+      "git_bytes": 0,
+      "idle_seconds": 600,
+      "limit": "10 GB",
+      "limit_bytes": 10000000000,
+      "over_limit": false,
+      "pinned_bytes": 0,
+      "sources": [
+        {
+          "cache": true,
+          "cache_bytes": 0,
+          "git_bytes": 0,
+          "name": "gdrive"
+        },
+        {
+          "cache": true,
+          "cache_bytes": 83,
+          "git_bytes": 0,
+          "name": "github-atlas"
+        }
+      ]
+    }
+  },
+  "sample": "cache.status"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "cache.set_limit",
+    "params": {
+      "limit": "5 GB"
+    }
+  },
+  "response": {
+    "result": {
+      "cache_bytes": 83,
+      "dropped": 0,
+      "freed_bytes": 0,
+      "git_bytes": 0,
+      "idle_seconds": 600,
+      "limit": "5 GB",
+      "limit_bytes": 5000000000,
+      "over_limit": false,
+      "pinned_bytes": 0,
+      "previous": "10 GB",
+      "sources": [
+        {
+          "cache": true,
+          "cache_bytes": 0,
+          "git_bytes": 0,
+          "name": "gdrive"
+        },
+        {
+          "cache": true,
+          "cache_bytes": 83,
+          "git_bytes": 0,
+          "name": "github-atlas"
+        }
+      ]
+    }
+  },
+  "sample": "cache.set_limit"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "cache.set_limit",
+    "params": {
+      "limit": "abc"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "bad_limit"
+      },
+      "message": "abc is not a usable cache limit: it does not start with a number; expected a number and a unit, such as \"10 GB\" (units: MB, GB, MiB, GiB); the limit stays 5 GB"
+    }
+  },
+  "sample": "cache.set_limit refused: bad_limit"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.set_cache",
+    "params": {
+      "cache": false,
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "result": {
+      "cache": false,
+      "dropped": 0,
+      "name": "gdrive",
+      "was": true
+    }
+  },
+  "sample": "source.set_cache"
+}
+```
+
+### Writes the remote does not allow
+
+`block.ensure_id` on a remote file writes through the remote (see [Remote files](#remote-files-atlas-27-pr-15)). It is refused with `-32013` and no request to the remote when the file is a Google document, or when an edit of it is waiting to go up.
+
+```json
+{
+  "request": {
+    "method": "block.ensure_id",
+    "params": {
+      "line": 1,
+      "unit": "@gdrive:Budget"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32013,
+      "message": "@gdrive:Budget is a Google document, not a file: Tephra does not write into it, so no block ID can be added"
+    }
+  },
+  "sample": "block.ensure_id refused: Google Sheet"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "block.ensure_id",
+    "params": {
+      "line": 1,
+      "unit": "@gdrive:Plan.md"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32013,
+      "message": "@gdrive:Plan.md has an edit that is not sent yet: try again when it has been uploaded"
+    }
+  },
+  "sample": "block.ensure_id refused: an edit is waiting"
+}
+```
+
+### Removing a source
+
+`source.unregister` of a remote source deletes everything Tephra keeps for it and makes no request to the remote. Work the remote does not have (`not_pushed`, `pending_upload`, `needs_attention`) refuses it with `unsent_work` and the three counts, unless `force` is the boolean `true`.
+
+```json
+{
+  "request": {
+    "method": "source.unregister",
+    "params": {
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "needs_attention": 0,
+        "not_pushed": 0,
+        "pending_upload": 1,
+        "reason": "unsent_work"
+      },
+      "message": "\"gdrive\" holds work that has not reached the remote (1 pending upload); removing it with force discards your local edits and the cache and never touches the remote"
+    }
+  },
+  "sample": "source.unregister refused: unsent_work"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.unregister",
+    "params": {
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "result": null
+  },
+  "sample": "source.unregister"
+}
+```
+
+### Pushes
+
+`graph:changed` is sent to every connected WebSocket client. A sync that found a change in a remote source is ONE push with `source` and `paths`; `paths` is empty, which means the whole source: ask again. A change to the list of sources adds `sources_changed`, a list of `{kind, name}` with `kind` one of `added`, `removed`, `renamed` (also `old_name`), `promoted` or `unpromoted`. A client that ignores the new key asks again, as it did before. Nothing in a push is a credential, a path or file content.
+
+```json
+{
+  "notification": {
+    "method": "graph:changed",
+    "params": {
+      "paths": [],
+      "source": "gdrive"
+    }
+  },
+  "sample": "graph:changed: a remote change"
+}
+```
+
+```json
+{
+  "notification": {
+    "method": "graph:changed",
+    "params": {
+      "paths": [],
+      "source": "gdrive",
+      "sources_changed": [
+        {
+          "kind": "removed",
+          "name": "gdrive"
+        }
+      ]
+    }
+  },
+  "sample": "graph:changed: a source removed"
+}
+```
+
+### What stays out
+
+There is no File Provider extension, FUSE or other mount, `rclone` or Drive-for-desktop dependency or reference: a remote file is on disk only when it was fetched or pinned, and only in Tephra's own cache. `crates/tephrad/tests/fence_headless_no_gui_or_client_deps.rs` fences the dependency tree. Tephra is headless. The client that shows these sources to a person is Atlas, a separate app; this repository has no client code for it.
+
 ## Running the daemon on macOS
 
 `tephractl daemon install` copies `tephrad` to `~/Library/Application Support/tephra/bin/`, signs the copy with a local "Tephra Local" certificate (created in your login keychain the first time) and loads it as a launchd agent (`com.danrfletcher.tephrad`), so it starts at login and is restarted if it exits with a failure. `daemon status` shows whether the agent is installed and running, and `daemon uninstall` removes the agent and the installed copy but keeps the certificate, so a later install keeps its permissions.
@@ -94,7 +1357,6 @@ macOS needs a one-time Full Disk Access grant for the installed `tephrad` before
 
 ## Not built yet
 
-- **Remote sources.**
 - **Rename detection.** `link.apply_refactor` fixes links when you ask it to, and `source.rename` rewrites `@old:` links itself; nothing else notices a rename on its own, and renaming a block ID never renames a file or rewrites links in other files.
 - **Links to a code symbol by name**, for example `#parse_config` in a Python file (code is linked by block ID only).
 - **OCR** for scanned documents: a PDF with no text layer has no readable text.

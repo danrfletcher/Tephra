@@ -542,6 +542,19 @@ impl BlockIdEngine {
             ))
         })?;
 
+        // A file of a remote source is written through the remote (a GitHub
+        // commit, a Drive revision), never on disk here (PR-15).
+        if let Some(outcome) = crate::remote::block_id::ensure(
+            &self.registry,
+            &self.rng,
+            unit,
+            source,
+            rel_path,
+            target,
+        ) {
+            return outcome;
+        }
+
         // A first look, for the early refusals and the file's path. The
         // row is read again below once this request holds the file's
         // lock: a request that waited for another writer of the same
@@ -690,39 +703,7 @@ impl BlockIdEngine {
         let row = cached
             .unit
             .ok_or_else(|| refused(format!("no such unit: {unit}")))?;
-        match row.kind.as_str() {
-            "prose" => {
-                if matches!(target, BlockTarget::Symbol(_)) {
-                    return Err(symbol_needs_code(unit));
-                }
-            }
-            "code" => {}
-            "document" => {
-                return Err(refused(format!(
-                    "{unit} is a document (pdf, docx or pptx): Tephra never writes to documents"
-                )))
-            }
-            "text-other" => {
-                return Err(refused(format!(
-                    "{unit} is a text file of another type: block IDs go only into prose files (md, markdown, txt, org, rst, adoc) and code files with a bundled grammar"
-                )))
-            }
-            _ => {
-                return Err(refused(format!(
-                    "{unit} is a binary file: Tephra never writes to binary files"
-                )))
-            }
-        }
-        if row.too_large {
-            return Err(refused(format!(
-                "{unit} is over the size limit and is indexed by name only"
-            )));
-        }
-        if let Some(c) = unlinkable_char(rel_path) {
-            return Err(refused(format!(
-                "{unit} has a '{c}' in its path, which a [[wikilink]] cannot hold, so no link to it can be made"
-            )));
-        }
+        check_row(unit, rel_path, target, &row)?;
         Ok((cached.root, row))
     }
 
@@ -749,6 +730,91 @@ impl BlockIdEngine {
             let paths = std::mem::take(&mut state.written);
             self.watcher.resume_all(&paths);
         }
+    }
+}
+
+/// Every refusal that depends only on the unit's row: a kind Tephra never
+/// writes, a file too large to be indexed, a path no wikilink can hold, a
+/// symbol asked of a file that has none. The same for a local and a remote
+/// file.
+pub(crate) fn check_row(
+    unit: &str,
+    rel_path: &str,
+    target: &BlockTarget,
+    row: &tephra_cache::UnitRow,
+) -> Result<(), BlockIdError> {
+    match row.kind.as_str() {
+        "prose" => {
+            if matches!(target, BlockTarget::Symbol(_)) {
+                return Err(symbol_needs_code(unit));
+            }
+        }
+        "code" => {}
+        "document" => {
+            return Err(refused(format!(
+                "{unit} is a document (pdf, docx or pptx): Tephra never writes to documents"
+            )))
+        }
+        "text-other" => {
+            return Err(refused(format!(
+                "{unit} is a text file of another type: block IDs go only into prose files (md, markdown, txt, org, rst, adoc) and code files with a bundled grammar"
+            )))
+        }
+        _ => {
+            return Err(refused(format!(
+                "{unit} is a binary file: Tephra never writes to binary files"
+            )))
+        }
+    }
+    if row.too_large {
+        return Err(refused(format!(
+            "{unit} is over the size limit and is indexed by name only"
+        )));
+    }
+    if let Some(c) = unlinkable_char(rel_path) {
+        return Err(refused(format!(
+            "{unit} has a '{c}' in its path, which a [[wikilink]] cannot hold, so no link to it can be made"
+        )));
+    }
+    Ok(())
+}
+
+/// What a `plan` decided, as the answer: the unit's link, and whether the
+/// file was changed. The write itself is the caller's.
+pub(crate) fn wire_for(source: &str, rel_path: &str, plan: &Plan) -> Option<EnsureIdWire> {
+    match plan {
+        Plan::Heading { anchor } => Some(EnsureIdWire {
+            id: None,
+            link: link_for(source, rel_path, anchor),
+            created: false,
+        }),
+        Plan::Existing { id } => Some(EnsureIdWire {
+            link: link_for(source, rel_path, &format!("^{id}")),
+            id: Some(id.clone()),
+            created: false,
+        }),
+        Plan::Insert { .. } => None,
+    }
+}
+
+/// Plans `block.ensure_id` for the text of the file `rel_path` of `kind`
+/// (`prose` or `code`): the pure core a local and a remote write share.
+pub(crate) fn plan_for(
+    unit: &str,
+    rel_path: &str,
+    kind: &str,
+    content: &str,
+    target: &BlockTarget,
+    rng: &mut (dyn RngCore + Send),
+) -> Result<Plan, BlockIdError> {
+    if kind == "code" {
+        code::plan_code(Path::new(rel_path), unit, content, target, rng)
+    } else {
+        let BlockTarget::Line(line) = target else {
+            return Err(symbol_needs_code(unit));
+        };
+        let line = usize::try_from(*line).unwrap_or(usize::MAX);
+        plan_ensure(Path::new(rel_path), content, line, rng)
     }
 }
 

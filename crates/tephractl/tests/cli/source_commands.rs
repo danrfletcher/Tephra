@@ -117,6 +117,7 @@ fn source_remove_sends_list_then_unregister_and_confirms_removal() {
     let outcome = commands::execute(
         &Command::SourceRemove {
             name: "notes".to_string(),
+            force: false,
         },
         false,
         &client,
@@ -148,6 +149,7 @@ fn source_remove_on_an_unknown_name_reports_not_found_without_calling_unregister
     let outcome = commands::execute(
         &Command::SourceRemove {
             name: "ghost".to_string(),
+            force: false,
         },
         false,
         &client,
@@ -624,6 +626,7 @@ fn source_remove_of_a_promoted_name_still_lists_first_then_unregisters() {
     let outcome = commands::execute(
         &Command::SourceRemove {
             name: "tephrad".to_string(),
+            force: false,
         },
         false,
         &client,
@@ -636,4 +639,275 @@ fn source_remove_of_a_promoted_name_still_lists_first_then_unregisters() {
     assert_eq!(received[0].body["method"], "source.list");
     assert_eq!(received[1].body["method"], "source.unregister");
     assert_eq!(received[1].body["params"]["name"], "tephrad");
+}
+
+// ---- PR-6: a remote source the poller could not keep current -------------
+
+/// `{SYNC}` in an expected file stands for the machine's local reading of
+/// 1_700_000_000 (the fixture's last sync), so the golden text does not
+/// depend on the time zone.
+fn with_sync(expected: String) -> String {
+    expected.replace("{SYNC}", &tephractl::render::local_time(1_700_000_000))
+}
+
+fn list_remote_health(json: bool) -> (commands::CommandOutcome, MockServer) {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_list_remote_health"),
+    }]);
+    let client = client_for(&server);
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(&Command::SourceList, json, &client, &mut stdin);
+    (outcome, server)
+}
+
+#[test]
+fn source_list_shows_offline_syncing_auth_required_and_needs_attention_with_the_reason() {
+    let (outcome, server) = list_remote_health(false);
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        with_sync(load_expected("source_list_remote_health_rendered"))
+    );
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(server.received()[0].body["method"], "source.list");
+}
+
+#[test]
+fn source_list_text_says_why_for_each_unhealthy_status() {
+    let (outcome, _server) = list_remote_health(false);
+    let text = outcome.stdout;
+    for (status, reason) in [
+        ("offline", "note: cannot reach GitHub (connection failed)"),
+        (
+            "syncing",
+            "note: rate limited by GitHub; polling resumes at 14:05 UTC",
+        ),
+        (
+            "auth_required",
+            "note: GitHub rejected the token: run `tephractl auth github`",
+        ),
+        (
+            "needs_attention",
+            "note: danrfletcher/old-name has moved to https://api.github.com/repositories/9",
+        ),
+    ] {
+        assert!(text.contains(status), "{status} in:\n{text}");
+        assert!(text.contains(reason), "{reason} in:\n{text}");
+    }
+    // The last sync of a source that has one, and `never` for one that has not.
+    assert!(text.contains(&format!(
+        "last sync {}",
+        tephractl::render::local_time(1_700_000_000)
+    )));
+    assert!(text.contains("last sync never"));
+    // Every line is clean: no trailing spaces, no control characters.
+    for line in text.lines() {
+        assert_eq!(line, line.trim_end(), "{line:?}");
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
+}
+
+#[test]
+fn source_list_json_is_the_daemons_answer_byte_for_byte_and_carries_no_token() {
+    let (outcome, _server) = list_remote_health(true);
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(
+        outcome.stdout,
+        load_expected("source_list_remote_health_json")
+    );
+    // `client_for` dials with the token "test-token": it is on the wire, and
+    // nowhere in what the command prints.
+    for out in [&outcome.stdout, &outcome.stderr] {
+        assert!(!out.contains("test-token"), "{out}");
+        assert!(!out.contains("Bearer"), "{out}");
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+    for row in parsed.as_array().unwrap() {
+        let keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            keys.iter()
+                .all(|k| !k.to_ascii_lowercase().contains("token")),
+            "no token field: {keys:?}"
+        );
+    }
+}
+
+// ---- PR-9: a clone's changes not pushed, and how far behind it is ---------
+
+fn list_clone(json: bool) -> commands::CommandOutcome {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_list_clone"),
+    }]);
+    let client = client_for(&server);
+    let mut stdin: &[u8] = &[];
+    commands::execute(&Command::SourceList, json, &client, &mut stdin)
+}
+
+#[test]
+fn source_list_renders_changes_not_pushed_and_behind_and_nothing_for_zero() {
+    let outcome = list_clone(false);
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        with_sync(load_expected("source_list_clone_rendered"))
+    );
+    let text = outcome.stdout;
+    // One is singular, several are plural, zero prints no line at all.
+    assert!(
+        text.contains("github-atlas: 1 change not pushed\n"),
+        "{text}"
+    );
+    assert!(!text.contains("1 changes"), "{text}");
+    assert!(text.contains("gh-many: 3 changes not pushed\n"), "{text}");
+    assert!(text.contains("gh-many: behind by 2\n"), "{text}");
+    assert!(!text.contains("gh-clean: "), "{text}");
+    assert!(!text.contains("github-atlas: behind"), "{text}");
+    // The reason of a rewritten history shows under its source, and points
+    // at Dan's own command.
+    assert!(text.contains("note: history rewritten on GitHub"), "{text}");
+    assert!(text.contains("`git pull --rebase`"), "{text}");
+    for line in text.lines() {
+        assert_eq!(line, line.trim_end(), "{line:?}");
+    }
+}
+
+#[test]
+fn source_list_json_carries_the_counts_byte_for_byte() {
+    let outcome = list_clone(true);
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stdout, load_expected("source_list_clone_json"));
+    let parsed: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+    let rows = parsed.as_array().unwrap();
+    assert_eq!(rows[0]["not_pushed"], 1);
+    assert_eq!(rows[1]["not_pushed"], 3);
+    assert_eq!(rows[1]["behind"], 2);
+    assert_eq!(rows[3]["status"], "needs_attention");
+    let reason = rows[3]["status_reason"].as_str().unwrap();
+    assert!(reason.starts_with("history rewritten on GitHub"));
+    assert!(reason.contains("git pull --rebase"), "{reason}");
+}
+
+fn remove_g(
+    force: bool,
+    json: bool,
+    second: Behavior,
+) -> (commands::CommandOutcome, Vec<serde_json::Value>) {
+    let list = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": [
+        {"name": "g", "root": "/r", "status": "active", "kind": "github", "files": 5},
+    ]});
+    let server = MockServer::start(vec![
+        Behavior::Respond {
+            status: 200,
+            body: list,
+        },
+        second,
+    ]);
+    let client = client_for(&server);
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(
+        &Command::SourceRemove {
+            name: "g".to_string(),
+            force,
+        },
+        json,
+        &client,
+        &mut stdin,
+    );
+    let sent = server.received().into_iter().map(|r| r.body).collect();
+    (outcome, sent)
+}
+
+#[test]
+fn source_remove_refused_for_unsent_work_prints_the_counts_and_the_force_hint() {
+    let (outcome, sent) = remove_g(
+        false,
+        false,
+        Behavior::Respond {
+            status: 200,
+            body: load_fixture("source_unregister_unsent_work"),
+        },
+    );
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.stdout, "");
+    assert_eq!(
+        outcome.stderr,
+        load_expected("source_remove_refused_rendered")
+    );
+    assert!(
+        sent[1]["params"].get("force").is_none(),
+        "no force unless asked"
+    );
+}
+
+#[test]
+fn source_remove_refused_json_is_one_object_on_stdout_with_exit_1() {
+    let (outcome, _) = remove_g(
+        false,
+        true,
+        Behavior::Respond {
+            status: 200,
+            body: load_fixture("source_unregister_unsent_work"),
+        },
+    );
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.stderr, "");
+    assert_eq!(outcome.stdout, load_expected("source_remove_refused_json"));
+}
+
+#[test]
+fn source_remove_force_sends_the_json_boolean_true() {
+    let (outcome, sent) = remove_g(
+        true,
+        false,
+        Behavior::Respond {
+            status: 200,
+            body: load_fixture("source_unregister_success"),
+        },
+    );
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(outcome.stdout, "Removed source \"g\"\n");
+    assert_eq!(sent[1]["method"], "source.unregister");
+    assert_eq!(
+        sent[1]["params"],
+        serde_json::json!({"name": "g", "force": true})
+    );
+}
+
+#[test]
+fn source_remove_prints_only_the_kinds_that_hold_something() {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {
+        "code": -32011,
+        "message": "x",
+        "data": {"reason": "unsent_work", "not_pushed": 1, "pending_upload": 0, "needs_attention": 0}
+    }});
+    let (outcome, _) = remove_g(false, false, Behavior::Respond { status: 200, body });
+    assert_eq!(outcome.exit_code, 1);
+    assert!(
+        outcome.stderr.contains("  1 not pushed\n"),
+        "{}",
+        outcome.stderr
+    );
+    assert!(!outcome.stderr.contains("pending upload"));
+    assert!(!outcome.stderr.contains("needs attention"));
+}
+
+#[test]
+fn source_remove_other_refusals_still_read_as_errors() {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {
+        "code": -32011, "message": "could not delete the files Tephra keeps for \"g\" (permission denied); the source is still registered, try again"
+    }});
+    let (outcome, _) = remove_g(true, false, Behavior::Respond { status: 200, body });
+    assert_eq!(outcome.exit_code, 1);
+    assert!(
+        outcome.stderr.starts_with("tephractl: could not delete"),
+        "{}",
+        outcome.stderr
+    );
 }

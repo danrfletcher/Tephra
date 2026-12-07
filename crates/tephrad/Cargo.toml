@@ -28,6 +28,15 @@ required-features = ["test-harness"]
 
 [features]
 test-harness = []
+# Test-only: compiles the file credential store (in `tephra-remote`) and
+# lets the `test_credential_file` config key select it. Off by default; a
+# build without it has no file-store code and rejects that key at startup.
+test-credential-store = ["tephra-remote/test-credential-store"]
+
+# `tests/keychain_live.rs` drives the temporary-keychain API directly; the
+# Keychain store itself now lives in `tephra-remote`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+security-framework = "3"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
@@ -39,6 +48,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 tephra-cache = { path = "../tephra-cache" }
 tephra-parser = { path = "../tephra-parser" }
 tephra-graph = { path = "../tephra-graph" }
+tephra-remote = { path = "../tephra-remote" }
 notify = "6"
 walkdir = "2"
 rusqlite = { version = "0.31", features = ["bundled"] }
@@ -50,6 +60,8 @@ libc = "0.2"
 unicode-normalization = "0.1"
 
 [dev-dependencies]
+# The in-process fake GitHub the remote-source tests run against.
+tephra-remote = { path = "../tephra-remote", features = ["test-support"] }
 tephrad = { path = ".", features = ["test-harness"] }
 reqwest = { version = "0.13.5", features = ["json"] }
 tempfile = "3"
@@ -57,3 +69,5 @@ tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
 filetime = "0.2.29"
+# `source list` as the user reads it (the Tephra-fix note of E26).
+tephractl = { path = "../tephractl" }

@@ -48,6 +48,21 @@ pub const METHOD_NAMES: &[&str] = &[
     "block.ensure_id",
     "fix.list",
     "link.rename_event",
+    // atlas-27 PR-5: the one method that PR adds.
+    "source.add_github",
+    // atlas-27 PR-7: the one method that PR adds.
+    "unit.fetch",
+    // atlas-27 PR-8: the three methods that PR adds.
+    "cache.status",
+    "cache.set_limit",
+    "source.set_cache",
+    // atlas-27 PR-10: the one method that PR adds.
+    "source.add_drive",
+    // atlas-27 PR-11: the one method that PR adds.
+    "resolve",
+    // atlas-27 PR-12: the two methods that PR adds.
+    "unit.pin",
+    "unit.unpin",
 ];
 
 /// The three backends one `dispatch` call reads through, bundled so
@@ -100,6 +115,8 @@ pub fn dispatch(
         "graph.get_forward_links" => graph_get_forward_links(params, backends.graph),
         "graph.get_edges" => graph_get_edges(backends.graph),
         "source.register" => source_register(params, backends.sources),
+        "source.add_github" => source_add_github(params, backends.sources),
+        "source.add_drive" => source_add_drive(params, backends.sources),
         "source.unregister" => source_unregister(params, backends.sources, backends.fixes),
         "source.list" => source_list(backends.sources),
         "source.rescan" => source_rescan(params, backends.sources),
@@ -110,6 +127,13 @@ pub fn dispatch(
         "link.apply_refactor" => link_apply_refactor(params, backends.refactor),
         "unit.list" => unit_list(params, backends.sources),
         "unit.search" => unit_search(params, backends.sources),
+        "unit.fetch" => unit_fetch(params, backends.sources),
+        "resolve" => resolve(params, backends.sources),
+        "unit.pin" => unit_pin(params, backends.sources),
+        "unit.unpin" => unit_unpin(params, backends.sources),
+        "cache.status" => cache_status(backends.sources),
+        "cache.set_limit" => cache_set_limit(params, backends.sources),
+        "source.set_cache" => source_set_cache(params, backends.sources),
         "block.ensure_id" => block_ensure_id(params, backends.blocks),
         "fix.list" => fix_list(params, backends.fixes),
         "link.rename_event" => link_rename_event(params, backends.fixes),
@@ -156,6 +180,36 @@ fn source_register(params: &Value, sources: &dyn SourceBackend) -> DispatchResul
         .map_err(source_refusal)
 }
 
+/// `source.add_github {name, repo, branch?}` (PR-5): one repository on one
+/// branch. A refusal is a `SOURCE_ERROR` with the stable `data.reason`.
+fn source_add_github(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
+    let name = require_str(params, "name")?;
+    let repo = require_str(params, "repo")?;
+    let branch = match params.get("branch") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(b)) => Some(b.as_str()),
+        Some(_) => {
+            return Err((
+                INVALID_PARAMS,
+                "\"branch\" must be a string".to_string(),
+                None,
+            ))
+        }
+    };
+    sources
+        .register_github(name, repo, branch)
+        .map_err(source_refusal)
+}
+
+/// `source.add_drive {name, folder}` (PR-10): one picked Drive folder (a
+/// path, an id or a URL). A refusal is a `SOURCE_ERROR` with the stable
+/// `data.reason`.
+fn source_add_drive(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
+    let name = require_str(params, "name")?;
+    let folder = require_str(params, "folder")?;
+    sources.register_drive(name, folder).map_err(source_refusal)
+}
+
 /// A refusal or failure of a source call as a dispatch error: always a
 /// `SOURCE_ERROR`, with `data.reason` set to the stable reason when the
 /// call was refused (G14).
@@ -171,18 +225,33 @@ fn source_refusal(e: crate::rpc::backend::PromoteRpcError) -> DispatchError {
     }
 }
 
-/// `source.unregister {name}` (G1). A promoted source is folded back into
-/// its parent, exactly as `source.unpromote` does it (G12); any other
-/// source (or an unknown or already removed name) is unregistered the
-/// plain way.
+/// `source.unregister {name, force?}` (G1, PR-13). A promoted source is
+/// folded back into its parent, exactly as `source.unpromote` does it (G12);
+/// any other source (or an unknown or already removed name) is unregistered
+/// the plain way.
+///
+/// `force` is absent, or the JSON boolean `true` or `false`; any other value
+/// is an invalid-params error and nothing is removed. A remote source that
+/// holds work the remote does not have is refused without `force`: a
+/// `SOURCE_ERROR` whose `data` is `{reason: "unsent_work", not_pushed,
+/// pending_upload, needs_attention}`.
 fn source_unregister(
     params: &Value,
     sources: &dyn SourceBackend,
     fixes: &dyn FixBackend,
 ) -> DispatchResult {
-    use crate::rpc::backend::PromoteRpcError;
+    use crate::rpc::backend::{PromoteRpcError, UnregisterError};
 
     let name = require_str(params, "name")?;
+    let force = match params.get("force") {
+        None => false,
+        Some(Value::Bool(force)) => *force,
+        Some(_) => {
+            return Err(invalid_params(
+                "\"force\" must be the boolean true or false".to_string(),
+            ))
+        }
+    };
     match fixes.unregister_promoted(name) {
         Ok(true) => return Ok(Value::Null),
         Ok(false) => {}
@@ -196,9 +265,23 @@ fn source_unregister(
         Err(PromoteRpcError::Failed(message)) => return Err((SOURCE_ERROR, message, None)),
     }
     sources
-        .unregister(name)
+        .unregister_checked(name, force)
         .map(|_| Value::Null)
-        .map_err(|e| (SOURCE_ERROR, e, None))
+        .map_err(|e| match e {
+            UnregisterError::UnsentWork { message, work } => (
+                SOURCE_ERROR,
+                message,
+                Some(crate::remote::remove::unsent_work_data(&work)),
+            ),
+            UnregisterError::Refused { reason, message } => (
+                SOURCE_ERROR,
+                message,
+                Some(serde_json::json!({ "reason": reason })),
+            ),
+            UnregisterError::NotFound(message) | UnregisterError::Failed(message) => {
+                (SOURCE_ERROR, message, None)
+            }
+        })
 }
 
 fn source_list(sources: &dyn SourceBackend) -> DispatchResult {
@@ -293,6 +376,121 @@ fn unit_list(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
             UnitListError::InvalidParams(message) => invalid_params(message),
             UnitListError::Source(message) => (SOURCE_ERROR, message, None),
         })
+}
+
+/// `unit.fetch {unit}` (G10). `unit` is a unit id, `@source:path`. A
+/// refusal (`not_remote`, `unknown_unit`, `not_fetchable`) or a failed
+/// download is a `SOURCE_ERROR` whose `data` says `reason` (and, for
+/// `not_fetchable`, the `url` and the `kind`).
+fn unit_fetch(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
+    let unit = require_str(params, "unit")?;
+    if !unit.starts_with('@') || !unit.contains(':') {
+        return Err(invalid_params("\"unit\" must be a unit id, @source:path"));
+    }
+    sources
+        .fetch_unit(unit)
+        .map(|wire| serde_json::to_value(wire).expect("FetchWire always serializes"))
+        .map_err(|e| (SOURCE_ERROR, e.message.clone(), Some(e.data())))
+}
+
+/// `unit.pin {unit, confirm?}` (atlas-27 PR-12, G11). `unit` is a unit id,
+/// `@source:path`, naming a file or (with a trailing slash, or when no file
+/// has the name) a folder. The pin is stored and the call returns; the
+/// files download in the background. A pin over a fifth of the cache limit
+/// answers `status: "needs_confirm"` with the file count, total bytes and
+/// cap, and writes nothing until it is asked again with `"confirm": true`.
+/// A refusal (`unknown_unit`, `not_remote`, `not_found`, `invalid_path`,
+/// `not_fetchable`, `pin_conflict`) is a `SOURCE_ERROR` whose `data` says
+/// `reason`; nothing is written.
+fn unit_pin(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
+    let unit = require_str(params, "unit")?;
+    if !unit.starts_with('@') || !unit.contains(':') {
+        return Err(invalid_params("\"unit\" must be a unit id, @source:path"));
+    }
+    let confirm = match params.get("confirm") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(invalid_params("\"confirm\" must be a boolean")),
+    };
+    sources
+        .pin_unit(unit, confirm)
+        .map(|wire| serde_json::to_value(wire).expect("PinWire always serializes"))
+        .map_err(|e| (SOURCE_ERROR, e.message.clone(), Some(e.data())))
+}
+
+/// `unit.unpin {unit}` (atlas-27 PR-12, G11): removes the pin the unit
+/// names. A unit with no pin answers `status: "not_pinned"` and changes
+/// nothing. The files stay on disk and can be evicted again.
+fn unit_unpin(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
+    let unit = require_str(params, "unit")?;
+    if !unit.starts_with('@') || !unit.contains(':') {
+        return Err(invalid_params("\"unit\" must be a unit id, @source:path"));
+    }
+    sources
+        .unpin_unit(unit)
+        .map(|wire| serde_json::to_value(wire).expect("UnpinWire always serializes"))
+        .map_err(|e| (SOURCE_ERROR, e.message.clone(), Some(e.data())))
+}
+
+/// `resolve {unit, keep}` (atlas-27 PR-11, G21). `unit` is a unit id,
+/// `@source:path`; `keep` is `mine` (the edit uploads as a new revision) or
+/// `theirs` (the edit is kept as `<name>.mine` and the file is fetched from
+/// Drive). An id that is not a held Drive conflict is a `SOURCE_ERROR` with
+/// `data.reason` (`nothing_to_resolve`, `unknown_unit`, `not_drive`) and
+/// nothing changes.
+fn resolve(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
+    let unit = require_str(params, "unit")?;
+    if !unit.starts_with('@') || !unit.contains(':') {
+        return Err(invalid_params("\"unit\" must be a unit id, @source:path"));
+    }
+    let keep = match require_str(params, "keep")? {
+        "mine" => crate::remote::upload::Keep::Mine,
+        "theirs" => crate::remote::upload::Keep::Theirs,
+        _ => return Err(invalid_params("\"keep\" must be \"mine\" or \"theirs\"")),
+    };
+    sources
+        .resolve_conflict(unit, keep)
+        .map(|wire| serde_json::to_value(wire).expect("ResolveWire always serializes"))
+        .map_err(|e| (SOURCE_ERROR, e.message.clone(), Some(e.data())))
+}
+
+/// `cache.status {}` (PR-8): what the remote content cache takes, the cap,
+/// whether it is over, the pinned bytes and the `.git` bytes.
+fn cache_status(sources: &dyn SourceBackend) -> DispatchResult {
+    sources
+        .cache_status()
+        .map(|wire| serde_json::to_value(wire).expect("CacheStatusWire always serializes"))
+        .map_err(source_refusal)
+}
+
+/// `cache.set_limit {limit}` (PR-8): `limit` is text such as `10GB` or
+/// `500 MiB` (`0` is allowed). A value that does not parse is a
+/// `SOURCE_ERROR` with `data.reason` `bad_limit`, and the old limit stays.
+fn cache_set_limit(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
+    let limit = match params.get("limit") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => {
+            return Err(invalid_params(
+                "\"limit\" (a string such as \"10GB\") is required",
+            ))
+        }
+    };
+    sources
+        .set_cache_limit(limit)
+        .map(|wire| serde_json::to_value(wire).expect("CacheSetLimitWire always serializes"))
+        .map_err(source_refusal)
+}
+
+/// `source.set_cache {name, cache}` (PR-8, G20): `cache` is a boolean.
+fn source_set_cache(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
+    let name = require_str(params, "name")?;
+    let Some(on) = params.get("cache").and_then(Value::as_bool) else {
+        return Err(invalid_params("\"cache\" (true or false) is required"));
+    };
+    sources
+        .set_source_cache(name, on)
+        .map(|wire| serde_json::to_value(wire).expect("SourceCacheWire always serializes"))
+        .map_err(source_refusal)
 }
 
 /// `unit.search {query, scope?, in?, limit?}` (G8, G9). `query` is a
@@ -562,6 +760,15 @@ mod tests {
                 "block.ensure_id",
                 "fix.list",
                 "link.rename_event",
+                "source.add_github",
+                "unit.fetch",
+                "cache.status",
+                "cache.set_limit",
+                "source.set_cache",
+                "source.add_drive",
+                "resolve",
+                "unit.pin",
+                "unit.unpin",
             ]
         );
     }
@@ -595,6 +802,9 @@ mod tests {
                 recursive: false,
                 offline: false,
                 needs_rescan: false,
+                cache: None,
+                not_pushed: None,
+                behind: None,
                 entries: Vec::new(),
             }))
         }
@@ -717,6 +927,9 @@ mod tests {
             recursive: true,
             offline: true,
             needs_rescan: true,
+            cache: None,
+            not_pushed: None,
+            behind: None,
             entries: vec![
                 UnitEntryWire {
                     id: "@s:d/a.md".into(),
@@ -726,6 +939,7 @@ mod tests {
                     size: None,
                     mtime: Some(5),
                     title: Some("A".into()),
+                    remote: None,
                 },
                 UnitEntryWire {
                     id: "@s:d/b.bin".into(),
@@ -735,6 +949,7 @@ mod tests {
                     size: Some(3),
                     mtime: None,
                     title: None,
+                    remote: None,
                 },
             ],
         }));

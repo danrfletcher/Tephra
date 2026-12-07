@@ -1,15 +1,18 @@
 //! SQL DDL and the single drop-and-recreate rebuild path (F2).
 //!
 //! Two groups of tables:
-//! - Bootstrap tables (`sources`, `schema_version`, `scan_state`) and
-//!   the durable history tables (`fix_log`, `pending_fixes`,
-//!   `promoted_roots`) are created once with `CREATE TABLE IF NOT
-//!   EXISTS` and are never dropped, not even by a schema-version
-//!   rebuild. The history tables are not derived from the files, so a
-//!   rebuild must not lose them; they name sources and paths as text and
-//!   hold no foreign key into `sources` or `units` (which is dropped and
-//!   recreated), so a rebuild never trips a foreign-key check on them
-//!   and unregistering a source leaves its history.
+//! - Bootstrap tables (`sources`, `schema_version`, `scan_state`), the
+//!   durable history tables (`fix_log`, `pending_fixes`,
+//!   `promoted_roots`) and the durable remote tables (`remote_sources`,
+//!   `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`)
+//!   are created once with `CREATE TABLE IF NOT EXISTS` and are never
+//!   dropped, not even by a schema-version rebuild. The history and
+//!   remote tables are not derived from the files, so a rebuild must
+//!   not lose them; they name sources and paths as text and hold no
+//!   foreign key into `sources` or `units` (which is dropped and
+//!   recreated) or into each other, so a rebuild never trips a
+//!   foreign-key check on them and unregistering, renaming or promoting
+//!   a local source leaves them alone.
 //! - Core tables (`units`, `links`, `tags`, `blocks`, `headings`,
 //!   `symbols`, the `block_fts` FTS5 index and its `block_names`
 //!   exact-name table) hold derived,
@@ -207,6 +210,166 @@ const CREATE_PROMOTED_ROOTS: &str = "\
         UNIQUE(parent, rel_path) \
     )";
 
+/// The remote sources (a GitHub repo or a Drive folder) Tephra syncs.
+/// Durable like [`CREATE_FIX_LOG`]: created `IF NOT EXISTS`, never
+/// dropped by a rebuild, and free of any foreign key (the remote tables
+/// name each other and their source by `name` text, never by number).
+/// A remote source is not a row of `sources`, which is the registry of
+/// local roots.
+///
+/// `kind` is the closed `github` | `drive` set. `target` is what the
+/// adapter reads (`owner/repo`, or a Drive folder id), `branch` is the
+/// tracked branch of a GitHub source. `cache` is the per-source cache
+/// on/off flag (on by default). `status` is free text (the sync engine
+/// that writes it owns the vocabulary, like `fix_log.status`), with the
+/// reason a source needs attention in `status_reason`.
+///
+/// There is no ALTER path for a table a rebuild never recreates, so a
+/// column a later PR is sure to need is here from the start.
+const CREATE_REMOTE_SOURCES: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_sources (\
+        name TEXT PRIMARY KEY, \
+        kind TEXT NOT NULL CHECK (kind IN ('github', 'drive')), \
+        target TEXT NOT NULL, \
+        branch TEXT, \
+        cache INTEGER NOT NULL DEFAULT 1 CHECK (cache IN (0, 1)), \
+        status TEXT NOT NULL DEFAULT 'indexing', \
+        status_reason TEXT, \
+        created_at INTEGER NOT NULL, \
+        last_sync_at INTEGER \
+    )";
+
+/// One row per remote file: what is known of it without downloading it.
+/// Durable and foreign-key free, keyed by the source's name and the
+/// item's path as text. `etag`, `sha` (a git blob sha), `revision` (a
+/// Drive head revision id) and `size` are the remote's own values;
+/// `file_id` is the remote's stable id (a Drive file id, which is what
+/// recognises a rename); `last_used` is the Unix time of the last fetch
+/// or saved write, which the LRU eviction orders by. `state` is the
+/// closed set of the eight item states; `reason` says why an item
+/// needs attention.
+const CREATE_REMOTE_ITEMS: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_items (\
+        source TEXT NOT NULL, \
+        path TEXT NOT NULL, \
+        kind TEXT, \
+        file_id TEXT, \
+        etag TEXT, \
+        sha TEXT, \
+        revision TEXT, \
+        size INTEGER, \
+        state TEXT NOT NULL DEFAULT 'remote' CHECK (state IN (\
+            'remote', 'downloading', 'cached', 'pinned', 'pending_upload', \
+            'not_pushed', 'needs_attention', 'missing')), \
+        reason TEXT, \
+        last_used INTEGER, \
+        PRIMARY KEY (source, path) \
+    )";
+
+/// The upload buffer: one row per file with edits not yet sent to the
+/// remote (the latest bytes are read from the content cache when it is
+/// sent). Durable and foreign-key free. `base_revision` is the revision
+/// the edit was based on, which the refuse-if-changed check compares
+/// with the remote's head. `attempts` and `next_retry_at` drive the
+/// doubling backoff; `last_error` is the reason of the last refusal.
+const CREATE_UPLOAD_QUEUE: &str = "\
+    CREATE TABLE IF NOT EXISTS upload_queue (\
+        id INTEGER PRIMARY KEY AUTOINCREMENT, \
+        source TEXT NOT NULL, \
+        path TEXT NOT NULL, \
+        base_revision TEXT, \
+        attempts INTEGER NOT NULL DEFAULT 0, \
+        next_retry_at INTEGER, \
+        last_error TEXT, \
+        created_at INTEGER NOT NULL, \
+        UNIQUE(source, path) \
+    )";
+
+/// The pins: a file or a folder (current and future files) kept
+/// downloaded. Durable and foreign-key free; one row per source and
+/// path.
+const CREATE_REMOTE_PINS: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_pins (\
+        id INTEGER PRIMARY KEY AUTOINCREMENT, \
+        source TEXT NOT NULL, \
+        path TEXT NOT NULL, \
+        is_folder INTEGER NOT NULL DEFAULT 0 CHECK (is_folder IN (0, 1)), \
+        created_at INTEGER NOT NULL, \
+        UNIQUE(source, path) \
+    )";
+
+/// The sync cursor of each remote source (a GitHub etag or tip sha, a
+/// Drive changes-feed page token): exactly one row per source.
+/// `index_complete` is 1 once the first index ran to the end, so a
+/// restart resumes from the cursor instead of indexing from scratch.
+/// Durable and foreign-key free.
+const CREATE_REMOTE_CURSORS: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_cursors (\
+        source TEXT PRIMARY KEY, \
+        cursor TEXT, \
+        index_complete INTEGER NOT NULL DEFAULT 0 CHECK (index_complete IN (0, 1)), \
+        updated_at INTEGER \
+    )";
+
+/// What a Drive copy was when Tephra wrote it (atlas-27 PR-8): one row per
+/// source and path, `hash` the git blob sha of the bytes Tephra put on the
+/// disk. A Drive listing has no checksum, so this is how eviction tells a
+/// copy nobody touched from one Dan saved over (same length or not) before
+/// the watcher reported it. Durable and foreign-key free like the remote
+/// tables; a bookkeeping table of the content cache, not one of
+/// [`crate::REMOTE_TABLES`]. A missing row means "unknown": the copy is
+/// kept.
+const CREATE_REMOTE_COPY_STAMPS: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_copy_stamps (\
+        source TEXT NOT NULL, \
+        path TEXT NOT NULL, \
+        hash TEXT NOT NULL, \
+        PRIMARY KEY (source, path) \
+    )";
+
+/// The Drive revision the bytes of a local copy came from (atlas-27 PR-11):
+/// one row per source and path. Set when a fetch writes the copy and when
+/// an upload lands, so it says "these bytes are Drive's revision R". It is
+/// not moved by a poll (which only says what Drive's head is now) and it is
+/// kept when the cache drops the copy, so an edit saved on a stale copy, or
+/// a file re-created after an eviction, is queued on the revision it was
+/// read at and is refused if Drive has moved since. A missing row means
+/// "unknown": the item's own revision is used. Durable and foreign-key free
+/// like the remote tables; not one of [`crate::REMOTE_TABLES`].
+const CREATE_REMOTE_COPY_REVISIONS: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_copy_revisions (\
+        source TEXT NOT NULL, \
+        path TEXT NOT NULL, \
+        revision TEXT NOT NULL, \
+        PRIMARY KEY (source, path) \
+    )";
+
+/// What the daemon knows of a GitHub source's git clone (atlas-27 PR-9): one
+/// row per source. `tip` is the tip of the tracked branch the last good pass
+/// recorded (a force-push is a new tip that does not descend from it),
+/// `behind` the commits the clone lacks and `not_pushed` the files that
+/// differ from the tip, kept so an unreachable remote still shows them.
+/// Durable and foreign-key free like the remote tables; a bookkeeping table
+/// of the clone, not one of [`crate::REMOTE_TABLES`].
+const CREATE_REMOTE_CLONE_STATE: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_clone_state (\
+        source TEXT PRIMARY KEY, \
+        tip TEXT, \
+        behind INTEGER NOT NULL DEFAULT 0, \
+        not_pushed INTEGER NOT NULL DEFAULT 0 \
+    )";
+
+/// How many of the commits a GitHub source's clone lacks are Tephra's own
+/// link-fix commits (atlas-27 PR-14): one row per source, written by the
+/// clone's pass beside `remote_clone_state.behind`. What `source list` shows
+/// as `behind by N (Tephra fix)`, so Dan can tell why his next push is
+/// refused. Durable and foreign-key free like `remote_clone_state`.
+const CREATE_REMOTE_CLONE_FIXES: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_clone_fixes ( \
+        source TEXT PRIMARY KEY, \
+        behind_fix INTEGER NOT NULL DEFAULT 0 \
+    )";
+
 /// One row per link occurrence. `line` is the link's 1-based line in
 /// its file (what a backlink reports); NULL for a link in a document
 /// and for a row carried over from a cache that had no such column.
@@ -391,11 +554,14 @@ pub(crate) fn create_core_indexes(conn: &Connection) -> Result<(), CacheError> {
     Ok(())
 }
 
-/// Creates `sources`, `schema_version`, `scan_state` and the durable
+/// Creates `sources`, `schema_version`, `scan_state`, the durable
 /// history tables (`fix_log`, `pending_fixes`, `pending_writes`,
-/// `held_renames`, `promoted_roots`) if
-/// absent. Idempotent and safe to call on every open: never drops or
-/// truncates any of them, so none of them is touched by a rebuild.
+/// `held_renames`, `promoted_roots`) and the durable remote tables
+/// (`remote_sources`, `remote_items`, `upload_queue`, `remote_pins`,
+/// `remote_cursors`) if absent. Idempotent and safe to call on every
+/// open: never drops or truncates any of them, so none of them is
+/// touched by a rebuild, and a cache written before the remote tables
+/// existed gets them on its next open with no schema-version bump.
 pub(crate) fn create_bootstrap_tables(conn: &Connection) -> Result<(), CacheError> {
     conn.execute(CREATE_SOURCES, [])?;
     conn.execute(CREATE_SCHEMA_VERSION, [])?;
@@ -405,6 +571,15 @@ pub(crate) fn create_bootstrap_tables(conn: &Connection) -> Result<(), CacheErro
     conn.execute(CREATE_PENDING_WRITES, [])?;
     conn.execute(CREATE_HELD_RENAMES, [])?;
     conn.execute(CREATE_PROMOTED_ROOTS, [])?;
+    conn.execute(CREATE_REMOTE_SOURCES, [])?;
+    conn.execute(CREATE_REMOTE_ITEMS, [])?;
+    conn.execute(CREATE_UPLOAD_QUEUE, [])?;
+    conn.execute(CREATE_REMOTE_PINS, [])?;
+    conn.execute(CREATE_REMOTE_CURSORS, [])?;
+    conn.execute(CREATE_REMOTE_COPY_STAMPS, [])?;
+    conn.execute(CREATE_REMOTE_COPY_REVISIONS, [])?;
+    conn.execute(CREATE_REMOTE_CLONE_STATE, [])?;
+    conn.execute(CREATE_REMOTE_CLONE_FIXES, [])?;
     Ok(())
 }
 
@@ -439,7 +614,7 @@ fn core_table_ddls_if_not_exists() -> [String; 8] {
 /// Drops every core table (children first, parents last, though
 /// `DROP TABLE` in SQLite does not itself enforce foreign keys).
 /// Never touches `sources`, `schema_version`, `scan_state`, `fix_log`,
-/// `pending_fixes` or `promoted_roots`.
+/// `pending_fixes`, `promoted_roots` or any of the five remote tables.
 pub(crate) fn drop_core_tables(conn: &Connection) -> Result<(), CacheError> {
     conn.execute("DROP TABLE IF EXISTS block_fts", [])?;
     conn.execute("DROP TABLE IF EXISTS block_names", [])?;

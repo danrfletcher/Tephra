@@ -757,6 +757,17 @@ pub trait RenameFixer: Send + Sync {
     ) -> Result<(), String>;
     /// Logs a file that vanished with no certain pair (G10).
     fn record_uncertain(&self, source: &str, path: &str) -> Result<(), String>;
+    /// A sync of the GitHub source `source` is under way: the fixes that
+    /// wait for one (a commit GitHub refused) are tried again. Blocking.
+    ///
+    /// `newer_than` is [`RenameFixer::log_mark`] taken before this sync fixed
+    /// its renames: a fix those made is not tried a second time in it.
+    fn remote_synced(&self, _source: &str, _newer_than: Option<i64>) {}
+    /// The id of the newest fix log entry, to hand back to
+    /// [`RenameFixer::remote_synced`]. `None` when there is no log to ask.
+    fn log_mark(&self) -> Option<i64> {
+        None
+    }
     /// [`dispatch`] calls this before the first fix of a batch and
     /// [`RenameFixer::finish_batch`] after the last, on the same thread,
     /// so a fixer can tell the clients of the whole batch at once.

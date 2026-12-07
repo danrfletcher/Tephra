@@ -111,6 +111,11 @@ pub struct FixDetail {
     /// Free text, for an entry that has no files (an uncertain one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The message of the commit Tephra made on GitHub for this entry (PR-14),
+    /// exactly as GitHub has it. Set when a commit lands (or is found again
+    /// after a stop) and never for an entry that was fixed locally only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
 }
 
 impl FixDetail {
@@ -233,6 +238,10 @@ pub struct FixEntryWire {
     /// other kind, so their shape is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The message of the commit Tephra made on GitHub for this entry,
+    /// exactly as GitHub has it. Left out when no commit was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_message: Option<String>,
 }
 
 impl From<&FixLogRow> for FixEntryWire {
@@ -243,6 +252,7 @@ impl From<&FixLogRow> for FixEntryWire {
                 sources.push(s.clone());
             }
         }
+        let detail = FixDetail::parse(row.detail_json.as_deref());
         FixEntryWire {
             id: row.id,
             time: row.created_at,
@@ -253,8 +263,9 @@ impl From<&FixLogRow> for FixEntryWire {
             files_changed: row.files_changed,
             status: row.status.clone(),
             message: (row.kind == KIND_UNCERTAIN)
-                .then(|| FixDetail::parse(row.detail_json.as_deref()).message)
+                .then(|| detail.message.clone())
                 .flatten(),
+            commit_message: detail.commit_message,
         }
     }
 }

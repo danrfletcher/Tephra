@@ -49,8 +49,12 @@ fn subcommands() -> Vec<Vec<String>> {
 }
 
 #[test]
-fn the_dispatch_closed_list_is_eighteen_and_every_method_is_in_architecture() {
-    assert_eq!(METHOD_NAMES.len(), 18);
+fn the_dispatch_closed_list_is_twenty_seven_and_every_method_is_in_architecture() {
+    // 18 before `source.add_github` (atlas-27 PR-5), 19 before `unit.fetch`
+    // (PR-7), 20 before the three cache verbs (PR-8), 23 before
+    // `source.add_drive` (PR-10), 24 before `resolve` (PR-11), 25 before `unit.pin` and
+    // `unit.unpin` (PR-12).
+    assert_eq!(METHOD_NAMES.len(), 27);
     let architecture = doc("docs/ARCHITECTURE.md");
     for method in METHOD_NAMES {
         assert!(
@@ -74,6 +78,14 @@ fn every_tephractl_subcommand_is_in_the_readme() {
         vec!["search"],
         vec!["block-id"],
         vec!["backlinks"],
+        vec!["fetch"],
+        vec!["resolve"],
+        vec!["pin"],
+        vec!["unpin"],
+        vec!["cache", "status"],
+        vec!["cache", "set-limit"],
+        vec!["cache", "on"],
+        vec!["cache", "off"],
         vec!["fixes"],
         vec!["daemon", "install"],
         vec!["daemon", "uninstall"],
@@ -194,14 +206,19 @@ fn the_docs_say_what_they_must_about_writes_and_resolution() {
     // changes resolution.
     assert!(architecture.contains("resolves within the note's own source"));
     assert!(architecture.contains("does not feed link resolution"));
-    // F2: these stay under "Not built yet".
+    // F2: these stay under "Not built yet" (remote sources left it in
+    // atlas-27 PR-17, checked below and in the stale-wording test).
     let not_built = architecture
         .split("## Not built yet")
         .nth(1)
         .expect("a Not built yet section");
-    for item in ["Remote sources", "Rename detection", "OCR"] {
+    for item in ["Rename detection", "OCR"] {
         assert!(not_built.contains(item), "Not built yet lacks {item}");
     }
+    assert!(
+        !not_built.contains("Remote sources"),
+        "Remote sources are built and must not be under Not built yet"
+    );
 }
 
 /// atlas-25 PR-14 (G13, G14): the rename verb and its command are named in
@@ -259,5 +276,282 @@ fn unpromote_is_named_and_the_docs_say_it_is_not_an_undo() {
     assert!(
         !readme.contains("**Not built yet:** remote sources, `source.unpromote`"),
         "unpromote is built"
+    );
+}
+
+#[test]
+fn the_docs_say_source_remove_takes_force_and_how_a_refusal_looks() {
+    let readme = doc("README.md");
+    let architecture = doc("docs/ARCHITECTURE.md");
+    assert!(readme.contains("`source remove <name> [--force]`"));
+    assert!(architecture.contains("`tephractl source remove <name> [--force]`"));
+    for (name, text) in [
+        ("README.md", &readme),
+        ("docs/ARCHITECTURE.md", &architecture),
+    ] {
+        for needle in [
+            "unsent_work",
+            "not_pushed",
+            "pending_upload",
+            "needs_attention",
+        ] {
+            assert!(text.contains(needle), "{name} never mentions {needle}");
+        }
+    }
+    assert!(
+        !readme.contains("cannot be removed yet")
+            && !architecture.contains("cannot be removed yet"),
+        "removal is built"
+    );
+}
+
+// ---- atlas-27 PR-17: the Remote sources reference ------------------------------
+
+/// The text of the "Remote sources" section of `docs/ARCHITECTURE.md`, up to
+/// the next `## ` heading.
+fn remote_reference() -> String {
+    let architecture = doc("docs/ARCHITECTURE.md");
+    let start = architecture
+        .find("\n## Remote sources\n")
+        .expect("docs/ARCHITECTURE.md has a `## Remote sources` section");
+    let rest = &architecture[start + 1..];
+    let end = rest[3..].find("\n## ").map_or(rest.len(), |i| i + 3);
+    rest[..end].to_string()
+}
+
+/// The body of every ```json fence of `text`, with the line it starts on.
+fn json_blocks(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut open: Option<(usize, String)> = None;
+    for (n, line) in text.lines().enumerate() {
+        match (&mut open, line.trim_end()) {
+            (None, "```json") => open = Some((n + 1, String::new())),
+            (Some(_), "```") => out.push(open.take().unwrap()),
+            (Some((_, body)), _) => {
+                body.push_str(line);
+                body.push('\n');
+            }
+            _ => {}
+        }
+    }
+    assert!(open.is_none(), "a ```json fence is never closed");
+    out
+}
+
+/// Every ```json block of the reference parses as strict JSON (so a trailing
+/// comma or a stray comment fails), and says which sample it is.
+#[test]
+fn every_json_block_of_the_remote_reference_parses_and_names_its_sample() {
+    let blocks = json_blocks(&remote_reference());
+    assert!(blocks.len() >= 40, "only {} json blocks", blocks.len());
+    let mut names = std::collections::BTreeSet::new();
+    for (line, body) in &blocks {
+        let value: serde_json::Value = serde_json::from_str(body).unwrap_or_else(|e| {
+            panic!("the json block at line {line} of the section: {e}\n{body}")
+        });
+        let name = value["sample"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the json block at line {line} has no `sample`"));
+        assert!(
+            names.insert(name.to_string()),
+            "two samples are called {name:?}"
+        );
+    }
+    // The parser really is strict.
+    for bad in ["{\"a\": 1,}", "{\"a\": 1 // x\n}", "{\"a\": 1} {\"b\": 2}"] {
+        assert!(
+            serde_json::from_str::<serde_json::Value>(bad).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+/// Every remote method has a sample request in the reference, and a sample
+/// answer for it, so a method with no example fails.
+#[test]
+fn every_remote_method_has_a_sample_request_in_the_reference() {
+    let samples: Vec<serde_json::Value> = json_blocks(&remote_reference())
+        .iter()
+        .map(|(_, b)| serde_json::from_str(b).unwrap())
+        .collect();
+    for method in [
+        "source.add_github",
+        "source.add_drive",
+        "source.set_cache",
+        "source.unregister",
+        "unit.list",
+        "source.list",
+        "unit.fetch",
+        "unit.pin",
+        "unit.unpin",
+        "cache.status",
+        "cache.set_limit",
+        "resolve",
+        "block.ensure_id",
+    ] {
+        assert!(METHOD_NAMES.contains(&method), "{method} is not a method");
+        assert!(
+            samples.iter().any(|s| s["request"]["method"] == method),
+            "the reference has no sample request for `{method}`"
+        );
+    }
+    assert!(
+        samples.iter().any(|s| s["sample"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("graph:changed"))),
+        "the reference has no `graph:changed` sample"
+    );
+}
+
+/// The fixtures of the `tephractl` `--json` goldens are the doc's samples:
+/// each `fixtures/ref_*.json` is the `result` of the sample of that name.
+#[test]
+fn the_tephractl_reference_fixtures_are_the_samples_of_the_reference() {
+    let samples: Vec<serde_json::Value> = json_blocks(&remote_reference())
+        .iter()
+        .map(|(_, b)| serde_json::from_str(b).unwrap())
+        .collect();
+    let dir = repo_root().join("crates/tephractl/tests/fixtures");
+    let mut checked = 0;
+    for (fixture, sample) in [
+        ("ref_source_add_github", "source.add_github"),
+        ("ref_source_add_drive", "source.add_drive"),
+        ("ref_unit_list", "unit.list"),
+        ("ref_unit_fetch", "unit.fetch"),
+        ("ref_unit_pin", "unit.pin"),
+        ("ref_unit_unpin", "unit.unpin"),
+        ("ref_cache_status", "cache.status"),
+        ("ref_cache_set_limit", "cache.set_limit"),
+        ("ref_source_set_cache", "source.set_cache"),
+        ("ref_source_unregister", "source.unregister"),
+        ("ref_resolve", "resolve"),
+    ] {
+        let raw = fs::read_to_string(dir.join(format!("{fixture}.json"))).expect(fixture);
+        let envelope: serde_json::Value = serde_json::from_str(&raw).expect(fixture);
+        let doc_sample = samples
+            .iter()
+            .find(|s| s["sample"] == sample)
+            .unwrap_or_else(|| panic!("the reference has no sample {sample:?}"));
+        assert_eq!(
+            envelope["result"], doc_sample["response"]["result"],
+            "{fixture} is not the `{sample}` sample of the reference"
+        );
+        assert!(
+            dir.join(format!("expected/{fixture}_json.txt")).exists(),
+            "{fixture} has no expected/*_json.txt"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 11);
+}
+
+/// G19: the README lists the remote commands and the config keys, and names
+/// the base-URL keys as test-only; ARCHITECTURE names the credential store.
+#[test]
+fn the_readme_lists_the_remote_commands_and_keys_and_marks_the_test_only_ones() {
+    let readme = doc("README.md");
+    for command in [
+        "auth github",
+        "auth google",
+        "auth status",
+        "auth logout",
+        "source add github",
+        "source add drive",
+        "source remove <name> [--force]",
+        "fetch",
+        "pin",
+        "unpin",
+        "cache status",
+        "cache set-limit",
+        "cache on",
+        "cache off",
+        "resolve",
+    ] {
+        assert!(
+            readme.contains(&format!("`{command}")),
+            "README.md never names `{command}`"
+        );
+    }
+    for key in ["cache_limit", "google_client_json"] {
+        assert!(
+            readme.contains(&format!("`{key}`")),
+            "README.md never names {key}"
+        );
+    }
+    let lower = readme
+        .to_ascii_lowercase()
+        .replace("test-only", "test only");
+    for key in ["github_api_url", "drive_api_url", "test_credential_file"] {
+        let marked = lower.match_indices(key).any(|(at, _)| {
+            let start = lower.floor_char_boundary(at.saturating_sub(300));
+            let end = lower.ceil_char_boundary((at + 300).min(lower.len()));
+            let around = &lower[start..end];
+            around.contains("test only")
+                || around.contains("tests only")
+                || around.contains("for tests")
+        });
+        assert!(marked, "README.md never says {key} is for tests only");
+    }
+
+    let architecture = doc("docs/ARCHITECTURE.md");
+    for needle in [
+        "CredentialStore",
+        "github_api_url",
+        "drive_api_url",
+        "test_credential_file",
+    ] {
+        assert!(
+            architecture.contains(needle),
+            "ARCHITECTURE.md never names {needle}"
+        );
+    }
+    assert!(
+        architecture
+            .contains("never in `config.toml`, the cache database, a log line, an RPC answer"),
+        "ARCHITECTURE.md does not say where a credential is never"
+    );
+}
+
+/// G19: "Remote sources" is gone from "Not built yet" in both docs, and the
+/// docs no longer say remote sources are unbuilt, read-only, or that Tephra
+/// stores no credentials.
+#[test]
+fn neither_doc_says_remote_sources_are_unbuilt_read_only_or_credential_free() {
+    for rel in ["README.md", "docs/ARCHITECTURE.md"] {
+        let text = doc(rel);
+        let lower = text.to_ascii_lowercase();
+        for stale in [
+            "remote sources are not built",
+            "remote sources are not yet built",
+            "remote sources are read-only",
+            "remote sources are not built yet",
+            "not built yet:** remote sources",
+            "not built yet: remote sources",
+            "stores no credentials",
+            "tephra stores no credential",
+            "no credentials are stored",
+            "github and google drive are not built",
+        ] {
+            assert!(!lower.contains(stale), "{rel} still says {stale:?}");
+        }
+    }
+    // The "Not built yet" list of each doc.
+    let architecture = doc("docs/ARCHITECTURE.md");
+    let at = architecture
+        .find("\n## Not built yet")
+        .expect("Not built yet");
+    let list = &architecture[at..];
+    assert!(
+        !list.to_ascii_lowercase().contains("remote source"),
+        "ARCHITECTURE.md lists remote sources under Not built yet"
+    );
+    let readme = doc("README.md");
+    let status = readme
+        .lines()
+        .find(|l| l.starts_with("**Not built yet:**"))
+        .expect("README.md Status has a Not built yet line");
+    assert!(
+        !status.to_ascii_lowercase().contains("remote"),
+        "README.md Status lists remote sources as unbuilt: {status}"
     );
 }

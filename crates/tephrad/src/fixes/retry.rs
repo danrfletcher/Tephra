@@ -8,6 +8,15 @@
 //!   row that needs a person (`needs_manual_fix`) goes only when the
 //!   batch changed that very file.
 //!
+//! - [`Trigger::RemoteSync`]: a GitHub source was just synced. Its waiting
+//!   rows go when their backoff has passed; a row that needs a person goes
+//!   only on startup or a rescan. A sync is the only thing that retries a
+//!   row for a remote file: a commit that was refused (a protected branch,
+//!   a branch that moved) is tried again at the next sync, once.
+//!
+//! A batch in a GitHub source's clone is not a trigger for its rows
+//! (`FixEngine::retry` leaves it out): only the sync is.
+//!
 //! There is no timer. A row that is waiting is picked up by the next
 //! trigger, never by itself, so a file that keeps failing cannot start
 //! a retry loop; the per-row attempt count and [`MAX_ITEM_ROUNDS`] end
@@ -27,6 +36,13 @@ pub enum Trigger {
     Startup,
     Rescan {
         source: String,
+    },
+    /// A sync of the GitHub source `source` is under way. A row of an entry
+    /// newer than `newer_than` was made by this very sync (its first try is
+    /// just over) and is left for the next one.
+    RemoteSync {
+        source: String,
+        newer_than: Option<i64>,
     },
     /// `changed` are the files the batch changed, relative to the
     /// source's root.
@@ -74,6 +90,11 @@ pub fn select(rows: Vec<PendingFixRow>, trigger: &Trigger, now: i64) -> Vec<Pick
             match trigger {
                 Trigger::Startup => Some(fresh(row)),
                 Trigger::Rescan { source } => (row.source == *source).then(|| fresh(row)),
+                Trigger::RemoteSync { source, newer_than } => (row.source == *source
+                    && waiting
+                    && is_due(&row, now)
+                    && !newer_than.is_some_and(|n| row.fix_id.is_some_and(|id| id > n)))
+                .then(|| fresh(row)),
                 Trigger::Batch { source, changed } => {
                     if row.source != *source {
                         return None;

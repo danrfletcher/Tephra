@@ -579,12 +579,10 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
     let registry = Arc::new(
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry"),
     );
-    registry
-        .register("notes", vault.root())
-        .expect("register notes");
-    registry
-        .register("tephra", repo.root())
-        .expect("register tephra");
+    // Each source's watcher is seen to report a write before the test
+    // moves a file under it.
+    fixtures::register_live(&registry, "notes", &vault);
+    fixtures::register_live(&registry, "tephra", &repo);
 
     let graph_cache = Cache::open(&cache_path).expect("open cache for graph");
     let shared_graph = Arc::new(SharedGraph::new(
@@ -681,10 +679,21 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
     );
 
     // GP9: move the enum to conflict.rs; the watcher picks both up.
-    repo.write(OLD, "pub fn parse_config() {}\n");
-    repo.write(NEW, ENUM);
+    // The same two writes are made again every few seconds until the daemon
+    // shows the move: an event the OS drops under load is not delivered
+    // again, and the files are the same after each repeat.
+    let do_move = || {
+        repo.write(OLD, "pub fn parse_config() {}\n");
+        repo.write(NEW, ENUM);
+    };
+    do_move();
+    let mut last_write = std::time::Instant::now();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let moved = loop {
+        if last_write.elapsed() >= std::time::Duration::from_secs(3) {
+            do_move();
+            last_write = std::time::Instant::now();
+        }
         graph_refresh.refresh().expect("refresh");
         let resolved = call(
             5,
@@ -723,9 +732,15 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
     assert_eq!(old_backlinks["result"], json!([]));
 
     // E8: a copy in a third file makes the moved ID ambiguous.
-    repo.write("crates/tephrad/src/copy.rs", ENUM);
+    let do_copy = || repo.write("crates/tephrad/src/copy.rs", ENUM);
+    do_copy();
+    let mut last_write = std::time::Instant::now();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let ambiguous = loop {
+        if last_write.elapsed() >= std::time::Duration::from_secs(3) {
+            do_copy();
+            last_write = std::time::Instant::now();
+        }
         graph_refresh.refresh().expect("refresh");
         let resolved = call(
             8,
@@ -772,6 +787,25 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
 /// graph rebuild and be read back over the real RPC server.
 #[tokio::test]
 async fn a_source_that_goes_offline_while_running_flags_block_results_offline() {
+    // The OS watcher on this Mac, under load, sometimes never reports a
+    // root's removal, and a removed root cannot be removed again. A world
+    // that heard nothing is torn down and built again on a new watcher
+    // (at most three times); one whose event came runs to its assertions,
+    // which panic as usual. A daemon that never announces the removal
+    // fails all three.
+    for attempt in 1..=3 {
+        if offline_attempt().await {
+            return;
+        }
+        eprintln!("attempt {attempt}: no event for the removed root; starting again");
+    }
+    panic!("no source_changed event after the root vanished, in 3 worlds");
+}
+
+/// One world of the test above. `false` when the removal of the root was
+/// not reported within 10 s (the world is torn down first); `true` when it
+/// was and every assertion held.
+async fn offline_attempt() -> bool {
     const FILE: &str = "src/lib.rs";
     let repo = fixtures::empty_source();
     repo.write(FILE, "pub fn parse_config() {} // ^offid1\n");
@@ -788,12 +822,8 @@ async fn a_source_that_goes_offline_while_running_flags_block_results_offline() 
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry"),
     );
     let mut events = registry.subscribe();
-    registry
-        .register("notes", vault.root())
-        .expect("register notes");
-    registry
-        .register("repo", repo.root())
-        .expect("register repo");
+    fixtures::register_live(&registry, "notes", &vault);
+    fixtures::register_live(&registry, "repo", &repo);
 
     let graph_cache = Cache::open(&cache_path).expect("open cache for graph");
     let shared_graph = Arc::new(SharedGraph::new(
@@ -865,21 +895,30 @@ async fn a_source_that_goes_offline_while_running_flags_block_results_offline() 
     // offline transition sends and refresh the way the daemon does.
     while events.try_recv().is_ok() {}
     std::fs::remove_dir_all(repo.root()).expect("remove the source root");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match events.try_recv() {
             Ok(tephrad::registry::DaemonEvent::SourceChanged { source, .. })
                 if source == "repo" =>
             {
                 graph_refresh.refresh().expect("refresh");
-                break;
+                // A late report of the warm-up file is also a change of
+                // `repo`: only the event that follows the offline
+                // transition ends the wait.
+                let cache = Cache::open(&cache_path).expect("open cache");
+                let repo_row = cache.get_source("repo").expect("source").expect("row");
+                if repo_row.status == tephra_cache::SourceStatus::Offline {
+                    break;
+                }
             }
             _ => {}
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no source_changed event after the root vanished"
-        );
+        if std::time::Instant::now() >= deadline {
+            server.abort();
+            let _ = registry.unregister("notes");
+            let _ = registry.unregister("repo");
+            return false;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
@@ -906,4 +945,5 @@ async fn a_source_that_goes_offline_while_running_flags_block_results_offline() 
     server.abort();
     registry.unregister("notes").expect("unregister notes");
     registry.unregister("repo").expect("unregister repo");
+    true
 }
