@@ -67,3 +67,6 @@ mod resolve_commands;
 
 #[path = "cli/source_add_drive.rs"]
 mod source_add_drive;
+
+#[path = "cli/remote_reference.rs"]
+mod remote_reference;

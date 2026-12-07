@@ -6,7 +6,9 @@ A federated graph and link engine for plain-text notes and code folders, written
 
 Everything described here is on `main`: the daemon with config and bearer-token auth; parsers for Markdown notes, code in 13 languages (tree-sitter) and the text of `.docx`, `.pptx` and PDF files; a SQLite cache (schema version 2); a source registry with a filesystem watcher; a link graph and resolver; block links (`[[path#^id]]`); an authenticated JSON-RPC server over HTTP and WebSocket; link refactoring on disk; search by name, heading, block and full text; and `tephractl` for all of it, including running the daemon as a macOS launchd agent.
 
-**Not built yet:** remote sources, rename detection and automatic link fixes, links to a code symbol by name, OCR for scanned documents, and clients for Obsidian, VSCode and Chrome. No benchmark has been published. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#not-built-yet) has the list.
+Remote sources are built too: one GitHub repository on one branch and one Google Drive folder of My Drive can be added as sources (`tephractl source add github` and `source add drive`), listed and indexed for links without writing a file, fetched or pinned one file or folder at a time, kept current by a poll, and written to in the narrow ways the reference lists (block IDs, link fixes, Drive edits sent as new revisions). Credentials live only in the macOS Keychain. The calls, answers, refusals and states are in the [Remote sources reference](docs/ARCHITECTURE.md#remote-sources); every sample in it is checked against a real daemon by a test. Tephra has no window: the client that shows these sources to a person is Atlas, a separate app that uses the same RPC.
+
+**Not built yet:** rename detection and automatic link fixes, links to a code symbol by name, OCR for scanned documents, and clients for Obsidian, VSCode and Chrome. No benchmark has been published. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#not-built-yet) has the list.
 
 ## Build and test
 
@@ -57,6 +59,18 @@ scripts/linux-tephrad.sh test [<slug>] [--repeat 50] [--all]   # the rename race
 
 The race tests are `crates/tephrad/tests/rename_races.rs`, six tests that start the real `tephrad` binary and race its watcher against the real `link.rename_event` RPC: event first, watcher first, both at once, event after the fix, event queued while down, and a conflicting event against a hash guess. They use real `rename(2)` calls, so the watcher side is real inotify; no test-only method exists. The file is Linux-only: on macOS `cargo test -p tephrad --test rename_races` compiles it and runs zero tests. The pairing and dedupe rules themselves (`rename_detect`) are OS-independent and their unit tests run the same on the Mac; only the adapter that turns inotify events into marks is Linux-specific. `test --repeat 50` runs every test fifty times over, each on a new daemon and vault (the flake check); `test --all` adds the edge and fence tests (E24, F5, F12). A FSEvents rename on a real Mac, a Finder rename and a `git pull` rename cannot be proved on Linux and are checked by hand.
 
+### Remote sources against a fake server (no account, no network)
+
+To try `source add github` and `source add drive` in the same container without a GitHub or Google account, run Tephra against the fake servers of the tests. `scripts/verify/remote-pr-17.sh` does all of the following and checks what it sees against the reference; by hand:
+
+1. Build `tephrad` and `tephractl` with the test file store, and the fake. The plain `scripts/linux-tephrad.sh build` has no test file store, and `test_credential_file` is a startup error without it. In the rust image: `cargo build --release --locked -p tephrad -p tephractl -p tephra-remote --features tephrad/test-credential-store,tephractl/test-credential-store,tephra-remote/test-support --bins --example remote_reference_fake`. Copy the three files to one folder and give that folder to `start`: `LINUX_TEPHRAD_OUT=<folder> scripts/linux-tephrad.sh start <slug> --no-source` (`start` also needs `remote_reference_fake` only for step 2, so copy it to `/tmp/tephra-linux/<slug>/bin/` yourself).
+2. Start the fake inside the container: `remote_reference_fake <url file>`. It serves the repo `danrfletcher/atlas` and the Drive folder `Notes` on two loopback ports the system picks, writes `github <url>` and `drive <url>` to the file, and reads `down`, `up` and `quit` on stdin.
+3. Add the test-only keys to the run's `config.toml` (`/tmp/tephra-linux/<slug>/xdg-config/tephra/config.toml`) and restart that run's `tephrad` with the command line `start` used: `github_api_url = "<github url>"`, `drive_api_url = "<drive url>"` and `test_credential_file = "credentials.json"`.
+4. Sign in with the test file store. `printf '%s\n' anything | tephractl auth github -` stores a made-up token in `<data dir>/credentials.json`; the fake accepts any token. `auth google` opens a browser, so write the file instead: `{"google": "anything", "github": "anything"}`. `tephractl auth status` then says `signed in` twice and prints no token.
+5. `tephractl source add github hello danrfletcher/atlas`, `tephractl source add drive notes Notes`, `tephractl source list --json`. Every file is `remote` with 0 bytes cached and nothing is under `<data dir>/remote/`. `tephractl fetch @hello:README.md` prints the one path it wrote. A raw call is `curl -s -H "Authorization: Bearer $(cat <data dir>/token)" -d '{"jsonrpc":"2.0","id":1,"method":"unit.list","params":{"source":"hello"}}' http://<addr>/rpc`.
+
+The fake and the credential file never leave `127.0.0.1` and the run's own folder. Atlas, the separate client, talks to the same address with the same bearer token.
+
 ## `tephractl` commands
 
 Every command takes `--json` (raw structured output) and `--addr <addr>` (daemon address, default `127.0.0.1:4812`).
@@ -91,6 +105,8 @@ Every command takes `--json` (raw structured output) and `--addr <addr>` (daemon
 | `auth logout github` or `auth logout google` | Delete that provider's Keychain item and leave the other alone. Local only: the token is not revoked at the provider. Not signed in is not an error. |
 
 The `auth` commands need neither the daemon nor the bearer-token file, and add no RPC method. Credentials live only in the macOS Keychain, one item per provider; if the Keychain cannot be used the command exits 1 with `Keychain unavailable` and nothing is written anywhere else. `config.toml` keys read by `tephractl`: `google_client_json`, and, for tests only, `github_api_url` (a loopback URL) and `test_credential_file` (honoured only by a build with the `test-credential-store` feature).
+
+Keys of `config.toml` that matter to remote sources: `cache_limit` (a number and a unit, default `10 GB`; `tephractl cache set-limit` writes it) and `google_client_json` (the path to the JSON of your own Google OAuth client, needed by `tephractl auth google`). Four keys exist for tests only and are marked TEST ONLY in the config `tephrad` writes: `github_api_url` and `drive_api_url` (replace the GitHub and Google Drive API addresses; each must be `https://`, or `http://` on a loopback address, and anything else is a startup error), `test_credential_file` (a file in place of the Keychain; a startup error in a build without the `test-credential-store` feature) and `cache_idle_seconds` (shortens the ten minutes before a cache-off file is dropped). The adapters read their base URLs from these keys, so a test can point the daemon at a fake server on `127.0.0.1`; nothing else reaches the network.
 
 Searches never change how a link resolves: an unprefixed `[[Name]]` resolves only inside its own source.
 

@@ -1090,9 +1090,10 @@ fn f5_a_rename_plus_edit_with_no_pair_and_no_event_stays_unfixed() {
     });
 }
 
-/// F12: the dispatch table is the closed list of nineteen verbs (the last
-/// added is `source.add_github`), and a test or injection method is not
-/// answered by a real daemon.
+/// F12: the dispatch table is the closed list of twenty-seven verbs (the last
+/// added is `unit.unpin`), and a test or injection method is not answered by
+/// a real daemon. The list is pinned here as well as in `docs_match_main.rs`,
+/// so a method added in a later PR must be added in both places.
 #[test]
 fn f12_the_method_list_is_unchanged_and_there_is_no_injection_method() {
     let expected = [
@@ -1116,6 +1117,13 @@ fn f12_the_method_list_is_unchanged_and_there_is_no_injection_method() {
         "link.rename_event",
         "source.add_github",
         "unit.fetch",
+        "cache.status",
+        "cache.set_limit",
+        "source.set_cache",
+        "source.add_drive",
+        "resolve",
+        "unit.pin",
+        "unit.unpin",
     ];
     assert_eq!(tephrad::rpc::dispatch::METHOD_NAMES, expected);
 

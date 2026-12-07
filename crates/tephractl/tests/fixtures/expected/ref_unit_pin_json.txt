@@ -1,0 +1,9 @@
+{
+  "cap_bytes": 10000000000,
+  "files": 1,
+  "kind": "folder",
+  "skipped": {},
+  "status": "pinned",
+  "total_bytes": 29,
+  "unit": "@github-atlas:docs/"
+}

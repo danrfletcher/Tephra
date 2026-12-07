@@ -9,6 +9,10 @@
 //! a runtime this harness owns.
 #![allow(dead_code)]
 
+pub mod catalog;
+pub mod compare;
+pub mod world;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

@@ -46,6 +46,10 @@ const BANNED_DEPENDENCY_SUBSTRINGS: &[&str] = &[
     // Browser-launching.
     "webbrowser",
     "open-rs",
+    // A remote's files shown through the OS (atlas-27 F1, F8): the client
+    // that shows them is Atlas, a separate app.
+    "fileprovider",
+    "file-provider",
 ];
 
 #[test]
@@ -96,6 +100,40 @@ fn cargo_toml_declares_no_gui_webview_or_browser_launching_dependency() {
         offenders.is_empty(),
         "Cargo.toml names a banned dependency: {offenders:?}"
     );
+}
+
+/// F8 (atlas-27): the daemon stays headless with remote sources in, and the
+/// docs name the client: Atlas, a separate app that talks to the RPC. The
+/// reference must not describe a window, a tray item or a mount as part of
+/// Tephra.
+#[test]
+fn the_docs_name_atlas_as_the_separate_client_and_describe_no_ui() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let architecture =
+        std::fs::read_to_string(root.join("docs/ARCHITECTURE.md")).expect("ARCHITECTURE.md");
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
+
+    let start = architecture
+        .find("\n## Remote sources")
+        .expect("the Remote sources reference");
+    let section = &architecture[start..];
+    let section = &section[..section[3..].find("\n## ").map_or(section.len(), |i| i + 3)];
+    assert!(
+        section.contains("Atlas, the separate app"),
+        "the reference names Atlas as the separate client"
+    );
+    assert!(
+        readme.contains("Atlas, a separate app"),
+        "the README names Atlas as the separate client"
+    );
+    let lower = section.to_ascii_lowercase();
+    for claim in [
+        "tephra shows a window",
+        "tephra has a tray",
+        "tephra mounts",
+    ] {
+        assert!(!lower.contains(claim), "the reference says `{claim}`");
+    }
 }
 
 const BANNED_SOURCE_PATTERNS: &[&str] = &[

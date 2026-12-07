@@ -22,7 +22,7 @@ This page describes `main`. What is not built yet is listed in [Not built yet](#
 | `tephra-cache` | The SQLite database (WAL mode): sources, units (each with a kind, size and `too_large` flag), links, tags, blocks, headings, symbols, a trigram full-text table and per-source scan state. Schema version 2. Versioned: on a schema change it drops and rebuilds rather than migrating, and tries to keep the rows of offline sources. |
 | `tephra-graph` | The in-memory link graph built from the cache: forward links, backlinks, tags, and the link resolver. |
 | `tephra-remote` | Adapters for GitHub and Google Drive (read side, plus the one Drive upload of PR-11), and what they stand on: the credential-store trait (macOS Keychain; a file store only behind the `test-credential-store` feature) and the API-URL rule, both re-exported by `tephrad`. The adapters read one named repo or one Drive folder; the only write there is is `DriveUploader::replace_media` (new content for a Drive file that exists, one `PATCH` of the media route; nothing creates, deletes, trashes, renames or moves, and the GitHub adapter never writes, enforced by `tests/fence_adapter_surface.rs`). They never follow a redirect and never sleep: a rate limit (E1) is answered as `RateLimited { retry_at }` and a rejected token (E2) as `AuthRejected`, latched until the stored token changes. A non-default base URL is accepted only for a loopback host. In-process fake GitHub and Drive servers (feature `test-support`, loopback only) back the tests. Depends on neither `tephrad` nor `tephra-cache`. |
-| `tephractl` | The CLI client: `source add/remove/list`, `status`, `ls`, `search`, `link resolve`, `link refactor`, `block-id`, `backlinks`, `daemon install/uninstall/status` and `auth github/google/status/logout`. Holds no state (the `auth` commands keep the GitHub and Google credentials in the macOS Keychain through `tephra-remote`, need no daemon and open a socket only for `auth google`'s loopback redirect on `127.0.0.1`); every change to your files is made by the daemon (see [What Tephra writes](#what-tephra-writes)). |
+| `tephractl` | The CLI client: `source add/remove/list` (GitHub and Drive too), `status`, `ls`, `search`, `fetch`, `pin`/`unpin`, `resolve`, `cache status/set-limit/on/off`, `fixes`, `link resolve`, `link refactor`, `block-id`, `backlinks`, `daemon install/uninstall/status` and `auth github/google/status/logout`. Holds no state (the `auth` commands keep the GitHub and Google credentials in the macOS Keychain through `tephra-remote`, need no daemon and open a socket only for `auth google`'s loopback redirect on `127.0.0.1`); every change to your files is made by the daemon (see [What Tephra writes](#what-tephra-writes)). |
 
 ## How a source plugs in
 
@@ -44,7 +44,7 @@ Sources are independent: a missing or broken source does not corrupt another.
 
 ## The RPC surface
 
-JSON-RPC 2.0 over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) on `127.0.0.1:4812`. Every call needs the local bearer token (a file in the daemon's data directory, mode 0600); it is re-read and checked on every HTTP request and every WebSocket message. The method set is a closed list of 19 (`METHOD_NAMES` in `crates/tephrad/src/rpc/dispatch.rs`, with a test that the dispatch table is exactly that set):
+JSON-RPC 2.0 over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) on `127.0.0.1:4812`. Every call needs the local bearer token (a file in the daemon's data directory, mode 0600); it is re-read and checked on every HTTP request and every WebSocket message. The method set is a closed list of 27 (`METHOD_NAMES` in `crates/tephrad/src/rpc/dispatch.rs`, with a test that the dispatch table is exactly that set). The calls of a GitHub or Drive source, with a captured sample of each answer and refusal, are in [Remote sources](#remote-sources):
 
 - `source.register`, `source.unregister`, `source.list`, `source.rescan`
 - `source.add_github` (`{name, repo, branch?}`): register ONE GitHub repository on ONE branch (default: the repo's default branch). `repo` must be exactly `owner/repo`: an owner alone, `owner/*`, `*/*`, a URL or `owner/repo/extra` is refused with `data.reason` `pick_one_repo` and no request is made to GitHub (no list-all-repos call exists). The name follows the local rules (same checks, same case-insensitive collisions, across local and remote sources). Before anything is stored the daemon checks, with plain reasons in `data.reason` (`auth_required` for no token and for a rejected one, `permission_denied`, `not_found` (no access looks the same as not found, and the message says so), `unknown_branch`, `repo_moved`, `rate_limited`, `invalid_name`, `name_taken`; any other failure is `could not reach GitHub`): the token, the repo, the branch, then lists the WHOLE tree at the branch's head commit (a truncated recursive listing is finished level by level, so no file is lost or doubled; an empty repo, which GitHub answers with 409, registers with 0 files). A refusal changes nothing. The listing is stored as units in state `remote` (kind from the file name alone; size from the tree; 0 bytes cached; no path on disk; symlinks and submodules listed by name, never followed or fetched) and the call returns `{name, kind: "github", repo, branch, commit, files, status, index_done, index_total}` within seconds. A background job then reads each text file once through the API by the blob sha taken at listing (so a branch that moves mid-index never mixes commits), parses it with the same parsers as a local file into links, headings, blocks and symbols, and drops the bytes: no file is created under the data dir. A file over the index cap, a known-binary extension, an LFS pointer and a submodule are listed by name only and never read. `source.list` shows the row with `kind`, `repo`, `branch`, `cache`, `cache_bytes`, `git_bytes`, `status` (`indexing` with `index_done`/`index_total`, then `active`) and `last_scanned_at`; `unit.list` shows `state`, `cache_bytes` and `reason` per entry and never calls GitHub. A rate-limit answer during indexing backs off and the index goes on; a token that goes bad sets `auth_required`. At the next start the daemon answers `source.list` and `unit.list` from the cache with no GitHub call, and a first index that was interrupted is finished then (polling and offline handling come later). A remote source is not renamed, removed, rescanned or watched in this version, and no remote file is ever written, moved or renamed. A vault link `[[@<name>:README.md]]` resolves like any other, and backlinks work both ways. `tephractl source add github <name> <owner/repo> [--branch <b>]` calls it.
@@ -108,6 +108,1245 @@ The three writers above also reach the text files of a GitHub or Google Drive so
 - **The link fix after a rename** (the second writer's remote side). A rename, a move or a folder rename seen by the poll of a Drive source is logged and fixed like a GitHub one (`fix.list`): each text file that links to the renamed file gets ONE new revision with its links changed and nothing else, and the renamed file and its folder are not touched. A linking file with an edit waiting to be sent, or one that changed since the index read it, waits and is fixed at a later sync; a Google Doc that links is left, with the reason in the entry. A fix that waits shows as `partial` until it is done.
 - **What stays fenced.** Nothing is deleted, moved or renamed on a remote (Drive's only write is a `replace_media` upload to a file's own id; GitHub's only writes are the git-data calls of one commit and the `PATCH` of the tracked branch's ref, never forced). A native Google Doc is never read or written by these paths. A read for a block ID or a fix drops its bytes again. No credential is in an answer, a refusal or a file of the data directory.
 
+## Remote sources
+
+This is the reference for the calls, answers, refusals, states and pushes of a GitHub or Google Drive source (atlas-27). It is written for a client such as Atlas, the separate app that talks to the daemon over the RPC below; Tephra itself has no window, tray or file-system mount (see [What stays out](#what-stays-out)). Every JSON block in this section is what a real `tephrad` answered in `crates/tephrad/tests/remote_rpc_reference.rs`, which starts a daemon in front of a fake GitHub and a fake Drive and compares each block with the answer, key by key and string by string. The only values compared by type are the times, the commit id and the size of a clone's `.git`, which change from run to run. The data directory is shown as `/data/tephra`. If a block here and the daemon ever disagree, that test fails.
+
+Each block names itself in `sample`. A call has a `request` (`method` and `params`) and a `response`: `result`, or `error` with `code`, `message` and, usually, `data.reason`. A refusal is `-32011` (`SOURCE_ERROR`) unless the sample shows another code. Refusals change nothing. The same calls over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) answer the same.
+
+### Sign-in and where the daemon talks
+
+- **No credential is ever in an answer.** A token lives only in the credential store (the macOS Keychain). It is never in `config.toml`, the cache database, a log line, an RPC answer, an error message or a file of the data directory. `crates/tephrad/tests/remote_reference_no_secrets.rs` runs every call of this section, and a refusal for each reason, with a token that is a known string, and searches every answer, the logs and the whole data directory for it.
+- **The credential store is a trait.** `CredentialStore` in `crates/tephra-remote/src/credentials/mod.rs` has `get`, `set` and `delete` for one secret per provider (`github`, `google`). The macOS Keychain is the one the product uses. A file store exists only in a build with the `test-credential-store` feature, and `test_credential_file` in `config.toml` is a startup error in any other build. `tephractl auth status` reads the store and prints `signed in` or `auth_required` per provider; `tephractl auth github`, `auth google` and `auth logout` write it. No RPC method signs in.
+- **The adapters read their base URLs from config.** Nothing is compiled in but the defaults, `https://api.github.com` and the Google endpoints. `github_api_url` and `drive_api_url` in `config.toml` replace them; each must be `https://`, or `http://` on a loopback address (`127.0.0.1`, `::1`, `localhost`), and anything else is a startup error. They exist so a test can point the daemon at a fake server, and are marked TEST ONLY in the config file `tephrad` writes. `google_client_json` (the path to your own Google OAuth client file) and `cache_limit` (a number and a unit, default `10 GB`) are the two keys a person sets.
+- **Test-only keys:** `github_api_url`, `drive_api_url`, `test_credential_file` and `cache_idle_seconds`. The fake servers listen on `127.0.0.1` only, and every test picks its own ports and data directory, so tests run side by side.
+
+### Adding a source
+
+`source.add_github` takes `{name, repo, branch?}` and `source.add_drive` takes `{name, folder}`. Each answers within seconds, with every file listed and nothing on disk, and the text of the files is read once in the background (`status` `indexing`, then `active`). `index_done` and `index_total` count the text files read. The first call below is the GitHub answer (`commit` is the tip the listing was made at); the second is Drive's (`folder` is the folder's Drive id, `folder_name` its name).
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "result": {
+      "branch": "main",
+      "commit": "572b889ce77d41ddeddfe6d384e2b1f100e5f73d",
+      "files": 4,
+      "index_done": 0,
+      "index_total": 3,
+      "kind": "github",
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas",
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_github"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "folder": "Notes",
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "result": {
+      "files": 5,
+      "folder": "fld",
+      "folder_name": "Notes",
+      "index_done": 0,
+      "index_total": 3,
+      "kind": "drive",
+      "name": "gdrive",
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_drive"
+}
+```
+
+A call is refused, with nothing registered, with one of these `data.reason` values. `auth_required` means no token is stored, or the provider rejected it. `permission_denied` and `not_found` are told apart where the provider tells them apart (GitHub answers the same for a missing repo and one the token cannot see). `unknown_branch` and `repo_moved` are GitHub's; `shared_drive`, `not_a_folder`, `invalid_folder`, `ambiguous_folder` and `whole_drive` are Drive's. `rate_limited`, `invalid_name` and `name_taken` apply to both, and `pick_one_repo` is the refusal of anything but `owner/repo`. When the provider cannot be reached the refusal has no `data.reason`: the message starts `could not reach`.
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "missing",
+      "repo": "danrfletcher/missing"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "not_found"
+      },
+      "message": "danrfletcher/missing was not found: GitHub answers the same when the repository does not exist and when the token has no access to it"
+    }
+  },
+  "sample": "source.add_github refused: not_found"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "everything",
+      "repo": "danrfletcher"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "pick_one_repo"
+      },
+      "message": "\"danrfletcher\" is not one repository: give owner/repo (pick one repo; a whole account or a list of repos cannot be added)"
+    }
+  },
+  "sample": "source.add_github refused: pick_one_repo"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "notes/work",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "invalid_name"
+      },
+      "message": "\"notes/work\" is not a usable source name: it must not contain any of / \\ @ : # ^ | [ ] *"
+    }
+  },
+  "sample": "source.add_github refused: invalid_name"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "GitHub-Atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "name_taken"
+      },
+      "message": "a source named \"GitHub-Atlas\" (or differing only in case) already exists"
+    }
+  },
+  "sample": "source.add_github refused: name_taken"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "folder": "No Such Folder",
+      "name": "nothing"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "not_found"
+      },
+      "message": "no folder named \"No Such Folder\" in My Drive"
+    }
+  },
+  "sample": "source.add_drive refused: not_found"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "auth_required"
+      },
+      "message": "no GitHub token is stored: run `tephractl auth github` first"
+    }
+  },
+  "sample": "source.add_github refused: auth_required"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "folder": "Notes",
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "auth_required"
+      },
+      "message": "no Google sign-in is stored: run `tephractl auth google` first"
+    }
+  },
+  "sample": "source.add_drive refused: auth_required"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "rate_limited"
+      },
+      "message": "GitHub is rate limiting this token: try again in a few minutes"
+    }
+  },
+  "sample": "source.add_github refused: rate_limited"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "github-atlas",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "message": "could not reach GitHub: unreachable: connection failed"
+    }
+  },
+  "sample": "source.add_github refused: offline"
+}
+```
+
+### Listing
+
+`unit.list` (`{source, folder?, recursive?}`) never calls the remote. A remote file has `state` and `cache_bytes`; a folder has neither. A file that is not cached has **no path on disk and no path field in the answer**: nothing is written under `<data_dir>/remote/<source>/` until a file is fetched or pinned (`crates/tephrad/tests/remote_fence_no_path.rs` lists that directory after the listing and the index and finds it empty). `size` is the remote's size. `reason` is added when the state needs one, `pinned: true` when a pin covers the file, `not_pushed` and `behind` on the answer when a GitHub source has a clone, and `cache` (the source's cache flag) on every answer for a remote source.
+
+```json
+{
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "docs",
+      "source": "github-atlas"
+    }
+  },
+  "response": {
+    "result": {
+      "cache": true,
+      "entries": [
+        {
+          "cache_bytes": 0,
+          "id": "@github-atlas:docs/Guide.md",
+          "kind": "prose",
+          "mtime": null,
+          "name": "Guide.md",
+          "rel_path": "docs/Guide.md",
+          "size": 29,
+          "state": "remote",
+          "title": "Guide"
+        }
+      ],
+      "folder": "docs",
+      "needs_rescan": false,
+      "offline": false,
+      "recursive": false,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 0,
+    "id": "@github-atlas:README.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "README.md",
+    "rel_path": "README.md",
+    "size": 54,
+    "state": "remote",
+    "title": "Atlas"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: remote"
+}
+```
+
+`source.list` has one row per source. A remote row carries `kind` (`github` or `drive`), `repo` (the Drive folder id for a Drive source), `branch` (`null` for Drive), `path` (`github:owner/repo` or `drive:<folder id>`), `status`, `last_scanned_at` (the last good sync, epoch seconds), `cache`, `cache_bytes`, `git_bytes`, `index_done`, `index_total`, `not_pushed` and `behind`. A Drive row adds `pending_upload`, `needs_attention` and `attention` (the first 20 held files, each `{path, reason}`) when there are any, and a row adds `status_reason` when the status needs one.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "github-atlas",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "active"
+  },
+  "sample": "source.list row: github, active"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132800,
+    "name": "gdrive",
+    "not_pushed": 0,
+    "path": "drive:fld",
+    "repo": "fld",
+    "status": "active"
+  },
+  "sample": "source.list row: drive, active"
+}
+```
+
+### The five statuses of a source
+
+A remote source is in one of these, and the status says nothing is lost: the index, `unit.list` and links keep answering in every one of them.
+
+- `indexing`: the first read of the text files is going on, `index_done` of `index_total`.
+- `active`: the source is in step with the remote as of `last_scanned_at`.
+- `syncing`: the provider is rate limiting the token. `status_reason` says when polling resumes (`HH:MM UTC`); the retry time is the one the provider gave.
+- `offline`: the provider cannot be reached. Nothing downloads; the next good poll returns the source to `active` with no new index.
+- `auth_required`: the provider rejected the token. Run `tephractl auth github` or `tephractl auth google`; nothing is removed meanwhile.
+
+A sixth, `needs_attention`, is a GitHub source whose history was rewritten on GitHub (a force-push) while Dan has a clone: Tephra never pulls it and says what to run.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 0,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132800,
+    "name": "gdrive",
+    "not_pushed": 0,
+    "path": "drive:fld",
+    "repo": "fld",
+    "status": "indexing"
+  },
+  "sample": "source.list row: drive, indexing"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "github-atlas",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "syncing",
+    "status_reason": "rate limited by GitHub; polling resumes at 00:05 UTC"
+  },
+  "sample": "source.list row: github, syncing"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "github-atlas",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "offline",
+    "status_reason": "cannot reach GitHub (connection failed)"
+  },
+  "sample": "source.list row: github, offline"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "github-atlas",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "auth_required",
+    "status_reason": "GitHub rejected the token: run `tephractl auth github`"
+  },
+  "sample": "source.list row: github, auth_required"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 1,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 54,
+    "git_bytes": 29025,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132983,
+    "name": "github-atlas",
+    "not_pushed": 1,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "needs_attention",
+    "status_reason": "history rewritten on GitHub; nothing in the clone was changed, run `git pull --rebase` yourself to bring it to the new history"
+  },
+  "sample": "source.list row: github, needs_attention"
+}
+```
+
+### The eight states of a file
+
+`state` of a remote file is one of `remote`, `downloading`, `cached`, `pinned`, `pending_upload`, `not_pushed`, `needs_attention` and `missing`.
+
+- `remote`: listed, not on disk, `cache_bytes` 0. The state after the listing, after the cache drops a file, and after a failed download (with `reason`).
+- `downloading`: a pinned file is on its way.
+- `cached`: the file is in Tephra's content cache.
+- `pinned`: the file is cached and the cache never drops it.
+- `pending_upload`: a Drive file with an edit saved in the cache that has not gone up yet.
+- `not_pushed`: a file of Dan's own git clone that differs from the tip of the branch on GitHub.
+- `needs_attention`: Tephra will not act without you, with `reason`: `changed on Drive`, `Drive refused the upload: ...`, `deleted on GitHub`, or `changed locally and on GitHub; ...`.
+- `missing`: the file is gone from the remote and its row is kept. The cache index accepts the state and `unit.list` shows it, but nothing in the daemon sets it today: the sample below is a row written to the cache index by the test, not an answer to a change on the remote, and a client should treat the state as reserved.
+
+When more than one applies the highest wins: `needs_attention`, then `pending_upload` and `not_pushed` (equal), then `downloading`, then `pinned`, then `cached`, then `remote`. `crates/tephrad/tests/state_precedence.rs` checks every pair. `missing` is outside the order.
+
+```json
+{
+  "entry": {
+    "cache_bytes": 54,
+    "id": "@github-atlas:README.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "README.md",
+    "rel_path": "README.md",
+    "size": 54,
+    "state": "cached",
+    "title": "Atlas"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: cached"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 29,
+    "id": "@github-atlas:docs/Guide.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "Guide.md",
+    "pinned": true,
+    "rel_path": "docs/Guide.md",
+    "size": 29,
+    "state": "pinned",
+    "title": "Guide"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: pinned"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 0,
+    "id": "@gdrive:Plan.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "Plan.md",
+    "pinned": true,
+    "rel_path": "Plan.md",
+    "size": 25,
+    "state": "downloading",
+    "title": "Plan"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "gdrive"
+    }
+  },
+  "sample": "unit.list entry: downloading"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 25,
+    "id": "@gdrive:Plan.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "Plan.md",
+    "rel_path": "Plan.md",
+    "size": 25,
+    "state": "pending_upload",
+    "title": "Plan"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "gdrive"
+    }
+  },
+  "sample": "unit.list entry: pending_upload"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 54,
+    "id": "@github-atlas:README.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "README.md",
+    "rel_path": "README.md",
+    "size": 54,
+    "state": "not_pushed",
+    "title": "Atlas"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: not_pushed"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 0,
+    "id": "@gdrive:Roadmap.md",
+    "kind": "prose",
+    "mtime": null,
+    "name": "Roadmap.md",
+    "reason": "changed on Drive",
+    "rel_path": "Roadmap.md",
+    "size": 23,
+    "state": "needs_attention",
+    "title": "Roadmap"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "gdrive"
+    }
+  },
+  "sample": "unit.list entry: needs_attention"
+}
+```
+
+```json
+{
+  "entry": {
+    "cache_bytes": 0,
+    "id": "@github-atlas:assets/logo.png",
+    "kind": "binary",
+    "mtime": null,
+    "name": "logo.png",
+    "rel_path": "assets/logo.png",
+    "size": 7,
+    "state": "missing"
+  },
+  "request": {
+    "method": "unit.list",
+    "params": {
+      "folder": "",
+      "recursive": true,
+      "source": "github-atlas"
+    }
+  },
+  "sample": "unit.list entry: missing"
+}
+```
+
+`source.list` shows the same states in sum: a Drive source's held files, and a GitHub source with a clone `not_pushed`.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 25,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132800,
+    "name": "gdrive",
+    "not_pushed": 0,
+    "path": "drive:fld",
+    "pending_upload": 1,
+    "repo": "fld",
+    "status": "active"
+  },
+  "sample": "source.list row: drive, pending_upload"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "attention": [
+      {
+        "path": "Roadmap.md",
+        "reason": "changed on Drive"
+      }
+    ],
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132861,
+    "name": "gdrive",
+    "needs_attention": 1,
+    "not_pushed": 0,
+    "path": "drive:fld",
+    "repo": "fld",
+    "status": "active"
+  },
+  "sample": "source.list row: drive, needs_attention"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 54,
+    "git_bytes": 28448,
+    "index_done": 3,
+    "index_total": 3,
+    "kind": "github",
+    "last_scanned_at": 1795132922,
+    "name": "github-atlas",
+    "not_pushed": 1,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "active"
+  },
+  "sample": "source.list row: github, not_pushed"
+}
+```
+
+### Fetching, pinning, settling
+
+`unit.fetch` (`{unit}`) is the only call that downloads a file. It answers with the absolute `path` in Tephra's cache. A Google Doc, Sheet, Slides, Form or Drawing, a shortcut, a symlink, a submodule and a Git LFS pointer have no file: the refusal is `not_fetchable`, with `data.kind` (what it is) and `data.url` (where to open a Google file in the browser).
+
+```json
+{
+  "request": {
+    "method": "unit.fetch",
+    "params": {
+      "unit": "@github-atlas:README.md"
+    }
+  },
+  "response": {
+    "result": {
+      "path": "/data/tephra/remote/github-atlas/clone/README.md",
+      "size": 54,
+      "state": "cached",
+      "unit": "@github-atlas:README.md"
+    }
+  },
+  "sample": "unit.fetch"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "unit.fetch",
+    "params": {
+      "unit": "@gdrive:Budget"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "kind": "gsheet",
+        "reason": "not_fetchable",
+        "url": "https://docs.google.com/spreadsheets/d/s1/edit"
+      },
+      "message": "a Google Sheet has no file to download; open it at https://docs.google.com/spreadsheets/d/s1/edit"
+    }
+  },
+  "sample": "unit.fetch refused: not_fetchable, Google Sheet"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "unit.fetch",
+    "params": {
+      "unit": "@gdrive:Meeting.md"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "kind": "gdoc",
+        "reason": "not_fetchable",
+        "url": "https://docs.google.com/document/d/d1/edit"
+      },
+      "message": "a Google Doc has no file to download; open it at https://docs.google.com/document/d/d1/edit"
+    }
+  },
+  "sample": "unit.fetch refused: not_fetchable, Google Doc"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "unit.fetch",
+    "params": {
+      "unit": "@github-atlas:nothing.md"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "unknown_unit"
+      },
+      "message": "no such unit: @github-atlas:nothing.md"
+    }
+  },
+  "sample": "unit.fetch refused: unknown_unit"
+}
+```
+
+A download that fails refuses with `auth_required`, `permission_denied`, `remote_missing`, `server_error`, `rate_limited`, `offline`, `connection_dropped`, `corrupt_body`, `disk_full`, `disk_error`, `unsafe_path` or `in_the_way`; the file stays `remote`. `not_remote` is a file of a local source.
+
+`unit.pin` plans from the index and, past a fifth of the cache limit, answers `needs_confirm` until it is called again with `confirm: true`. `unit.unpin` removes the pin and leaves the files cached.
+
+```json
+{
+  "request": {
+    "method": "unit.pin",
+    "params": {
+      "unit": "@github-atlas:docs/"
+    }
+  },
+  "response": {
+    "result": {
+      "cap_bytes": 10000000000,
+      "files": 1,
+      "kind": "folder",
+      "skipped": {},
+      "status": "pinned",
+      "total_bytes": 29,
+      "unit": "@github-atlas:docs/"
+    }
+  },
+  "sample": "unit.pin"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "unit.unpin",
+    "params": {
+      "unit": "@github-atlas:docs/"
+    }
+  },
+  "response": {
+    "result": {
+      "kind": "folder",
+      "status": "unpinned",
+      "unit": "@github-atlas:docs/"
+    }
+  },
+  "sample": "unit.unpin"
+}
+```
+
+`resolve` (`{unit, keep}`, `keep` is `mine` or `theirs`) settles a Drive file held as `changed on Drive`. Settling a file twice is refused with `nothing_to_resolve`.
+
+```json
+{
+  "request": {
+    "method": "resolve",
+    "params": {
+      "keep": "theirs",
+      "unit": "@gdrive:Roadmap.md"
+    }
+  },
+  "response": {
+    "result": {
+      "keep": "theirs",
+      "mine_path": "/data/tephra/remote/gdrive/Roadmap.md.mine",
+      "path": "/data/tephra/remote/gdrive/Roadmap.md",
+      "state": "cached",
+      "unit": "@gdrive:Roadmap.md"
+    }
+  },
+  "sample": "resolve"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "resolve",
+    "params": {
+      "keep": "theirs",
+      "unit": "@gdrive:Roadmap.md"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "nothing_to_resolve"
+      },
+      "message": "@gdrive:Roadmap.md is not held for a change on Drive: there is nothing to resolve"
+    }
+  },
+  "sample": "resolve refused: nothing_to_resolve"
+}
+```
+
+### The cache
+
+`cache.status` reads what the content cache of remote files takes. `cache_bytes` is measured against `limit_bytes`; `git_bytes` (the `.git` of a clone) is not. `cache.set_limit` changes the limit now, saves `cache_limit` to `config.toml` and runs a pass; a value that is not a number and a unit is refused with `bad_limit`. `source.set_cache` turns the per-source flag on or off; with it off a fetched file is dropped about ten minutes after its last use.
+
+```json
+{
+  "request": {
+    "method": "cache.status",
+    "params": {}
+  },
+  "response": {
+    "result": {
+      "cache_bytes": 83,
+      "git_bytes": 0,
+      "idle_seconds": 600,
+      "limit": "10 GB",
+      "limit_bytes": 10000000000,
+      "over_limit": false,
+      "pinned_bytes": 0,
+      "sources": [
+        {
+          "cache": true,
+          "cache_bytes": 0,
+          "git_bytes": 0,
+          "name": "gdrive"
+        },
+        {
+          "cache": true,
+          "cache_bytes": 83,
+          "git_bytes": 0,
+          "name": "github-atlas"
+        }
+      ]
+    }
+  },
+  "sample": "cache.status"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "cache.set_limit",
+    "params": {
+      "limit": "5 GB"
+    }
+  },
+  "response": {
+    "result": {
+      "cache_bytes": 83,
+      "dropped": 0,
+      "freed_bytes": 0,
+      "git_bytes": 0,
+      "idle_seconds": 600,
+      "limit": "5 GB",
+      "limit_bytes": 5000000000,
+      "over_limit": false,
+      "pinned_bytes": 0,
+      "previous": "10 GB",
+      "sources": [
+        {
+          "cache": true,
+          "cache_bytes": 0,
+          "git_bytes": 0,
+          "name": "gdrive"
+        },
+        {
+          "cache": true,
+          "cache_bytes": 83,
+          "git_bytes": 0,
+          "name": "github-atlas"
+        }
+      ]
+    }
+  },
+  "sample": "cache.set_limit"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "cache.set_limit",
+    "params": {
+      "limit": "abc"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "bad_limit"
+      },
+      "message": "abc is not a usable cache limit: it does not start with a number; expected a number and a unit, such as \"10 GB\" (units: MB, GB, MiB, GiB); the limit stays 5 GB"
+    }
+  },
+  "sample": "cache.set_limit refused: bad_limit"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.set_cache",
+    "params": {
+      "cache": false,
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "result": {
+      "cache": false,
+      "dropped": 0,
+      "name": "gdrive",
+      "was": true
+    }
+  },
+  "sample": "source.set_cache"
+}
+```
+
+### Writes the remote does not allow
+
+`block.ensure_id` on a remote file writes through the remote (see [Remote files](#remote-files-atlas-27-pr-15)). It is refused with `-32013` and no request to the remote when the file is a Google document, or when an edit of it is waiting to go up.
+
+```json
+{
+  "request": {
+    "method": "block.ensure_id",
+    "params": {
+      "line": 1,
+      "unit": "@gdrive:Budget"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32013,
+      "message": "@gdrive:Budget is a Google document, not a file: Tephra does not write into it, so no block ID can be added"
+    }
+  },
+  "sample": "block.ensure_id refused: Google Sheet"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "block.ensure_id",
+    "params": {
+      "line": 1,
+      "unit": "@gdrive:Plan.md"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32013,
+      "message": "@gdrive:Plan.md has an edit that is not sent yet: try again when it has been uploaded"
+    }
+  },
+  "sample": "block.ensure_id refused: an edit is waiting"
+}
+```
+
+### Removing a source
+
+`source.unregister` of a remote source deletes everything Tephra keeps for it and makes no request to the remote. Work the remote does not have (`not_pushed`, `pending_upload`, `needs_attention`) refuses it with `unsent_work` and the three counts, unless `force` is the boolean `true`.
+
+```json
+{
+  "request": {
+    "method": "source.unregister",
+    "params": {
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "needs_attention": 0,
+        "not_pushed": 0,
+        "pending_upload": 1,
+        "reason": "unsent_work"
+      },
+      "message": "\"gdrive\" holds work that has not reached the remote (1 pending upload); removing it with force discards your local edits and the cache and never touches the remote"
+    }
+  },
+  "sample": "source.unregister refused: unsent_work"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.unregister",
+    "params": {
+      "name": "gdrive"
+    }
+  },
+  "response": {
+    "result": null
+  },
+  "sample": "source.unregister"
+}
+```
+
+### Pushes
+
+`graph:changed` is sent to every connected WebSocket client. A sync that found a change in a remote source is ONE push with `source` and `paths`; `paths` is empty, which means the whole source: ask again. A change to the list of sources adds `sources_changed`, a list of `{kind, name}` with `kind` one of `added`, `removed`, `renamed` (also `old_name`), `promoted` or `unpromoted`. A client that ignores the new key asks again, as it did before. Nothing in a push is a credential, a path or file content.
+
+```json
+{
+  "notification": {
+    "method": "graph:changed",
+    "params": {
+      "paths": [],
+      "source": "gdrive"
+    }
+  },
+  "sample": "graph:changed: a remote change"
+}
+```
+
+```json
+{
+  "notification": {
+    "method": "graph:changed",
+    "params": {
+      "paths": [],
+      "source": "gdrive",
+      "sources_changed": [
+        {
+          "kind": "removed",
+          "name": "gdrive"
+        }
+      ]
+    }
+  },
+  "sample": "graph:changed: a source removed"
+}
+```
+
+### What stays out
+
+There is no File Provider extension, FUSE or other mount, `rclone` or Drive-for-desktop dependency or reference: a remote file is on disk only when it was fetched or pinned, and only in Tephra's own cache. `crates/tephrad/tests/fence_headless_no_gui_or_client_deps.rs` fences the dependency tree. Tephra is headless. The client that shows these sources to a person is Atlas, a separate app; this repository has no client code for it.
+
 ## Running the daemon on macOS
 
 `tephractl daemon install` copies `tephrad` to `~/Library/Application Support/tephra/bin/`, signs the copy with a local "Tephra Local" certificate (created in your login keychain the first time) and loads it as a launchd agent (`com.danrfletcher.tephrad`), so it starts at login and is restarted if it exits with a failure. `daemon status` shows whether the agent is installed and running, and `daemon uninstall` removes the agent and the installed copy but keeps the certificate, so a later install keeps its permissions.
@@ -116,7 +1355,6 @@ macOS needs a one-time Full Disk Access grant for the installed `tephrad` before
 
 ## Not built yet
 
-- **Remote sources.**
 - **Rename detection.** `link.apply_refactor` fixes links when you ask it to, and `source.rename` rewrites `@old:` links itself; nothing else notices a rename on its own, and renaming a block ID never renames a file or rewrites links in other files.
 - **Links to a code symbol by name**, for example `#parse_config` in a Python file (code is linked by block ID only).
 - **OCR** for scanned documents: a PDF with no text layer has no readable text.

@@ -1,0 +1,21 @@
+{
+  "cache": true,
+  "entries": [
+    {
+      "cache_bytes": 0,
+      "id": "@github-atlas:docs/Guide.md",
+      "kind": "prose",
+      "mtime": null,
+      "name": "Guide.md",
+      "rel_path": "docs/Guide.md",
+      "size": 29,
+      "state": "remote",
+      "title": "Guide"
+    }
+  ],
+  "folder": "docs",
+  "needs_rescan": false,
+  "offline": false,
+  "recursive": false,
+  "source": "github-atlas"
+}

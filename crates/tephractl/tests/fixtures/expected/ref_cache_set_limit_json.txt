@@ -1,0 +1,26 @@
+{
+  "cache_bytes": 83,
+  "dropped": 0,
+  "freed_bytes": 0,
+  "git_bytes": 0,
+  "idle_seconds": 600,
+  "limit": "5 GB",
+  "limit_bytes": 5000000000,
+  "over_limit": false,
+  "pinned_bytes": 0,
+  "previous": "10 GB",
+  "sources": [
+    {
+      "cache": true,
+      "cache_bytes": 0,
+      "git_bytes": 0,
+      "name": "gdrive"
+    },
+    {
+      "cache": true,
+      "cache_bytes": 83,
+      "git_bytes": 0,
+      "name": "github-atlas"
+    }
+  ]
+}

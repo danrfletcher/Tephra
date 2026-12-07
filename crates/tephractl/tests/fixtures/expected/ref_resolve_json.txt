@@ -1,0 +1,7 @@
+{
+  "keep": "theirs",
+  "mine_path": "/data/tephra/remote/gdrive/Roadmap.md.mine",
+  "path": "/data/tephra/remote/gdrive/Roadmap.md",
+  "state": "cached",
+  "unit": "@gdrive:Roadmap.md"
+}
