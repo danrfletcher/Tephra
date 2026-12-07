@@ -647,6 +647,9 @@ impl FixWriter {
             .unwrap_or("file");
         // `.<name>.tephra-tmp-<digits>`: the form the source scan sweeps.
         let tmp = dir.join(format!(".{file_name}.tephra-tmp-{}", rand::random::<u32>()));
+        // Held until the rename or removal: a rescan's sweep of stale temp
+        // files must not remove this one under the write.
+        let _in_flight = super::InFlightTemp::new(&tmp);
 
         let prepared = (|| -> io::Result<()> {
             self.fs.write_new(&tmp, content)?;

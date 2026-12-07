@@ -362,6 +362,7 @@ fn apply_plan(
     reads: &HashMap<String, Read>,
     now: i64,
     cache_dir: &Path,
+    log_renames: bool,
 ) -> Result<Option<Vec<PathBuf>>, CacheError> {
     let Some(source) = cache.get_source(name)? else {
         return Ok(None);
@@ -435,7 +436,9 @@ fn apply_plan(
                 _ => cache.replace_remote_unit_listing(source.id, &new, MAX_INDEXED_BYTES)?,
             }
         }
-        if let Some(old) = &u.old_path {
+        // With a fix engine the poll hands its renames to it after this
+        // transaction, and it logs each one itself (G16).
+        if let (true, Some(old)) = (log_renames, &u.old_path) {
             let detail = FixDetail {
                 message: Some(
                     "renamed or moved in Google Drive; links to it are not rewritten".to_string(),
@@ -535,6 +538,17 @@ impl PollJob {
 
         // 4. The one transaction.
         let now = now_secs(&*self.hub.clock);
+        let mark = self.log_mark().await;
+        // With a fix engine, each rename is handed to it after the commit and
+        // logged there; without one (a daemon with fixes off) the poll logs
+        // the rename itself, as it always did.
+        let log_renames = self
+            .hub
+            .registry
+            .get()
+            .and_then(|w| w.upgrade())
+            .and_then(|r| r.rename_fixer())
+            .is_none();
         let status_changed = source.status != STATUS_ACTIVE || source.status_reason.is_some();
         let plan = Arc::new(plan);
         let reads = Arc::new(reads);
@@ -543,7 +557,8 @@ impl PollJob {
             let (plan, reads, new_start) = (plan.clone(), reads.clone(), new_start.clone());
             self.db(move |c, n| {
                 let tx = c.connection().unchecked_transaction()?;
-                let Some(copies) = apply_plan(c, n, &plan, &reads, now, &cache_dir)? else {
+                let Some(copies) = apply_plan(c, n, &plan, &reads, now, &cache_dir, log_renames)?
+                else {
                     return Ok(None);
                 };
                 c.set_remote_poll_state(n, &new_start, None, now)?;
@@ -581,6 +596,13 @@ impl PollJob {
             self.announce();
         }
 
+        // The renames this sync shows (Drive names each by file id, so none
+        // is uncertain) fix the links to them: one new revision for each
+        // file that links. Then the fixes that wait for a sync are tried
+        // again, once each (E15).
+        self.fix_drive_renames(&plan).await;
+        self.retry_fixes(mark).await;
+
         // 5. A file that could not be read before (a server error) is read
         // again now.
         let pending = self
@@ -592,6 +614,40 @@ impl PollJob {
             self.new_index_job().run().await;
         }
         Step::Next(None)
+    }
+
+    /// Hands the files this plan renamed or moved to the fix engine, in a
+    /// fixed order.
+    async fn fix_drive_renames(&self, plan: &DrivePlan) {
+        let mut renames: Vec<(String, String)> = plan
+            .upserts
+            .iter()
+            .filter_map(|u| Some((u.old_path.clone()?, u.item.path.clone())))
+            .collect();
+        if renames.is_empty() {
+            return;
+        }
+        let Some(fixer) = self
+            .hub
+            .registry
+            .get()
+            .and_then(|w| w.upgrade())
+            .and_then(|r| r.rename_fixer())
+        else {
+            return;
+        };
+        renames.sort();
+        let name = self.name.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            fixer.start_batch();
+            for (old, new) in &renames {
+                if let Err(e) = fixer.fix_rename(&name, old, new) {
+                    tracing::warn!(source = %name, error = %e, "a rename in Google Drive could not be fixed");
+                }
+            }
+            fixer.finish_batch();
+        })
+        .await;
     }
 
     fn new_index_job(&self) -> IndexJob {
@@ -757,7 +813,7 @@ impl PollJob {
                 let rows = c.remote_items(n)?;
                 let plan = diff(&rows, &wanted);
                 let tx = c.connection().unchecked_transaction()?;
-                let Some(copies) = apply_plan(c, n, &plan, &HashMap::new(), now, &cache_dir)?
+                let Some(copies) = apply_plan(c, n, &plan, &HashMap::new(), now, &cache_dir, true)?
                 else {
                     return Ok(false);
                 };

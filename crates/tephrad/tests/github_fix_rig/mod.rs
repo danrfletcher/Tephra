@@ -94,7 +94,11 @@ impl Rig {
     pub fn start_tuned(build: impl FnOnce(&Fake), with_vault: bool, tuning: Tuning) -> Rig {
         let fix_clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(1_800_000_000)));
         let clock = Arc::new(FakeClock::at_epoch_2026());
-        let fake = Fake::start_with_clock(clock.clone());
+        let fake = if tuning.gated {
+            Fake::start_gated(clock.clone())
+        } else {
+            Fake::start_with_clock(clock.clone())
+        };
         fake.gh.add_repo(REPO, "main");
         fake.gh.put_files(
             REPO,

@@ -1437,7 +1437,7 @@ impl FixEngine {
         // Dan's save, and a second try inside the sync that made it would be
         // a retry loop (G16).
         if let Trigger::Batch { source, .. } = trigger {
-            if self.github_port().is_some_and(|p| p.is_github(source)) {
+            if self.github_port().is_some_and(|p| p.is_remote(source)) {
                 return Ok(RunSummary::default());
             }
         }
@@ -1642,7 +1642,7 @@ impl FixEngine {
         // port finds the commit and closes the row as written, so it is
         // staged all the same (and is nothing to fix if there is no commit).
         let resumed_remote = remote::is_in_flight(row.reason.as_deref())
-            && self.is_github_rename_row(cache, &row)?;
+            && self.is_remote_rename_row(cache, &row)?;
         if edges.is_empty() && !resumed_remote {
             self.finish(
                 cache,
@@ -1655,7 +1655,7 @@ impl FixEngine {
 
         // A file of a GitHub source is fixed by a commit to GitHub, made once
         // for the whole rename (PR-14); the clone is never written.
-        if self.is_github_rename_row(cache, &row)? {
+        if self.is_remote_rename_row(cache, &row)? {
             staged.push(Staged {
                 row,
                 prior_rounds,
@@ -1693,11 +1693,11 @@ impl FixEngine {
 
     /// Whether the row is for a file of a GitHub source and belongs to a
     /// rename: the one kind of fix that is made by a commit to GitHub.
-    fn is_github_rename_row(&self, cache: &Cache, row: &PendingFixRow) -> Result<bool, FixError> {
+    fn is_remote_rename_row(&self, cache: &Cache, row: &PendingFixRow) -> Result<bool, FixError> {
         let Some(port) = self.github_port() else {
             return Ok(false);
         };
-        if !port.is_github(&row.source) {
+        if !port.is_remote(&row.source) {
             return Ok(false);
         }
         let Some(id) = row.fix_id else {
@@ -1734,6 +1734,9 @@ impl FixEngine {
                 .push(s);
         }
         for ((fix_id, source), group) in groups {
+            // A Drive file is fixed by a revision of its own: nothing is
+            // pinned and no commit message is kept.
+            let drive = port.is_drive(&source);
             let (entry_old, entry_new) = match cache.get_fix_log(fix_id)? {
                 Some(e) => (
                     e.old_path.unwrap_or_default(),
@@ -1750,6 +1753,9 @@ impl FixEngine {
             // only that they are committing, and a restart finds nothing to
             // look for and tries once more.)
             let pin = |tip: &str| {
+                if drive {
+                    return;
+                }
                 for (id, n) in ids.iter().zip(&attempts) {
                     let _ = cache.apply_fix_step(
                         *id,
@@ -1794,7 +1800,7 @@ impl FixEngine {
             for s in &group {
                 // A row that already names its pinned tip keeps it: a second
                 // stop before the commit is looked for must not lose it.
-                if remote::pinned_tip(s.row.reason.as_deref()).is_some() {
+                if drive || remote::pinned_tip(s.row.reason.as_deref()).is_some() {
                     continue;
                 }
                 cache.apply_fix_step(
@@ -1815,11 +1821,11 @@ impl FixEngine {
             }
             for (i, s) in group.iter().enumerate() {
                 let result = results.get(i).cloned().unwrap_or(RowResult::Wait {
-                    reason: "GitHub gave no answer for this file".to_string(),
+                    reason: "the remote gave no answer for this file".to_string(),
                     burn: false,
                 });
                 let mut outcome = Outcome::from_remote(result, s.prior_rounds, s.chain.clone());
-                if outcome.file_status == FILE_WRITTEN {
+                if outcome.file_status == FILE_WRITTEN && !drive {
                     outcome.commit_message = Some(message.clone());
                 }
                 self.finish(cache, &s.row, outcome, summary)?;

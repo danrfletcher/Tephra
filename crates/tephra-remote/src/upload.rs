@@ -32,6 +32,10 @@ pub struct UploadBody {
     /// The `Content-Type` of the media: the Drive file's own type, so an
     /// upload never changes it.
     pub content_type: String,
+    /// The ETag of the file as the caller last read it, sent as `If-Match`
+    /// so the write is refused (412) when the file moved since. `None`
+    /// sends no precondition.
+    pub if_match: Option<String>,
 }
 
 /// Sends `body` as the new content of the Drive file `id` and returns the
@@ -48,6 +52,12 @@ pub(crate) async fn send_media(
         tracing::debug!(kind = ?e.kind(), "the file to upload could not be opened");
         RemoteError::InvalidInput("file to upload")
     })?;
+    let if_match = body
+        .if_match
+        .as_deref()
+        .map(HeaderValue::from_str)
+        .transpose()
+        .map_err(|_| RemoteError::InvalidInput("etag"))?;
     let id = id.to_string();
     let fields = fields.to_string();
     let reply = core
@@ -59,12 +69,16 @@ pub(crate) async fn send_media(
                 "{root}/upload/drive/v3/files/{id}?uploadType=media&fields={}",
                 encode_component(&fields)
             );
-            Ok(client
+            let mut request = client
                 .patch(url)
                 .header(AUTHORIZATION, bearer)
                 .header(CONTENT_TYPE, content_type)
                 .body(reqwest::Body::from(file))
-                .timeout(UPLOAD_TOTAL_TIMEOUT))
+                .timeout(UPLOAD_TOTAL_TIMEOUT);
+            if let Some(tag) = if_match {
+                request = request.header(reqwest::header::IF_MATCH, tag);
+            }
+            Ok(request)
         })
         .await?;
     Ok(reply.body)

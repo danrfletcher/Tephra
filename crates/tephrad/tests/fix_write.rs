@@ -138,12 +138,29 @@ const WEEKLY: &str = "@notes:Weekly Review.md";
 // Log capture (the recovered-edit tracing line)
 // ---------------------------------------------------------------
 
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+/// Where log lines go. One subscriber is installed for the whole test
+/// binary, once, and stays: a subscriber set per test with
+/// `with_default` races with the tests running in parallel threads
+/// (tracing caches, per callsite, whether anyone is listening, and a
+/// callsite first hit by a thread with no subscriber can stay silent for
+/// a test that sets one a moment later), which left some captures empty.
+/// With a global one every callsite is always on, and each log line goes
+/// to the capture of the thread that wrote it, if that thread is inside
+/// [`logged`], so one test never reads another's lines.
+#[derive(Clone, Copy)]
+struct LogRouter;
 
-impl io::Write for Capture {
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl io::Write for LogRouter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        CAPTURE.with(|c| {
+            if let Some(own) = c.borrow_mut().as_mut() {
+                own.extend_from_slice(buf);
+            }
+        });
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -151,16 +168,36 @@ impl io::Write for Capture {
     }
 }
 
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogRouter {
+    type Writer = LogRouter;
+    fn make_writer(&'a self) -> LogRouter {
+        *self
+    }
+}
+
+fn install_logging() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(LogRouter)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("no other global subscriber in this test binary");
+    });
+}
+
+/// Runs `f` and returns what it returned and every log line this thread
+/// wrote meanwhile.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
-    let cap = Capture::default();
-    let sink = cap.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || sink.clone())
-        .with_ansi(false)
-        .finish();
-    let out = tracing::subscriber::with_default(subscriber, f);
-    let text = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
-    (out, text)
+    install_logging();
+    CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let bytes = CAPTURE
+        .with(|c| c.borrow_mut().take())
+        .expect("capture was set above");
+    (out, String::from_utf8(bytes).unwrap())
 }
 
 // ---------------------------------------------------------------

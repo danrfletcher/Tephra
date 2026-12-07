@@ -322,10 +322,11 @@ impl FixEngine {
         source: &str,
         root: &'a Path,
     ) -> Result<Exists<'a>, FixError> {
-        let github = cache
-            .remote_source(source)?
-            .is_some_and(|row| row.kind == crate::remote_github::GITHUB_KIND);
-        if !github {
+        let remote = cache.remote_source(source)?.is_some_and(|row| {
+            row.kind == crate::remote_github::GITHUB_KIND
+                || row.kind == crate::remote_github::DRIVE_KIND
+        });
+        if !remote {
             return Ok(Box::new(move |p: &str| {
                 root.join(p).symlink_metadata().is_ok()
             }));

@@ -162,6 +162,9 @@ struct Gate {
     upload_failing: Mutex<Option<(u32, u16)>>,
     /// How many uploads are waiting at the hold right now.
     uploads_waiting: std::sync::atomic::AtomicUsize,
+    /// Set: an upload's `If-Match` is not looked at, as on a Drive that
+    /// does not honour it.
+    ignore_if_match: std::sync::atomic::AtomicBool,
 }
 
 impl Gate {
@@ -320,6 +323,7 @@ impl FakeDrive {
             upload_changed: tokio::sync::Notify::new(),
             upload_failing: Mutex::new(None),
             uploads_waiting: std::sync::atomic::AtomicUsize::new(0),
+            ignore_if_match: std::sync::atomic::AtomicBool::new(false),
         });
         let common = Arc::new(Common::new(
             clock,
@@ -338,6 +342,7 @@ impl FakeDrive {
                 patch(upload).layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
             )
             .route("/drive/v3/files/{id}/export", get(export))
+            .route("/drive/v3/files/{id}/revisions", get(revisions))
             .route("/drive/v3/changes/startPageToken", get(start_token))
             .route("/drive/v3/changes", get(list_changes))
             .with_state((state.clone(), gate.clone()));
@@ -571,6 +576,15 @@ impl FakeDrive {
         self.gate.upload_changed.notify_waiters();
     }
 
+    /// Makes the fake behave as a Drive that does not honour `If-Match` on
+    /// an upload: the header is read and ignored, so only a check made
+    /// after the write can tell that the file moved under it.
+    pub fn ignore_if_match(&self) {
+        self.gate
+            .ignore_if_match
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Lets the held uploads go, and holds no more.
     pub fn release_uploads(&self) {
         *self
@@ -717,12 +731,61 @@ async fn file(
     )
 }
 
+/// `GET /drive/v3/files/{id}/revisions`: the revision ids of a binary file,
+/// oldest first, paged by `pageSize` (and the fake's own page size).
+async fn revisions(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let state = lock(&shared);
+    let Some(e) = state.files.get(&id) else {
+        return not_found();
+    };
+    if e.native() || e.mime == FOLDER_MIME {
+        return google_error(
+            403,
+            "fileNotRevisable",
+            "Revisions are not kept for this file.",
+        );
+    }
+    let all: Vec<Value> = (1..=e.revision)
+        .map(|n| json!({ "id": format!("rev-{id}-{n}") }))
+        .collect();
+    let requested = query
+        .get("pageSize")
+        .and_then(|p| p.parse::<usize>().ok())
+        .unwrap_or(200);
+    let size = state
+        .page_size
+        .map_or(requested, |p| p.min(requested))
+        .max(1);
+    let offset = match query.get("pageToken") {
+        None => 0,
+        Some(t) => match t
+            .strip_prefix("page-")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            Some(n) => n,
+            None => return google_error(400, "invalid", "Invalid Value"),
+        },
+    };
+    let page: Vec<Value> = all.iter().skip(offset).take(size).cloned().collect();
+    let mut body = json!({ "revisions": page });
+    if offset + size < all.len() {
+        body["nextPageToken"] = json!(format!("page-{}", offset + size));
+    }
+    etagged(&headers, "application/json", body.to_string().into_bytes())
+}
+
 /// `PATCH /upload/drive/v3/files/{id}?uploadType=media`: the new content of
 /// a file that exists. Applied whole, a new head revision, a change.
 async fn upload(
     State(shared): State<Shared>,
     Path(id): Path<String>,
     Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if query.get("uploadType").map(String::as_str) != Some("media") {
@@ -743,6 +806,34 @@ async fn upload(
                 "fileNotWritable",
                 "This file's content cannot be replaced.",
             );
+        }
+        // `If-Match`: the write goes through only when the file still has
+        // the metadata ETag the caller read (checked here, after the hold,
+        // so a change made while the upload waits is caught).
+        let honoured = !shared
+            .1
+            .ignore_if_match
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(wanted) = headers
+            .get(axum::http::header::IF_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .filter(|_| honoured)
+        {
+            let tag = format!(
+                "\"{}\"",
+                super::fake_sha(&[e.metadata().to_string().as_bytes()])
+            );
+            let ok = wanted
+                .split(',')
+                .map(|t| t.trim().trim_start_matches("W/"))
+                .any(|t| t == tag || t == "*");
+            if !ok {
+                return google_error(
+                    412,
+                    "conditionNotMet",
+                    "Precondition Failed: the file changed.",
+                );
+            }
         }
         e.content = body.to_vec();
         e.revision += 1;

@@ -1041,6 +1041,7 @@ mod tests {
             trashed: false,
             drive_id: None,
             size: Some(1),
+            etag: None,
         }
     }
 

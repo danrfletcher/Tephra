@@ -1237,6 +1237,11 @@ fn walk_and_write(
 
         if let Some(file_name) = entry.path().file_name().and_then(|n| n.to_str()) {
             if refactor::is_stale_temp_file_name(file_name) {
+                // A write of this process still under way is not a
+                // leftover: leave its file be.
+                if refactor::is_in_flight_temp(entry.path()) {
+                    continue;
+                }
                 // R3 review finding: a process killed between
                 // `rewrite_links_atomic`'s `write_new` and `rename`
                 // can leave one of these behind in the user's own
@@ -1379,7 +1384,9 @@ pub fn sweep_stale_temp_files(root: &Path) -> io::Result<usize> {
         let Some(file_name) = entry.path().file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !refactor::is_stale_temp_file_name(file_name) {
+        if !refactor::is_stale_temp_file_name(file_name)
+            || refactor::is_in_flight_temp(entry.path())
+        {
             continue;
         }
         match fs::remove_file(entry.path()) {

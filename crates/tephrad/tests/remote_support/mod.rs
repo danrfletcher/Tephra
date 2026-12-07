@@ -494,7 +494,11 @@ impl Daemon {
                 refactor as Arc<dyn RefactorBackend>,
                 Some(refresh),
             )
-            .with_fixes(Arc::new(FixService::new(engine.clone(), registry.clone()))),
+            .with_fixes(Arc::new(FixService::new(engine.clone(), registry.clone())))
+            .with_blocks(
+                Arc::new(tephrad::block_id::BlockIdEngine::new(registry.clone()))
+                    as Arc<dyn tephrad::rpc::backend::BlockBackend>,
+            ),
         );
 
         let rt = Arc::new(
@@ -1366,6 +1370,8 @@ pub struct DriveDaemon {
     _rt: tokio::runtime::Runtime,
     /// The data dir once a restart has taken it from the first daemon.
     dir: Option<tempfile::TempDir>,
+    /// A switch in front of the fake Drive ([`DriveDaemon::start_gated`]).
+    gate: Option<LinkGate>,
 }
 
 impl DriveDaemon {
@@ -1385,10 +1391,47 @@ impl DriveDaemon {
         disk: Option<Arc<dyn Disk>>,
         build: impl FnOnce(&FakeDrive),
     ) -> DriveDaemon {
+        Self::start_inner(store, tuning, disk, false, build)
+    }
+
+    /// [`DriveDaemon::start`] with the fake Drive behind a switch:
+    /// `network_down` makes it refuse connections, `network_up` brings it back.
+    pub fn start_gated(build: impl FnOnce(&FakeDrive)) -> DriveDaemon {
+        Self::start_inner(MemStore::signed_in(), Tuning::default(), None, true, build)
+    }
+
+    /// The connection to Drive goes away (a gated daemon only).
+    pub fn network_down(&self) {
+        self.gate.as_ref().expect("a gated Drive").down();
+    }
+
+    /// The connection to Drive is back.
+    pub fn network_up(&self) {
+        let gate = self.gate.as_ref().expect("a gated Drive");
+        self._rt.block_on(gate.up());
+    }
+
+    fn start_inner(
+        store: Arc<MemStore>,
+        tuning: Tuning,
+        disk: Option<Arc<dyn Disk>>,
+        gated: bool,
+        build: impl FnOnce(&FakeDrive),
+    ) -> DriveDaemon {
         let rt = tokio::runtime::Runtime::new().expect("a runtime");
         let clock = Arc::new(FakeClock::at_epoch_2026());
         let drive = rt.block_on(FakeDrive::start_with_clock(clock.clone()));
         build(&drive);
+        // The fake Drive's base URL ends in the API's path; the gate sits in
+        // front of the host.
+        let gate = gated.then(|| {
+            let host = drive.base_url().trim_end_matches("/drive/v3");
+            rt.block_on(LinkGate::in_front_of(host))
+        });
+        let drive_url = match &gate {
+            Some(gate) => format!("{}/drive/v3", gate.base_url()),
+            None => drive.base_url().to_string(),
+        };
         let fake = Fake::start_with_clock(clock.clone());
         let d = Daemon::start_tuned(
             &fake,
@@ -1397,7 +1440,7 @@ impl DriveDaemon {
             clock.clone(),
             AdapterOptions::default(),
             disk,
-            Some(drive.base_url()),
+            Some(&drive_url),
             tuning,
         );
         DriveDaemon {
@@ -1407,6 +1450,7 @@ impl DriveDaemon {
             store,
             _rt: rt,
             dir: None,
+            gate,
         }
     }
 
@@ -1496,6 +1540,12 @@ impl DriveDaemon {
     /// the first daemon is stopped and before the next one starts: a test
     /// leaves the state a kill would have left.
     pub fn restart_after(self, between: impl FnOnce(&Path)) -> DriveDaemon {
+        self.restart_tuned(between, Tuning::default())
+    }
+
+    /// [`DriveDaemon::restart_after`] with the daemon started as `tuning`
+    /// says (the fix engine on, say).
+    pub fn restart_tuned(self, between: impl FnOnce(&Path), tuning: Tuning) -> DriveDaemon {
         let DriveDaemon {
             drive,
             clock,
@@ -1503,6 +1553,7 @@ impl DriveDaemon {
             store,
             _rt,
             dir,
+            gate: _,
         } = self;
         let cache_path = d.cache_path.clone();
         let dir = match dir {
@@ -1522,7 +1573,7 @@ impl DriveDaemon {
             AdapterOptions::default(),
             None,
             Some(drive.base_url()),
-            Tuning::default(),
+            tuning,
         );
         DriveDaemon {
             drive,
@@ -1531,6 +1582,7 @@ impl DriveDaemon {
             store,
             _rt,
             dir: Some(dir),
+            gate: None,
         }
     }
 }

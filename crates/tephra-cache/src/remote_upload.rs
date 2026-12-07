@@ -190,6 +190,67 @@ impl Cache {
         Ok(())
     }
 
+    /// Tephra itself put new content on a Drive file with no queued edit
+    /// behind it (PR-15: `block.ensure_id`, a link fix): the item's revision
+    /// and size become the new head's. `copy_stamp` is the git blob sha of
+    /// the cached copy Tephra then wrote (`None` when the file has no copy:
+    /// the copy's revision and stamp are forgotten, so a later save of the
+    /// file is compared with Drive's head, not with a revision that is gone).
+    /// Nothing changes, and `false` is returned, while the item is
+    /// `pending_upload` or `needs_attention`: an edit of Dan's is behind it.
+    /// The rows change one after the other: the caller wraps the call in the
+    /// transaction that also writes the unit's new text.
+    pub fn record_drive_write(
+        &self,
+        source: &str,
+        path: &str,
+        new_revision: &str,
+        size: i64,
+        copy_stamp: Option<&str>,
+    ) -> Result<bool, CacheError> {
+        let conn = self.connection();
+        let n = conn.execute(
+            "UPDATE remote_items SET revision = ?3, size = ?4 \
+             WHERE source = ?1 AND path = ?2 AND state NOT IN (?5, ?6)",
+            params![
+                source,
+                path,
+                new_revision,
+                size,
+                ITEM_STATE_PENDING_UPLOAD,
+                ITEM_STATE_NEEDS_ATTENTION
+            ],
+        )?;
+        if n == 0 {
+            return Ok(false);
+        }
+        match copy_stamp {
+            Some(hash) => {
+                conn.execute(
+                    "INSERT OR REPLACE INTO remote_copy_revisions (source, path, revision) \
+                     VALUES (?1, ?2, ?3)",
+                    params![source, path, new_revision],
+                )?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO remote_copy_stamps (source, path, hash) \
+                     VALUES (?1, ?2, ?3)",
+                    params![source, path, hash],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM remote_copy_revisions WHERE source = ?1 AND path = ?2",
+                    params![source, path],
+                )?;
+                conn.execute(
+                    "DELETE FROM remote_copy_stamps WHERE source = ?1 AND path = ?2",
+                    params![source, path],
+                )?;
+            }
+        }
+        Ok(true)
+    }
+
     /// The revision [`Cache::record_remote_copy_revision`] noted, if any.
     pub fn remote_copy_revision(
         &self,

@@ -17,6 +17,7 @@ fn body(dir: &tempfile::TempDir, bytes: &[u8]) -> UploadBody {
     UploadBody {
         path,
         content_type: "text/markdown".to_string(),
+        if_match: None,
     }
 }
 
@@ -144,6 +145,7 @@ async fn failures_map_the_way_reads_do_and_apply_nothing() {
     let missing = UploadBody {
         path: dir.path().join("gone.md"),
         content_type: "text/markdown".into(),
+        if_match: None,
     };
     assert!(matches!(
         env.client.replace_media("f1", missing).await,
@@ -268,4 +270,95 @@ async fn the_fake_can_hold_an_upload_before_or_after_it_applies() {
     env.fake.release_uploads();
     task.await.unwrap().unwrap();
     assert_eq!(env.fake.upload_count("f1"), 1);
+}
+
+#[tokio::test]
+async fn an_upload_with_a_stale_etag_is_refused_with_a_412_and_changes_nothing() {
+    let env = drive_env("ya29.x").await;
+    let dir = tempfile::tempdir().unwrap();
+    let read = env.client.get_file("f1").await.unwrap();
+    let etag = read.etag.clone().expect("the answer carried an ETag");
+
+    // The file moves after the read.
+    env.fake.update_file("f1", b"# someone else\n");
+    let head = env.fake.head_revision("f1");
+    let mut sent = body(&dir, b"# mine\n");
+    sent.if_match = Some(etag);
+    let err = env.client.replace_media("f1", sent).await.unwrap_err();
+    assert!(
+        matches!(err, RemoteError::Unexpected { status: 412 }),
+        "{err:?}"
+    );
+    assert_eq!(env.fake.content("f1"), b"# someone else\n");
+    assert_eq!(env.fake.head_revision("f1"), head);
+    assert_eq!(env.fake.upload_count("f1"), 0);
+
+    // With the ETag of the file as it is now, the write goes through.
+    let fresh = env.client.get_file("f1").await.unwrap();
+    let mut sent = body(&dir, b"# mine\n");
+    sent.if_match = fresh.etag;
+    env.client.replace_media("f1", sent).await.unwrap();
+    assert_eq!(env.fake.content("f1"), b"# mine\n");
+}
+
+/// The revision list a write is checked against afterwards: ids only,
+/// oldest first, in pages, and it ends with the head.
+#[tokio::test]
+async fn the_revision_list_is_ids_oldest_first_paged_and_ends_at_the_head() {
+    let env = drive_env("ya29.x").await;
+    let dir = tempfile::tempdir().unwrap();
+    env.client
+        .replace_media("f1", body(&dir, b"two"))
+        .await
+        .unwrap();
+    env.client
+        .replace_media("f1", body(&dir, b"three"))
+        .await
+        .unwrap();
+    env.fake.set_page_size(2);
+
+    let first = env.client.file_revisions("f1", None).await.unwrap();
+    assert_eq!(first.revisions.len(), 2);
+    let token = first.next_page_token.clone().expect("a second page");
+    let second = env.client.file_revisions("f1", Some(&token)).await.unwrap();
+    assert!(second.next_page_token.is_none());
+
+    let ids: Vec<String> = first
+        .revisions
+        .into_iter()
+        .chain(second.revisions)
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids.last().unwrap(), &env.fake.head_revision("f1"));
+    let head = env.client.get_file("f1").await.unwrap();
+    assert_eq!(head.revision(), ids.last().map(String::as_str));
+    // Reading the list is a GET and never a write.
+    assert!(env
+        .fake
+        .request_log()
+        .all()
+        .iter()
+        .filter(|r| r.path.ends_with("/revisions"))
+        .all(|r| r.method == "GET"));
+}
+
+/// A Drive that does not honour `If-Match` takes the write whatever the
+/// ETag says: the fake can be made to behave so, for the checks that
+/// do not lean on the header.
+#[tokio::test]
+async fn a_drive_that_ignores_if_match_takes_a_stale_write() {
+    let env = drive_env("ya29.x").await;
+    let dir = tempfile::tempdir().unwrap();
+    let stale = env.client.get_file("f1").await.unwrap().etag.unwrap();
+    env.fake.update_file("f1", b"someone else");
+    let mut stale_body = body(&dir, b"mine");
+    stale_body.if_match = Some(stale.clone());
+    assert!(env.client.replace_media("f1", stale_body).await.is_err());
+
+    env.fake.ignore_if_match();
+    let mut again = body(&dir, b"mine");
+    again.if_match = Some(stale);
+    env.client.replace_media("f1", again).await.unwrap();
+    assert_eq!(env.fake.content("f1"), b"mine");
 }

@@ -727,6 +727,7 @@ impl UploadJob {
         let body = UploadBody {
             path: path.clone(),
             content_type: head.mime_type.clone(),
+            if_match: None,
         };
         let sent = match self.hub.drive_uploader.replace_media(&file_id, body).await {
             Ok(file) => file,

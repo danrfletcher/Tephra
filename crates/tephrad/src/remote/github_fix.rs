@@ -155,7 +155,18 @@ fn folder_pair(old: &str, new: &str) -> Option<(String, String)> {
 
 /// The port the fix engine commits through.
 pub struct GithubFixer {
-    hub: Arc<RemoteHub>,
+    pub(crate) hub: Arc<RemoteHub>,
+}
+
+/// What holds a write to a GitHub file back: a change of Dan's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// The file has an edit that is not sent yet.
+    Unsent(String),
+    /// The file has changes in the clone that are not pushed.
+    Unpushed(String),
+    /// The clone could not be looked at.
+    Unlooked,
 }
 
 /// Why a commit could not be made.
@@ -191,12 +202,35 @@ impl GithubFixer {
         branch: &str,
         files: &[String],
     ) -> Option<String> {
+        self.clone_holds(cache, source, branch, files)
+            .map(|hold| match hold {
+                Hold::Unsent(f) => format!(
+                    "waiting: {} has an edit that is not sent yet; the fix is made when it is clean",
+                    printable(&f)
+                ),
+                Hold::Unpushed(f) => format!(
+                    "waiting: {} has changes in the clone that are not pushed; the fix is made when it is clean",
+                    printable(&f)
+                ),
+                Hold::Unlooked => {
+                    "waiting: the clone could not be looked at; the fix is made when it can"
+                        .to_string()
+                }
+            })
+    }
+
+    /// What holds a write to `files` back (E25), if anything. Shared by the
+    /// link fix, which waits, and `block.ensure_id`, which says so and stops.
+    pub(crate) fn clone_holds(
+        &self,
+        cache: &Cache,
+        source: &str,
+        branch: &str,
+        files: &[String],
+    ) -> Option<Hold> {
         for path in files {
             if cache.has_queued_upload(source, path).unwrap_or(false) {
-                return Some(format!(
-                    "waiting: {} has an edit that is not sent yet; the fix is made when it is clean",
-                    printable(path)
-                ));
+                return Some(Hold::Unsent(path.clone()));
             }
         }
         let root = self.hub.cache_dir(source).join("clone");
@@ -209,17 +243,13 @@ impl GithubFixer {
         let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
         let git = Git::new(self.hub.git_program.clone(), root);
         match snapshot(&git, branch) {
-            Ok(Some(snap)) => files.iter().find(|f| snap.local.contains(*f)).map(|f| {
-                format!(
-                    "waiting: {} has changes in the clone that are not pushed; the fix is made when it is clean",
-                    printable(f)
-                )
-            }),
+            Ok(Some(snap)) => files
+                .iter()
+                .find(|f| snap.local.contains(*f))
+                .map(|f| Hold::Unpushed(f.clone())),
             // Never fetched: nothing of Dan's to be in the way.
             Ok(None) => None,
-            Err(_) => Some(
-                "waiting: the clone could not be looked at; the fix is made when it can".to_string(),
-            ),
+            Err(_) => Some(Hold::Unlooked),
         }
     }
 
@@ -474,7 +504,7 @@ impl GithubFixer {
         }
     }
 
-    fn set_status(&self, source: &str, status: &'static str, reason: &str) {
+    pub(crate) fn set_status(&self, source: &str, status: &'static str, reason: &str) {
         let Some(reg) = self.hub.registry.get().and_then(|w| w.upgrade()) else {
             return;
         };
@@ -493,7 +523,7 @@ impl GithubFixer {
         }
     }
 
-    fn registry(&self) -> Option<Arc<SourceRegistry>> {
+    pub(crate) fn registry(&self) -> Option<Arc<SourceRegistry>> {
         self.hub.registry.get().and_then(|w| w.upgrade())
     }
 }
@@ -509,7 +539,20 @@ impl GithubFixPort for GithubFixer {
             .is_some_and(|row| row.kind == GITHUB_KIND)
     }
 
+    fn is_drive(&self, source: &str) -> bool {
+        let Some(reg) = self.registry() else {
+            return false;
+        };
+        Cache::open(&reg.cache_path)
+            .ok()
+            .and_then(|cache| cache.remote_source(source).ok().flatten())
+            .is_some_and(|row| row.kind == crate::remote_github::DRIVE_KIND)
+    }
+
     fn commit(&self, job: &GithubJob) -> Vec<RowResult> {
+        if self.is_drive(&job.source) {
+            return self.drive_commit(job);
+        }
         let Some(reg) = self.registry() else {
             return all_wait(job, "the daemon is stopping", false);
         };

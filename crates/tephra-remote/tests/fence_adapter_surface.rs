@@ -151,6 +151,7 @@ fn f2_f3_neither_trait_can_write_delete_move_rename_or_rewrite_history() {
         [
             "download",
             "export_markdown",
+            "file_revisions",
             "get_file",
             "list_changes",
             "list_children",

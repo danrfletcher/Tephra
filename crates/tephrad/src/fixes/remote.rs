@@ -126,6 +126,20 @@ pub trait GithubFixPort: Send + Sync {
     /// commit).
     fn is_github(&self, source: &str) -> bool;
 
+    /// Whether `source` is a Google Drive source (PR-15): its text files are
+    /// fixed by a new revision each, not by a commit. The same port makes
+    /// them: [`GithubJob`] holds the rows of one entry, and
+    /// [`GithubFixPort::commit`] answers one result per row.
+    fn is_drive(&self, _source: &str) -> bool {
+        false
+    }
+
+    /// Whether the files of `source` are fixed through the remote and never
+    /// written on disk.
+    fn is_remote(&self, source: &str) -> bool {
+        self.is_github(source) || self.is_drive(source)
+    }
+
     /// Makes the commit for `job` (blocking). One result per row, in the
     /// order of `job.rows`.
     fn commit(&self, job: &GithubJob) -> Vec<RowResult>;

@@ -137,6 +137,25 @@ impl Cache {
         Ok(n > 0)
     }
 
+    /// A GitHub file Tephra just committed (PR-15, `block.ensure_id`): the
+    /// item's blob sha and size become those of the new text, so the next
+    /// call finds the file as it is now and the next poll, which sees the
+    /// same blob, has nothing to re-read. Nothing else on the row moves
+    /// (state, kind, reason). `false` when there is no such row.
+    pub fn set_remote_item_blob(
+        &self,
+        source: &str,
+        path: &str,
+        sha: &str,
+        size: i64,
+    ) -> Result<bool, CacheError> {
+        let n = self.connection().execute(
+            "UPDATE remote_items SET sha = ?3, size = ?4 WHERE source = ?1 AND path = ?2",
+            params![source, path, sha, size],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Adds the item, or brings the row of that path to this listing (kind,
     /// sha, size). A reason from an earlier read (an LFS pointer, a blob
     /// that was gone) is cleared: the file is read again. An item whose

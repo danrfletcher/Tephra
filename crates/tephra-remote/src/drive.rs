@@ -88,6 +88,10 @@ pub struct DriveFile {
     pub drive_id: Option<String>,
     #[serde(default, deserialize_with = "size_from_text")]
     pub size: Option<u64>,
+    /// The ETag header of the answer that gave this file (a single-file
+    /// read only): what an upload sends as `If-Match`. Never in the JSON.
+    #[serde(skip)]
+    pub etag: Option<String>,
 }
 
 impl DriveFile {
@@ -151,6 +155,23 @@ pub struct FilePage {
     pub next_page_token: Option<String>,
 }
 
+/// One revision of a file's content history.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DriveRevision {
+    /// The id a file's `headRevisionId` takes while this is the head.
+    pub id: String,
+}
+
+/// One page of a file's revisions, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionPage {
+    #[serde(default)]
+    pub revisions: Vec<DriveRevision>,
+    /// Pass it back to get the next page; `None` on the last one.
+    pub next_page_token: Option<String>,
+}
+
 /// One entry of the changes feed.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,6 +223,15 @@ pub trait DriveAdapter: Send + Sync {
         page_token: Option<&'a str>,
     ) -> BoxFut<'a, RemoteResult<FilePage>>;
 
+    /// One page of a binary file's revision ids, oldest first (ids only:
+    /// no content is read). What a write is checked against afterwards: the
+    /// revision it made must come straight after the one it was planned on.
+    fn file_revisions<'a>(
+        &'a self,
+        file_id: &'a str,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<RevisionPage>>;
+
     /// The bytes of a binary or text file.
     fn download<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<Vec<u8>>>;
 
@@ -231,9 +261,8 @@ pub trait DriveUploader: Send + Sync {
     /// Sends `body` as the new content of `file_id` (one `PATCH` to the
     /// upload route, `uploadType=media`) and returns the file as it is
     /// after: its new head revision. The caller has just checked the head
-    /// revision; Drive has no precondition for a media upload, so a change
-    /// in between is a lost race the caller accepts (and a later check
-    /// finds). The bytes are read from `body.path` as they are sent.
+    /// revision; `body.if_match`, when set, goes out as `If-Match` so a
+    /// server that honours it refuses (412) a change made in between. The bytes are read from `body.path` as they are sent.
     fn replace_media<'a>(
         &'a self,
         file_id: &'a str,
@@ -362,15 +391,22 @@ impl DriveAdapter for DriveClient {
     fn get_file<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<DriveFile>> {
         Box::pin(async move {
             let id = check_id(file_id)?;
-            self.json(
-                Request {
+            let reply = self
+                .core
+                .get(Request {
                     path: format!("/files/{id}"),
                     query: vec![("fields", PICKED_FOLDER_FIELDS.to_string())],
                     ..Request::default()
-                },
-                "file",
-            )
-            .await
+                })
+                .await?;
+            let mut file: DriveFile = serde_json::from_slice(&reply.body)
+                .map_err(|_| RemoteError::BadResponse("file"))?;
+            file.etag = reply
+                .headers
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Ok(file)
         })
     }
 
@@ -397,6 +433,33 @@ impl DriveAdapter for DriveClient {
                     ..Request::default()
                 },
                 "file list",
+            )
+            .await
+        })
+    }
+
+    fn file_revisions<'a>(
+        &'a self,
+        file_id: &'a str,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<RevisionPage>> {
+        Box::pin(async move {
+            let id = check_id(file_id)?;
+            let mut query = vec![
+                ("fields", "nextPageToken,revisions(id)".to_string()),
+                ("pageSize", "1000".to_string()),
+            ];
+            if let Some(token) = page_token {
+                check_token_text(token)?;
+                query.push(("pageToken", token.to_string()));
+            }
+            self.json(
+                Request {
+                    path: format!("/files/{id}/revisions"),
+                    query,
+                    ..Request::default()
+                },
+                "revision list",
             )
             .await
         })

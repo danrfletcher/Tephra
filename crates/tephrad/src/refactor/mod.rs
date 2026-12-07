@@ -1158,6 +1158,9 @@ pub fn rewrite_links_atomic_with(
     let tmp_name = format!(".{file_name}.tephra-tmp-{}", rand::random::<u32>());
     let tmp_path = dir.join(tmp_name);
 
+    // Held to the end of this call: a sweep of stale temp files (a
+    // rescan racing this write) must not remove the file under it.
+    let _in_flight = InFlightTemp::new(&tmp_path);
     let write_and_prepare = (|| -> io::Result<()> {
         fs_ops.write_new(&tmp_path, new_content)?;
         fs_ops.set_permissions(&tmp_path, target_meta.permissions())?;
@@ -1173,6 +1176,46 @@ pub fn rewrite_links_atomic_with(
         let _ = fs::remove_file(&tmp_path);
     }
     result
+}
+
+/// Temp files being written right now by this process.
+static IN_FLIGHT_TEMPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Marks `path` as a temp file in use until dropped, so
+/// [`is_in_flight_temp`] says so. Every writer that makes a
+/// `.<name>.tephra-tmp-<n>` file holds one from before the file is
+/// created until it has been renamed or removed.
+pub struct InFlightTemp(PathBuf);
+
+impl InFlightTemp {
+    pub fn new(path: &Path) -> Self {
+        IN_FLIGHT_TEMPS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(path.to_path_buf());
+        Self(path.to_path_buf())
+    }
+}
+
+impl Drop for InFlightTemp {
+    fn drop(&mut self) {
+        let mut live = IN_FLIGHT_TEMPS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = live.iter().position(|p| *p == self.0) {
+            live.swap_remove(i);
+        }
+    }
+}
+
+/// Whether `path` is a temp file some writer in this process is still
+/// working on. A sweep for stale temp files must leave these alone: it
+/// is not a leftover of a killed process, and removing it makes that
+/// writer fail with "No such file or directory".
+pub fn is_in_flight_temp(path: &Path) -> bool {
+    IN_FLIGHT_TEMPS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|p| p == path)
 }
 
 // ---------------------------------------------------------------
@@ -2869,6 +2912,30 @@ mod tests {
         assert!(!is_stale_temp_file_name(".Doc.md.tephra-tmp-"));
         assert!(!is_stale_temp_file_name(".Doc.md.tephra-tmp-12a"));
         assert!(!is_stale_temp_file_name("Doc.md.tephra-tmp-123"));
+    }
+
+    /// A sweep for stale temp files leaves one a writer of this process is
+    /// still using, and removes a true leftover beside it. Without that, a
+    /// rescan racing a block-ID write removed the writer's temp file and the
+    /// write failed with "No such file or directory".
+    #[test]
+    fn a_sweep_leaves_a_temp_file_still_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join(".a.md.tephra-tmp-111");
+        let stale = dir.path().join(".b.md.tephra-tmp-222");
+        fs::write(&live, "x").unwrap();
+        fs::write(&stale, "x").unwrap();
+
+        let guard = InFlightTemp::new(&live);
+        assert!(is_in_flight_temp(&live));
+        assert!(!is_in_flight_temp(&stale));
+        assert_eq!(crate::scan::sweep_stale_temp_files(dir.path()).unwrap(), 1);
+        assert!(live.exists() && !stale.exists());
+
+        drop(guard);
+        assert!(!is_in_flight_temp(&live));
+        assert_eq!(crate::scan::sweep_stale_temp_files(dir.path()).unwrap(), 1);
+        assert!(!live.exists());
     }
 
     // --- R4: apply pauses/resumes the watcher around its own writes ----------
