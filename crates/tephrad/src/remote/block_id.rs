@@ -444,6 +444,11 @@ impl<'a> Run<'a> {
             _ => {}
         }
 
+        // A native Doc has no file: its marker goes in through the Docs API.
+        if self.item.kind.as_deref() == Some(ITEM_KIND_GDOC) {
+            return self.docs(&file_id, &recorded);
+        }
+
         // The cached copy, if there is one: it must be what Drive gave (its
         // stamp), or it holds a save of Dan's that is not sent yet (E25).
         let copy = self.target().cached_copy().map_err(|hold| match hold {
@@ -481,6 +486,126 @@ impl<'a> Run<'a> {
             id: Some(id),
             created: true,
         })
+    }
+
+    /// `block.ensure_id` on a native Doc (G17): the marker ` ^id` goes at
+    /// the end of the one paragraph the line is, in ONE `batchUpdate` that
+    /// names the revision it was read at. Nothing else is sent, and no file
+    /// is made (F6).
+    fn docs(&self, file_id: &str, recorded: &str) -> Result<EnsureIdWire, BlockIdError> {
+        let made = self
+            .reg
+            .runtime
+            .block_on(self.docs_read_and_write(file_id, recorded))?;
+        match made {
+            Decision::Nothing(wire) => Ok(wire),
+            Decision::Write { id, .. } => Ok(EnsureIdWire {
+                link: self.link(&id),
+                id: Some(id),
+                created: true,
+            }),
+        }
+    }
+
+    async fn docs_read_and_write(
+        &self,
+        file_id: &str,
+        recorded: &str,
+    ) -> Result<Decision, BlockIdError> {
+        let unit = self.unit;
+        let drive = &*self.hub.drive;
+        let head = drive.get_file(file_id).await.map_err(drive_failure)?;
+        if head.trashed {
+            return Err(refused(format!("{unit} is in the Drive trash")));
+        }
+        if head.revision() != Some(recorded) {
+            return Err(refused(STALE));
+        }
+        let bytes = drive
+            .export_markdown(file_id)
+            .await
+            .map_err(drive_failure)?;
+        if bytes.len() as u64 > MAX_INDEXED_BYTES {
+            return Err(refused(format!(
+                "{unit} is over the size limit and is indexed by name only"
+            )));
+        }
+        let content = String::from_utf8(bytes).map_err(|_| {
+            refused(format!(
+                "{unit} is not valid UTF-8, so Tephra will not write to it"
+            ))
+        })?;
+        let decision = self.decide(&content)?;
+        let Decision::Write { id, new_content } = &decision else {
+            return Ok(decision);
+        };
+
+        // Which paragraph: the one the marker went to in the export.
+        let marker = format!(" ^{id}");
+        let at = marker_offset(&content, new_content, &marker)
+            .ok_or_else(|| refused(format!("{unit}: the block ID could not be placed")))?;
+        let end_line = content[..at].matches('\n').count() + 1;
+        let start_line = tephra_parser::parse_unit(std::path::Path::new(self.rel_path), &content)
+            .paragraphs
+            .iter()
+            .find(|p| p.end_line == end_line)
+            .map_or(end_line, |p| p.start_line);
+        let key = crate::remote::docs_edit::block_key(&content, start_line, end_line)
+            .ok_or_else(|| {
+                refused(format!(
+                    "{unit}: needs attention: the block is in a table, which Tephra cannot place in the Doc; nothing was written"
+                ))
+            })?;
+
+        let read = self
+            .hub
+            .docs
+            .get_document(file_id)
+            .await
+            .map_err(drive_failure)?;
+        let map = crate::remote::docs_edit::DocMap::parse(&read.revision_id, &read.document)
+            .map_err(|why| {
+                refused(format!(
+                    "{unit}: needs attention: the Doc's structure was not understood ({why}); nothing was written"
+                ))
+            })?;
+        let requests =
+            crate::remote::docs_edit::marker_requests(&map, &key, &marker).map_err(|r| {
+                refused(format!(
+                    "{unit}: needs attention: {}; nothing was written",
+                    r.reason()
+                ))
+            })?;
+
+        // The check right before the write (E19): the Doc is still the
+        // revision the paragraph was found in. Docs checks it again itself.
+        let again = self
+            .hub
+            .docs
+            .get_document(file_id)
+            .await
+            .map_err(drive_failure)?;
+        if again.revision_id != read.revision_id || self.hub.is_removing(&self.source.name) {
+            return Err(refused(format!(
+                "{STALE}: {unit} changed before the block ID was written; nothing was written"
+            )));
+        }
+        self.hub
+            .docs
+            .batch_update(file_id, &read.revision_id, requests)
+            .await
+            .map_err(|e| match e {
+                tephra_remote::docs::DocsWriteError::Changed => refused(format!(
+                    "{STALE}: {unit} changed while the block ID was written; nothing was written"
+                )),
+                tephra_remote::docs::DocsWriteError::Remote(e) => drive_failure(e),
+            })?;
+        tracing::info!(
+            source = %self.source.name,
+            "Tephra put a block ID into a Google Doc"
+        );
+        crate::remote::docs_fix::refresh_index(&self.target(), file_id, recorded).await;
+        Ok(decision)
     }
 
     /// Reads the file from Drive, plans, and sends the new text when there
@@ -584,13 +709,9 @@ fn look(
         .ok_or_else(no_such)?;
     if src.kind == DRIVE_KIND {
         match item.kind.as_deref().unwrap_or("") {
-            // A Google Doc is read through its Markdown export; writing a
-            // block ID into it comes with Docs support.
-            ITEM_KIND_GDOC => {
-                return Err(refused(format!(
-                    "{unit} is a Google Doc: Docs block IDs are not available yet"
-                )))
-            }
+            // A Google Doc is read through its Markdown export and written
+            // through the Docs API (PR-16).
+            ITEM_KIND_GDOC => {}
             // The other native kinds have no text to write into.
             k if is_drive_item_kind(k) => {
                 return Err(refused(format!(
@@ -602,6 +723,26 @@ fn look(
     }
     check_row(unit, rel_path, target, &unit_row)?;
     Ok((unit_row, item))
+}
+
+/// Where `marker` went in `new` to make it from `old`: a byte offset of
+/// `old` that is the end of a line.
+fn marker_offset(old: &str, new: &str, marker: &str) -> Option<usize> {
+    if new.len() != old.len() + marker.len() {
+        return None;
+    }
+    let common = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (common.saturating_sub(marker.len())..=common)
+        .rev()
+        .filter(|at| old.is_char_boundary(*at))
+        .filter(|at| {
+            old[*at..].is_empty() || old[*at..].starts_with('\n') || old[*at..].starts_with('\r')
+        })
+        .find(|at| format!("{}{marker}{}", &old[..*at], &old[*at..]) == new)
 }
 
 /// What the plan came to.

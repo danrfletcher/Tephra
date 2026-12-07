@@ -308,6 +308,11 @@ fn check_token_text(token: &str) -> RemoteResult<()> {
 }
 
 impl DriveClient {
+    /// The shared path every call of this client goes through.
+    pub(crate) fn core(&self) -> &Core {
+        &self.core
+    }
+
     /// `base_url` is the `drive_api_url` config value: `None` is
     /// `https://www.googleapis.com/drive/v3`; anything else must have a
     /// loopback host. The token comes from `store` (provider `Google`) on

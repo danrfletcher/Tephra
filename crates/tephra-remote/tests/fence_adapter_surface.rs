@@ -392,6 +392,120 @@ fn pr14_the_only_github_write_is_one_unforced_commit_of_new_text_on_one_branch()
     }
 }
 
+/// PR-16: the spec has the fix engine and `block.ensure_id` write into a
+/// native Google Doc, in two ways: the link text inside one located
+/// paragraph, and a marker at the end of one. That is the one write to the
+/// Docs API. It is fenced like the Drive upload: its own trait and module,
+/// one route to read and one to write, requests of three kinds, a
+/// `requiredRevisionId` on every write, and no `replaceAllText` (global; S4
+/// measured it changing two places).
+#[test]
+fn pr16_the_only_docs_write_is_a_range_edit_of_one_paragraph_at_a_known_revision() {
+    let docs = source("src/docs.rs");
+    let editor = fn_names(&trait_body(&docs, "DocsEditor"));
+    assert_eq!(
+        editor,
+        ["get_document", "batch_update"],
+        "one read, one write, on their own trait"
+    );
+    assert_no_word(
+        "DocsEditor",
+        &editor,
+        &[
+            "delete",
+            "remove",
+            "trash",
+            "move",
+            "rename",
+            "create",
+            "copy",
+            "share",
+            "permission",
+            "export",
+            "download",
+            "replace_all",
+        ],
+        "a Docs call other than a read and a range edit",
+    );
+    let code: String = docs
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(code.matches("Method::POST").count(), 1, "one POST");
+    for forbidden in [
+        "Method::PUT",
+        "Method::PATCH",
+        "Method::DELETE",
+        ".post(",
+        ".put(",
+        ".patch(",
+        ".delete(",
+        ".multipart(",
+        "reqwest::Client",
+    ] {
+        assert!(
+            !code.contains(forbidden),
+            "docs.rs must not use `{forbidden}`"
+        );
+    }
+    assert_eq!(
+        code.matches("/documents/{id}:batchUpdate").count(),
+        1,
+        "one write route"
+    );
+    assert_eq!(
+        code.matches("/documents/{id}?fields=").count(),
+        1,
+        "one read route"
+    );
+    assert!(code.contains("send_built"), "through the shared path");
+    // Every body names the revision; the only request kinds there are.
+    assert!(code.contains("requiredRevisionId"));
+    for kind in ["insertText", "deleteContentRange", "updateTextStyle"] {
+        assert!(code.contains(kind), "{kind}");
+    }
+    for forbidden in [
+        "replaceAllText",
+        "deleteNamedRange",
+        "createNamedRange",
+        "insertInlineImage",
+        "updateDocumentStyle",
+        "updateParagraphStyle",
+        "createParagraphBullets",
+        "insertTable",
+        "mergeTableCells",
+        "replaceNamedRangeContent",
+        "/export",
+        "alt=media",
+    ] {
+        assert!(
+            !code.contains(forbidden),
+            "docs.rs must not mention `{forbidden}`"
+        );
+    }
+    // The text-style request clears and nothing else.
+    assert!(code.contains("\"bold,italic,strikethrough,baselineOffset,weightedFontFamily,link\";"));
+
+    // Nothing else sends a Docs request.
+    for rel in [
+        "src/transport.rs",
+        "src/github.rs",
+        "src/drive.rs",
+        "src/upload.rs",
+        "src/github_commit.rs",
+        "src/rate_limit.rs",
+    ] {
+        let text = source(rel);
+        for forbidden in ["documents:batchUpdate", "docs.googleapis.com", "DocsEditor"] {
+            assert!(
+                !text.contains(forbidden),
+                "{rel} must not mention `{forbidden}`"
+            );
+        }
+    }
+}
+
 #[test]
 fn f4_neither_trait_can_list_every_repo_or_every_drive_of_an_account() {
     let gh_trait = trait_body(&source("src/github.rs"), "GithubAdapter");

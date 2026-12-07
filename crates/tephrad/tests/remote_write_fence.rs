@@ -427,16 +427,19 @@ fn f2_f6_f12_f9_a_run_of_drive_block_ids_and_a_link_fix_only_replaces_media() {
     assert_eq!(dd.drive.upload_count("s1"), 0);
     assert_eq!(dd.drive.content("s1"), b"# Setup\n\nSteps.\n");
 
-    // F6: nothing was asked of the native Doc (no read, no export, no write),
-    // and no Docs API call at all.
+    // F6: the native Doc is only READ here (its export and its structure,
+    // since PR-16): nothing was written to it, through Drive or through the
+    // Docs API, and it was never downloaded as a file.
     let log = dd.drive.request_log().all();
     assert!(
         log.iter()
-            .all(|r| !r.path.contains("/files/d1") && !r.path.contains("/documents")),
+            .filter(|r| r.path.contains("/files/d1") || r.path.contains("/documents"))
+            .all(|r| r.method == "GET"),
         "{:?}",
         log.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
     );
-    assert!(dd.drive.request_log().matching("export").is_empty());
+    assert!(log.iter().all(|r| !(r.path.contains("/files/d1")
+        && r.query.as_deref().unwrap_or("").contains("alt=media"))));
     assert_eq!(dd.drive.head_revision("d1"), doc_revision);
     assert_eq!(dd.drive.upload_count("d1"), 0);
 

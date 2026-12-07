@@ -5,6 +5,10 @@
 #[path = "rpc_fixtures/mod.rs"]
 mod rpc_fixtures;
 
+#[path = "unit/docs_locate.rs"]
+mod docs_locate;
+#[path = "unit/docs_requests.rs"]
+mod docs_requests;
 #[path = "unit/qualify_ambiguous.rs"]
 mod qualify_ambiguous;
 #[path = "unit/rename_event_state.rs"]

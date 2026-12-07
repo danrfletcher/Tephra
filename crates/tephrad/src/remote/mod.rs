@@ -4,6 +4,8 @@
 pub mod block_id;
 pub mod clone_state;
 pub mod clone_sync;
+pub mod docs_edit;
+pub mod docs_fix;
 pub mod drive_fix;
 pub mod drive_write;
 pub mod evict;

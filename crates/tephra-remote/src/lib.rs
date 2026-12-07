@@ -25,6 +25,7 @@ pub mod api_url;
 pub mod base_url;
 pub mod clock;
 pub mod credentials;
+pub mod docs;
 pub mod drive;
 pub mod error;
 pub mod github;

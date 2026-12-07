@@ -13,6 +13,7 @@ use axum::routing::{get, patch};
 use axum::Router;
 use serde_json::{json, Value};
 
+use super::docs::FakeDoc;
 use super::{etagged, json_response, serve, with_header, Common, Flavor, Served};
 use crate::clock::{Clock, SystemClock};
 use crate::drive::{FOLDER_MIME, GOOGLE_DOC_MIME};
@@ -75,6 +76,8 @@ fn limited(style: &DriveLimit, secs: u64, _now: u64) -> Response {
     }
 }
 
+type DocEdit = Box<dyn FnOnce(&mut FakeDoc) + Send>;
+
 #[derive(Clone)]
 struct Entry {
     id: String,
@@ -91,6 +94,10 @@ struct Entry {
     /// Pretend the file has this size whatever its bytes are (a file past
     /// the index cap, without holding 20 MB in memory).
     claimed_size: Option<u64>,
+    /// A native Doc's structure (`FakeDrive::add_google_doc`): what the Docs
+    /// routes read and write, and what `content` (its Markdown export) is
+    /// rendered from.
+    doc: Option<FakeDoc>,
 }
 
 impl Entry {
@@ -270,6 +277,18 @@ struct State_ {
     created_counter: u64,
     /// Media uploads applied, by file id.
     uploads: BTreeMap<String, u64>,
+    /// Every request of every `batchUpdate` the Docs route took (applied or
+    /// refused), as `(doc id, request)`.
+    doc_requests: Vec<(String, Value)>,
+    /// The `batchUpdate`s applied, by Doc id.
+    doc_batches: BTreeMap<String, u64>,
+    /// `(reads still to come, edit)`: the edit is made by somebody else right
+    /// after the read that brings the count to zero has been answered from
+    /// the Doc as it was.
+    after_doc_read: Vec<(u32, DocEdit)>,
+    /// Set: the next `batchUpdate` is applied and its reply is lost (the
+    /// caller gets a 500), as when the connection drops after Docs took it.
+    lose_batch_reply: bool,
 }
 
 type Shared = (Arc<Mutex<State_>>, Arc<Gate>);
@@ -313,6 +332,10 @@ impl FakeDrive {
             fail_changes_page: None,
             created_counter: 0,
             uploads: BTreeMap::new(),
+            doc_requests: Vec::new(),
+            doc_batches: BTreeMap::new(),
+            after_doc_read: Vec::new(),
+            lose_batch_reply: false,
         }));
         let gate = Arc::new(Gate {
             budget: Mutex::new(None),
@@ -334,6 +357,7 @@ impl FakeDrive {
             },
         ));
         let router = Router::new()
+            .route("/v1/documents/{rest}", get(document).post(batch_update))
             .route("/drive/v3/about", get(about))
             .route("/drive/v3/files", get(list_files))
             .route("/drive/v3/files/{id}", get(file))
@@ -418,9 +442,87 @@ impl FakeDrive {
                 trashed: false,
                 drive_id: None,
                 claimed_size: None,
+                doc: None,
             },
         );
         state.record(id, false);
+    }
+
+    /// Adds a native Google Doc with this structure. Its Markdown export is
+    /// rendered from it, and the Docs routes (`documents.get` and
+    /// `documents:batchUpdate`) serve it.
+    pub fn add_google_doc(&self, id: &str, name: &str, parent: Option<&str>, doc: FakeDoc) {
+        self.insert(
+            id,
+            name,
+            GOOGLE_DOC_MIME,
+            parent,
+            doc.markdown().into_bytes(),
+        );
+        self.state().files.get_mut(id).expect("just added").doc = Some(doc);
+    }
+
+    /// Somebody else edits the Doc: `change` runs on it, the Doc takes a new
+    /// revision, the Drive file a new version and a change, and the export
+    /// follows.
+    pub fn edit_doc(&self, id: &str, change: impl FnOnce(&mut FakeDoc)) {
+        let mut state = self.state();
+        let e = state.files.get_mut(id).expect("file was added");
+        let doc = e.doc.as_mut().expect("a structured Doc");
+        change(doc);
+        doc.revision += 1;
+        e.content = doc.markdown().into_bytes();
+        e.revision += 1;
+        state.record(id, false);
+    }
+
+    /// The Doc as the fake holds it now.
+    pub fn doc(&self, id: &str) -> FakeDoc {
+        self.state().files[id]
+            .doc
+            .clone()
+            .expect("a structured Doc")
+    }
+
+    /// The `revisionId` the Docs API reports for the Doc now.
+    pub fn doc_revision_id(&self, id: &str) -> String {
+        self.doc(id).revision_id(id)
+    }
+
+    /// How many `batchUpdate`s the Doc has taken.
+    pub fn doc_batches(&self, id: &str) -> u64 {
+        self.state().doc_batches.get(id).copied().unwrap_or(0)
+    }
+
+    /// Somebody else edits the Doc right after the `n`th `documents.get`
+    /// from now (1 is the next one) has been answered: the reader has the
+    /// Doc as it was. Like [`FakeDrive::edit_doc`], the Doc takes a new
+    /// revision and Drive a new version.
+    pub fn edit_doc_after_read(&self, n: u32, change: impl FnOnce(&mut FakeDoc) + Send + 'static) {
+        self.state().after_doc_read.push((n, Box::new(change)));
+    }
+
+    /// The next `batchUpdate` is applied and then answered with a 500: the
+    /// write happened and the caller never learns it did.
+    pub fn lose_next_batch_reply(&self) {
+        self.state().lose_batch_reply = true;
+    }
+
+    /// The Docs API's structure of the Doc is replaced, with nothing else
+    /// changed: the export, the revisions and the change feed stay as they
+    /// were. A test of a Doc whose structure does not match what the index
+    /// holds of it.
+    pub fn replace_doc_structure(&self, id: &str, doc: FakeDoc) {
+        let mut state = self.state();
+        let e = state.files.get_mut(id).expect("file was added");
+        let revision = e.doc.as_ref().expect("a structured Doc").revision;
+        e.doc = Some(FakeDoc { revision, ..doc });
+    }
+
+    /// Every request of every `batchUpdate` taken, in order, as `(doc id,
+    /// request)`: what a test reads to see which kinds were ever sent.
+    pub fn doc_requests(&self) -> Vec<(String, Value)> {
+        self.state().doc_requests.clone()
     }
 
     /// New content, a new head revision and a change.
@@ -932,4 +1034,86 @@ async fn list_changes(
         body["newStartPageToken"] = json!(state.seq.to_string());
     }
     etagged(&headers, "application/json", body.to_string().into_bytes())
+}
+
+/// `GET /v1/documents/{id}`: `documents.get`, the Doc's structure.
+async fn document(State(shared): State<Shared>, Path(rest): Path<String>) -> Response {
+    let mut state = lock(&shared);
+    let Some(doc) = state.files.get(&rest).and_then(|e| e.doc.as_ref()) else {
+        return not_found();
+    };
+    let answer = json_response(200, &doc.to_json(&rest));
+    let mut due = Vec::new();
+    for (left, edit) in std::mem::take(&mut state.after_doc_read) {
+        if left <= 1 {
+            due.push(edit);
+        } else {
+            state.after_doc_read.push((left - 1, edit));
+        }
+    }
+    for edit in due {
+        let e = state.files.get_mut(&rest).expect("checked above");
+        let doc = e.doc.as_mut().expect("checked above");
+        edit(doc);
+        doc.revision += 1;
+        e.content = doc.markdown().into_bytes();
+        e.revision += 1;
+        state.record(&rest, false);
+    }
+    answer
+}
+
+/// `POST /v1/documents/{id}:batchUpdate`: the requests, in order, all or
+/// nothing, taken only when `writeControl.requiredRevisionId` is the Doc's
+/// revision (a stale one is Docs' `400 INVALID_ARGUMENT`, nothing written).
+async fn batch_update(
+    State(shared): State<Shared>,
+    Path(rest): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(id) = rest.strip_suffix(":batchUpdate") else {
+        return not_found();
+    };
+    let Ok(body) = serde_json::from_slice::<Value>(&body) else {
+        return google_error(400, "badRequest", "Invalid JSON payload");
+    };
+    let requests = body["requests"].as_array().cloned().unwrap_or_default();
+    let mut state = lock(&shared);
+    if !state.files.get(id).is_some_and(|e| e.doc.is_some()) {
+        return not_found();
+    }
+    for request in &requests {
+        state.doc_requests.push((id.to_string(), request.clone()));
+    }
+    let invalid = |message: &str| {
+        json_response(
+            400,
+            &json!({ "error": { "code": 400, "message": message, "status": "INVALID_ARGUMENT" } }),
+        )
+    };
+    let e = state.files.get_mut(id).expect("checked above");
+    let doc = e.doc.as_mut().expect("checked above");
+    match body["writeControl"]["requiredRevisionId"].as_str() {
+        Some(wanted) if wanted == doc.revision_id(id) => {}
+        Some(_) => return invalid("The required revision ID does not match the document's."),
+        // Tephra names it on every write; a body that does not is refused,
+        // so a test cannot pass with one that forgot.
+        None => return invalid("writeControl.requiredRevisionId is missing"),
+    }
+    let mut next = doc.clone();
+    for request in &requests {
+        if let Err(why) = next.apply(request) {
+            return invalid(&why);
+        }
+    }
+    next.revision += 1;
+    e.content = next.markdown().into_bytes();
+    e.revision += 1;
+    *doc = next;
+    state.record(id, false);
+    *state.doc_batches.entry(id.to_string()).or_default() += 1;
+    if std::mem::take(&mut state.lose_batch_reply) {
+        return google_error(500, "backendError", "Backend Error");
+    }
+    json_response(200, &json!({ "documentId": id, "replies": [] }))
 }

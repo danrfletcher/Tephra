@@ -244,13 +244,9 @@ fn a_copy_that_is_not_what_drive_gave_is_refused() {
 }
 
 #[test]
-fn a_google_document_and_a_binary_file_are_refused() {
+fn a_binary_file_is_refused() {
+    // A native Doc takes a block ID since PR-16 (`docs_block_id.rs`).
     let dd = start();
-    let msg = refusal(&dd, "Doc.md", 1);
-    assert!(
-        msg.contains("Docs block IDs are not available yet"),
-        "{msg}"
-    );
     let msg = refusal(&dd, "logo.png", 1);
     assert!(
         msg.contains("binary") || msg.contains("no such unit"),
@@ -334,10 +330,11 @@ fn kinds(f: &tephra_remote::testing::FakeDrive) {
 
 #[test]
 fn kinds_with_no_text_write_are_refused_and_nothing_is_sent() {
+    // (A native Doc is not one of them since PR-16: `docs_block_id.rs`.)
     let dd = DriveDaemon::start(kinds);
     dd.add_active("gdrive", "fld");
     for prefix in [
-        "Sheet", "Slides", "Form", "Short", "Big.md", "Latin.md", "logo.png", "Doc",
+        "Sheet", "Slides", "Form", "Short", "Big.md", "Latin.md", "logo.png",
     ] {
         let path = path_of(&dd, prefix);
         let reply = ensure(&dd, &path, 1);
@@ -347,23 +344,6 @@ fn kinds_with_no_text_write_are_refused_and_nothing_is_sent() {
         );
     }
     assert!(dd.writes().is_empty());
-}
-
-#[test]
-fn a_native_document_is_refused_with_the_reason_and_no_google_api_is_called() {
-    let dd = start();
-    let before = dd.drive.request_log().count();
-    let msg = refusal(&dd, "Doc.md", 1);
-    assert!(msg.contains("Google Doc"), "{msg}");
-    assert!(
-        msg.contains("Docs block IDs are not available yet"),
-        "{msg}"
-    );
-    assert_eq!(
-        dd.drive.request_log().count(),
-        before,
-        "no request was made"
-    );
 }
 
 #[test]

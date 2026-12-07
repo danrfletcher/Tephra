@@ -42,11 +42,13 @@ use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
 
+mod docs;
 mod drive;
 mod github;
 mod google_oauth;
 mod link_gate;
 
+pub use docs::{FakeBlock, FakeDoc, FakeParagraph, RunStyle};
 pub use drive::{DriveLimit, FakeDrive, UploadHold};
 pub use github::{FakeCommit, FakeGithub, GithubLimit, Protection};
 pub use google_oauth::{AuthorizeRequest, FakeGoogleOAuth, TokenRequest};

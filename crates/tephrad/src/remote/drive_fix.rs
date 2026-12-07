@@ -25,7 +25,7 @@
 use std::time::UNIX_EPOCH;
 
 use tephra_cache::{
-    is_drive_item_kind, ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_PENDING_UPLOAD,
+    is_drive_item_kind, ITEM_KIND_GDOC, ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_PENDING_UPLOAD,
     STATUS_AUTH_REQUIRED, STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_remote::health::{health_for_error, SourceHealth};
@@ -39,7 +39,7 @@ use crate::remote::drive_write::{CopyHold, DriveTarget, Landing, OVERWROTE};
 use crate::remote::github_fix::{in_blockquote, GithubFixer};
 use crate::remote_github::{hhmm_utc, printable, DRIVE_KIND};
 
-fn wait(reason: impl Into<String>, burn: bool) -> RowResult {
+pub(crate) fn wait(reason: impl Into<String>, burn: bool) -> RowResult {
     RowResult::Wait {
         reason: reason.into(),
         burn,
@@ -47,7 +47,7 @@ fn wait(reason: impl Into<String>, burn: bool) -> RowResult {
 }
 
 /// What one file's try came to.
-enum Tried {
+pub(crate) enum Tried {
     /// One result for each row of the file.
     Rows(Vec<RowResult>),
     /// The remote failed the call: the rows wait, and the source says why.
@@ -170,9 +170,13 @@ impl GithubFixer {
     ) -> Result<Tried, RowResult> {
         let item = target.item;
         let path = printable(&item.path);
+        // A native Doc is written through the Docs API, in place (PR-16).
+        if item.kind.as_deref() == Some(ITEM_KIND_GDOC) {
+            return self.docs_file(target, job, rows);
+        }
         if is_drive_item_kind(item.kind.as_deref().unwrap_or("")) {
             return Err(RowResult::Manual(
-                "a Google document: its links are not rewritten yet".to_string(),
+                "a Google document that is not a Doc: its links are not rewritten".to_string(),
             ));
         }
         let Some(file_id) = item.file_id.clone() else {

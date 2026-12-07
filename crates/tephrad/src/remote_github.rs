@@ -161,6 +161,9 @@ pub struct RemoteHub {
     /// The one call that writes to Drive (PR-11): new content for a file
     /// that exists. Kept apart from `drive`, which only reads.
     pub(crate) drive_uploader: Arc<dyn DriveUploader>,
+    /// The two writes into a native Google Doc (PR-16): its own handle, so
+    /// no code that only reads Drive is given the means to write.
+    pub(crate) docs: Arc<dyn tephra_remote::docs::DocsEditor>,
     /// How a link fix is committed to GitHub (PR-14): the one way Tephra
     /// writes to a GitHub repository.
     pub(crate) github_committer: Arc<dyn tephra_remote::github_commit::GithubCommitter>,
@@ -229,6 +232,7 @@ impl RemoteHub {
             github_committer: client.clone(),
             adapter: client,
             drive_uploader: drive.clone(),
+            docs: drive.clone(),
             drive,
             store,
             options,
@@ -272,8 +276,16 @@ impl RemoteHub {
         .map_err(|e| e.to_string())?;
         let client = Arc::new(client);
         self.drive_uploader = client.clone();
+        self.docs = client.clone();
         self.drive = client;
         Ok(self)
+    }
+
+    /// Edits native Docs through `docs` instead of the real client (a test
+    /// scripts the answers).
+    pub fn with_docs_editor(mut self, docs: Arc<dyn tephra_remote::docs::DocsEditor>) -> Self {
+        self.docs = docs;
+        self
     }
 
     /// Commits link fixes through `committer` instead of the real client
