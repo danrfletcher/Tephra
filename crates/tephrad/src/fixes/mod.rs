@@ -27,6 +27,7 @@
 pub mod event;
 pub mod log;
 pub mod pending;
+pub mod remote;
 pub mod retry;
 pub mod state;
 
@@ -45,12 +46,13 @@ use tephra_graph::{Edge, UnitGraph};
 
 use crate::fix::FixSpelling;
 use crate::refactor::fix_write::{
-    FileFixRequest, FileWriteResult, FixWriter, RewriteMode, WriteStatus,
+    FileFixRequest, FileWriteResult, FixWriter, RewriteMode, WriteStatus, MAX_ITEM_ROUNDS,
 };
 use crate::refactor::{MoveRewrite, OwnLink, DOCUMENT_READ_ONLY};
 
 pub use log::{FixDetail, FixEntryWire, FixNotice};
 pub use pending::Verdict;
+pub use remote::{GithubFixPort, GithubJob, GithubRow, RowResult};
 pub use retry::Trigger;
 
 use log::{
@@ -572,6 +574,12 @@ pub struct FixEngine {
     clock: Arc<dyn Clock>,
     stop_after_writes: Option<usize>,
     stop_after_promote_commit: bool,
+    /// Test hook: stop after a GitHub commit was made and before it was
+    /// recorded ([`FixEngine::with_stop_after_remote_commit`]).
+    stop_after_remote_commit: bool,
+    /// What makes the commit for a linking file of a GitHub source (PR-14).
+    /// Unset: such a row is written like any other, by the local writer.
+    github: RwLock<Option<Arc<dyn GithubFixPort>>>,
     /// The `qualify_ambiguous_links` setting (G20), read from the config
     /// once at start and the same for every fix this engine makes.
     qualify_ambiguous: bool,
@@ -599,6 +607,8 @@ impl FixEngine {
             clock: Arc::new(SystemClock),
             stop_after_writes: None,
             stop_after_promote_commit: false,
+            stop_after_remote_commit: false,
+            github: RwLock::new(None),
             qualify_ambiguous: false,
             run_lock: Mutex::new(()),
             decision_lock: Mutex::new(()),
@@ -674,6 +684,27 @@ impl FixEngine {
     pub fn with_stop_after_promote_commit(mut self) -> Self {
         self.stop_after_promote_commit = true;
         self
+    }
+
+    /// Test hook: a GitHub commit is made, and the call stops with
+    /// [`FixError::Stopped`] before the result is recorded: the rows are as
+    /// a kill at that moment leaves them.
+    pub fn with_stop_after_remote_commit(mut self) -> Self {
+        self.stop_after_remote_commit = true;
+        self
+    }
+
+    /// Hands the files of GitHub sources to `port` (PR-14): their links are
+    /// fixed by a commit to GitHub, never written to the clone.
+    pub fn set_github_port(&self, port: Arc<dyn GithubFixPort>) {
+        *self.github.write().unwrap_or_else(|p| p.into_inner()) = Some(port);
+    }
+
+    fn github_port(&self) -> Option<Arc<dyn GithubFixPort>> {
+        self.github
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn open(&self) -> Result<Cache, FixError> {
@@ -1401,6 +1432,15 @@ impl FixEngine {
 
     /// One pass for `trigger`.
     pub fn retry(&self, trigger: &Trigger) -> Result<RunSummary, FixError> {
+        // The rows of a GitHub source are retried by a sync of it and by
+        // nothing in its clone: a batch there is its own fast-forward or
+        // Dan's save, and a second try inside the sync that made it would be
+        // a retry loop (G16).
+        if let Trigger::Batch { source, .. } = trigger {
+            if self.github_port().is_some_and(|p| p.is_github(source)) {
+                return Ok(RunSummary::default());
+            }
+        }
         let _guard = self.lock();
         let cache = self.open()?;
         let rows = cache.pending_fixes(None, None)?;
@@ -1443,8 +1483,11 @@ impl FixEngine {
         if self.stop_after_writes == Some(0) {
             return Err(FixError::Stopped);
         }
+        // The rows whose file is in a GitHub source wait here: one rename is
+        // one commit, however many files it changes.
+        let mut staged: Vec<Staged> = Vec::new();
         for pick in picks {
-            let wrote = self.process(cache, &graph, pick, &mut summary)?;
+            let wrote = self.process(cache, &graph, pick, &mut summary, &mut staged)?;
             if let Some(file) = wrote {
                 report.written.push(file);
                 writes += 1;
@@ -1453,6 +1496,7 @@ impl FixEngine {
                 }
             }
         }
+        self.run_remote(cache, staged, &mut summary)?;
         Ok(summary)
     }
 
@@ -1463,6 +1507,7 @@ impl FixEngine {
         graph: &UnitGraph,
         pick: retry::Pick,
         summary: &mut RunSummary,
+        staged: &mut Vec<Staged>,
     ) -> Result<Option<WrittenFile>, FixError> {
         let retry::Pick {
             mut row,
@@ -1592,13 +1637,35 @@ impl FixEngine {
                 }),
             )
         };
-        if edges.is_empty() {
+        // A row left committing to GitHub by a stop has no link left to
+        // rewrite when its commit was made and has been synced in since: the
+        // port finds the commit and closes the row as written, so it is
+        // staged all the same (and is nothing to fix if there is no commit).
+        let resumed_remote = remote::is_in_flight(row.reason.as_deref())
+            && self.is_github_rename_row(cache, &row)?;
+        if edges.is_empty() && !resumed_remote {
             self.finish(
                 cache,
                 &row,
                 Outcome::done(FILE_NOTHING_TO_FIX, "the file has no link left to rewrite"),
                 summary,
             )?;
+            return Ok(None);
+        }
+
+        // A file of a GitHub source is fixed by a commit to GitHub, made once
+        // for the whole rename (PR-14); the clone is never written.
+        if self.is_github_rename_row(cache, &row)? {
+            staged.push(Staged {
+                row,
+                prior_rounds,
+                file_id,
+                old_path,
+                new_path: target_path,
+                edges,
+                mode,
+                chain,
+            });
             return Ok(None);
         }
 
@@ -1622,6 +1689,143 @@ impl FixEngine {
             source: row.source.clone(),
             path: abs_path,
         }))
+    }
+
+    /// Whether the row is for a file of a GitHub source and belongs to a
+    /// rename: the one kind of fix that is made by a commit to GitHub.
+    fn is_github_rename_row(&self, cache: &Cache, row: &PendingFixRow) -> Result<bool, FixError> {
+        let Some(port) = self.github_port() else {
+            return Ok(false);
+        };
+        if !port.is_github(&row.source) {
+            return Ok(false);
+        }
+        let Some(id) = row.fix_id else {
+            return Ok(false);
+        };
+        Ok(cache
+            .get_fix_log(id)?
+            .is_some_and(|entry| entry.kind == KIND_RENAME))
+    }
+
+    /// The staged rows of a GitHub source, one commit for each entry and
+    /// source, in the order the entries were made (so the second of two
+    /// renames is built on the first one's commit). A refusal or a failure
+    /// keeps the rows: no partial commit exists, and nothing is tried again
+    /// inside this pass.
+    fn run_remote(
+        &self,
+        cache: &Cache,
+        staged: Vec<Staged>,
+        summary: &mut RunSummary,
+    ) -> Result<(), FixError> {
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let Some(port) = self.github_port() else {
+            return Ok(());
+        };
+        let mut groups: std::collections::BTreeMap<(i64, String), Vec<Staged>> =
+            std::collections::BTreeMap::new();
+        for s in staged {
+            groups
+                .entry((s.row.fix_id.unwrap_or(0), s.row.source.clone()))
+                .or_default()
+                .push(s);
+        }
+        for ((fix_id, source), group) in groups {
+            let (entry_old, entry_new) = match cache.get_fix_log(fix_id)? {
+                Some(e) => (
+                    e.old_path.unwrap_or_default(),
+                    e.new_path.unwrap_or_default(),
+                ),
+                None => (group[0].old_path.clone(), group[0].new_path.clone()),
+            };
+            let message = remote::commit_message(&entry_old, &entry_new);
+            let ids: Vec<i64> = group.iter().map(|s| s.row.id).collect();
+            let attempts: Vec<i64> = group.iter().map(|s| i64::from(s.prior_rounds)).collect();
+            // The tip the commit is built on, said on the rows before it is
+            // sent: a stop after it is found again by that parent. (A failed
+            // write here is no reason to stop the commit; the rows then say
+            // only that they are committing, and a restart finds nothing to
+            // look for and tries once more.)
+            let pin = |tip: &str| {
+                for (id, n) in ids.iter().zip(&attempts) {
+                    let _ = cache.apply_fix_step(
+                        *id,
+                        &PendingOp::Update {
+                            state: STATE_PENDING.to_string(),
+                            reason: Some(remote::in_flight_on(tip)),
+                            attempts: *n,
+                        },
+                        self.clock.now(),
+                        None,
+                        |_| None,
+                    );
+                }
+            };
+            let job = GithubJob {
+                source,
+                entry_old,
+                entry_new,
+                resumed: group
+                    .iter()
+                    .any(|s| remote::is_in_flight(s.row.reason.as_deref())),
+                pinned_tip: group
+                    .iter()
+                    .find_map(|s| remote::pinned_tip(s.row.reason.as_deref()))
+                    .map(str::to_string),
+                pin: remote::PinTip(&pin),
+                rows: group
+                    .iter()
+                    .map(|s| GithubRow {
+                        file_path: s.row.file_path.clone(),
+                        file_id: s.file_id.clone(),
+                        old_path: s.old_path.clone(),
+                        new_path: s.new_path.clone(),
+                        edges: s.edges.clone(),
+                        mode: s.mode.clone(),
+                    })
+                    .collect(),
+            };
+            // Said before the commit is made: a kill after it, and before it
+            // is recorded, leaves the rows saying so, and the next run looks
+            // for the commit before it makes another.
+            for s in &group {
+                // A row that already names its pinned tip keeps it: a second
+                // stop before the commit is looked for must not lose it.
+                if remote::pinned_tip(s.row.reason.as_deref()).is_some() {
+                    continue;
+                }
+                cache.apply_fix_step(
+                    s.row.id,
+                    &PendingOp::Update {
+                        state: STATE_PENDING.to_string(),
+                        reason: Some(remote::IN_FLIGHT.to_string()),
+                        attempts: i64::from(s.prior_rounds),
+                    },
+                    self.clock.now(),
+                    None,
+                    |_| None,
+                )?;
+            }
+            let results = port.commit(&job);
+            if self.stop_after_remote_commit {
+                return Err(FixError::Stopped);
+            }
+            for (i, s) in group.iter().enumerate() {
+                let result = results.get(i).cloned().unwrap_or(RowResult::Wait {
+                    reason: "GitHub gave no answer for this file".to_string(),
+                    burn: false,
+                });
+                let mut outcome = Outcome::from_remote(result, s.prior_rounds, s.chain.clone());
+                if outcome.file_status == FILE_WRITTEN {
+                    outcome.commit_message = Some(message.clone());
+                }
+                self.finish(cache, &s.row, outcome, summary)?;
+            }
+        }
+        Ok(())
     }
 
     /// One row of a source rename, start to end: the file's `@old:`
@@ -1726,6 +1930,9 @@ impl FixEngine {
             if outcome.chain.len() > 2 {
                 file.chain = outcome.chain.clone();
             }
+            if let Some(message) = &outcome.commit_message {
+                detail.commit_message = Some(message.clone());
+            }
             detail.recovered_edits += outcome.recovered_edits;
             Some(FixLogChange {
                 status: overall_status(&detail.files).to_string(),
@@ -1737,6 +1944,18 @@ impl FixEngine {
     }
 }
 
+/// A row of a file in a GitHub source, ready to go into a commit.
+struct Staged {
+    row: PendingFixRow,
+    prior_rounds: u32,
+    file_id: String,
+    old_path: String,
+    new_path: String,
+    edges: Vec<Edge>,
+    mode: RewriteMode,
+    chain: Vec<String>,
+}
+
 /// What came of one row, ready to record.
 struct Outcome {
     /// The file's status in the entry's detail.
@@ -1746,6 +1965,9 @@ struct Outcome {
     attempts: u32,
     recovered_edits: u32,
     chain: Vec<String>,
+    /// The message of the GitHub commit this row's file went into (set only
+    /// for a row a commit wrote); the entry's detail keeps it.
+    commit_message: Option<String>,
     /// `Some` when the row stays in the list.
     keep: Option<Keep>,
 }
@@ -1766,6 +1988,7 @@ impl Outcome {
             attempts: 0,
             recovered_edits: 0,
             chain: Vec::new(),
+            commit_message: None,
             keep: None,
         }
     }
@@ -1779,10 +2002,48 @@ impl Outcome {
             attempts,
             recovered_edits,
             chain: Vec::new(),
+            commit_message: None,
             keep: Some(Keep {
                 state: STATE_NEEDS_MANUAL_FIX,
                 rounds,
             }),
+        }
+    }
+
+    /// What a commit to GitHub made of one row.
+    fn from_remote(result: RowResult, prior_rounds: u32, chain: Vec<String>) -> Self {
+        match result {
+            RowResult::Written { links } => Outcome {
+                file_status: FILE_WRITTEN,
+                reason: None,
+                links_changed: links,
+                attempts: 1,
+                recovered_edits: 0,
+                chain,
+                commit_message: None,
+                keep: None,
+            },
+            RowResult::NothingToFix(why) => Outcome::done(FILE_NOTHING_TO_FIX, why),
+            RowResult::Manual(why) => Outcome::manual(why, prior_rounds, 1, 0),
+            RowResult::Wait { reason, burn } => {
+                let rounds = prior_rounds + u32::from(burn);
+                if burn && rounds >= MAX_ITEM_ROUNDS {
+                    return Outcome::manual(reason, rounds, rounds, 0);
+                }
+                Outcome {
+                    file_status: FILE_PENDING,
+                    reason: Some(reason),
+                    links_changed: 0,
+                    attempts: rounds,
+                    recovered_edits: 0,
+                    chain,
+                    commit_message: None,
+                    keep: Some(Keep {
+                        state: STATE_PENDING,
+                        rounds,
+                    }),
+                }
+            }
         }
     }
 
@@ -1794,6 +2055,7 @@ impl Outcome {
             attempts: result.attempts,
             recovered_edits: result.recovered_edits,
             chain,
+            commit_message: None,
             keep,
         };
         match result.status {
@@ -2243,6 +2505,24 @@ impl crate::rename_detect::RenameFixer for FixEngine {
                 .map_err(|e| e.to_string())
             }
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn log_mark(&self) -> Option<i64> {
+        let cache = self.open().ok()?;
+        let newest = cache.list_fix_log(None, 1).ok()?;
+        Some(newest.first().map_or(0, |e| e.id))
+    }
+
+    fn remote_synced(&self, source: &str, newer_than: Option<i64>) {
+        match self.retry(&Trigger::RemoteSync {
+            source: source.to_string(),
+            newer_than,
+        }) {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(source, error = %e, "the fixes waiting for a sync were not tried")
+            }
         }
     }
 

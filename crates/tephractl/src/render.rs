@@ -74,6 +74,9 @@ pub fn render_unit_list_with(result: &Value, format_time: &dyn Fn(i64) -> String
 
     let base_depth = path_depth(str_field(result, "folder"));
     let recursive = bool_field(result, "recursive");
+    // A remote source's entries carry `state` and `cache_bytes`; a local
+    // listing has neither and keeps its layout byte for byte.
+    let remote = entries.iter().any(|e| e.get("state").is_some());
     for entry in entries {
         let kind = str_field(entry, "kind");
         let size = entry
@@ -94,6 +97,23 @@ pub fn render_unit_list_with(result: &Value, format_time: &dyn Fn(i64) -> String
             Some(t) if !t.is_empty() => format!("  # {}", printable(t)),
             _ => String::new(),
         };
+        if remote {
+            let state = entry.get("state").and_then(Value::as_str).unwrap_or("-");
+            let cached = entry
+                .get("cache_bytes")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".to_string(), |n| n.to_string());
+            let reason = match entry.get("reason").and_then(Value::as_str) {
+                Some(r) => format!("  [{}]", printable(r)),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "{kind:<10} {size:>10} {state:<8} {cached:>10} {modified:<16} {indent}{name}{title}{reason}\n",
+                state = printable(state),
+                indent = "  ".repeat(depth),
+            ));
+            continue;
+        }
         out.push_str(&format!(
             "{kind:<10} {size:>10} {modified:<16} {indent}{name}{title}\n",
             indent = "  ".repeat(depth),
@@ -318,8 +338,25 @@ fn path_depth(rel: &str) -> usize {
 /// `text` with every control character replaced by `?`.
 fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control() || is_bidi_format(c) {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect()
+}
+
+/// Unicode direction controls (embeddings, overrides, isolates, marks): a
+/// file name holding one can make the line around it read in a different
+/// order than it is (a hostile name in a remote repo), so they are shown as
+/// `?` like control characters.
+fn is_bidi_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// A Unix timestamp as local `YYYY-MM-DD HH:MM`. Falls back to the UTC
@@ -448,6 +485,56 @@ pub fn render_source_removed(name: &str) -> String {
     format!("Removed source \"{name}\"\n")
 }
 
+/// The counts of a refused `source remove`, from the `data` of the
+/// daemon's `unsent_work` error: `(label, count)` for every kind that
+/// holds something, in the order `source list` shows them.
+fn unsent_counts(data: &Value) -> Vec<(&'static str, u64)> {
+    [
+        ("not_pushed", "not pushed"),
+        ("pending_upload", "pending upload"),
+        ("needs_attention", "needs attention"),
+    ]
+    .into_iter()
+    .filter_map(|(key, label)| {
+        let n = data.get(key).and_then(Value::as_u64).unwrap_or(0);
+        (n > 0).then_some((label, n))
+    })
+    .collect()
+}
+
+/// What `source remove` prints (to stderr) when the daemon refuses
+/// because the source holds work the remote does not have.
+pub fn render_source_remove_refused(name: &str, data: &Value) -> String {
+    let mut out = format!(
+        "tephractl: \"{name}\" holds work that has not reached the remote; nothing was removed\n"
+    );
+    for (label, n) in unsent_counts(data) {
+        out.push_str(&format!("  {n} {label}\n"));
+    }
+    out.push_str(
+        "Run it again with --force to discard your local edits and the cache. \
+         The remote is never touched.\n",
+    );
+    out
+}
+
+/// `--json` of the same refusal: one object on stdout, exit 1.
+pub fn render_source_remove_refused_json(name: &str, data: &Value) -> String {
+    let count = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let value = serde_json::json!({
+        "removed": false,
+        "name": name,
+        "reason": "unsent_work",
+        "not_pushed": count("not_pushed"),
+        "pending_upload": count("pending_upload"),
+        "needs_attention": count("needs_attention"),
+    });
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+    )
+}
+
 pub fn render_source_not_found(name: &str) -> String {
     format!("source \"{name}\" not found\n")
 }
@@ -474,8 +561,45 @@ pub fn error_means_not_found(message: &str) -> bool {
 /// Zero rows renders the "no sources registered"
 /// line the spec requires instead of an empty table.
 pub fn render_source_table(rows: &[Value]) -> String {
+    render_source_table_with(rows, &local_time)
+}
+
+/// The `behind` line of a clone that is `behind` commits behind its branch,
+/// `fixes` of them link fixes Tephra made (E26: Dan's next push is refused
+/// until `git pull --rebase`, and the line says so whenever a fix is among
+/// the commits, so it is never a bare `behind`):
+///
+/// - none of them Tephra's: `<name>: behind by N`
+/// - all of them: `<name>: behind by N (Tephra fix)`
+/// - some: `<name>: behind by N (F Tephra fix)`
+pub fn behind_line(name: &str, behind: u64, fixes: u64) -> String {
+    let note = match fixes {
+        0 => String::new(),
+        f if f >= behind => " (Tephra fix)".to_string(),
+        f => format!(" ({f} Tephra fix)"),
+    };
+    format!("{name}: behind by {behind}{note}\n")
+}
+
+/// [`render_source_table`] with the time formatter supplied (a GitHub
+/// source's last sync), so tests don't depend on the machine's time zone.
+///
+/// A list of local sources only is the table above, byte for byte. A source
+/// with a `kind` (GitHub) shows `indexing done/total` as its status, its
+/// `github:owner/repo` as the path and one detail line under it, then (when
+/// the source has a git clone) `<name>: N changes not pushed` and
+/// `<name>: behind by N` (`behind by N (Tephra fix)` when every one of the
+/// N commits is a link fix Tephra made, `behind by N (F Tephra fix)` when F
+/// of them are: see [`behind_line`]), each only when it is not 0, then (a Drive source's
+/// unsent work) `<name>: N pending upload` and one
+/// `<name>: <path>: needs attention: <reason>` line per held file, then the
+/// status note.
+pub fn render_source_table_with(rows: &[Value], format_time: &dyn Fn(i64) -> String) -> String {
     if rows.is_empty() {
         return "no sources registered\n".to_string();
+    }
+    if rows.iter().any(|row| row.get("kind").is_some()) {
+        return render_source_table_remote(rows, format_time);
     }
 
     // `permission_denied` (E13) is longer than the other statuses;
@@ -496,6 +620,175 @@ pub fn render_source_table(rows: &[Value]) -> String {
         };
         out.push_str(&format!(
             "{name:<20} {status:<status_width$} {path}{offline_marker}\n"
+        ));
+    }
+    out
+}
+
+fn remote_status(row: &Value) -> String {
+    let status = str_field(row, "status");
+    if status == "indexing" {
+        let done = row.get("index_done").and_then(Value::as_u64).unwrap_or(0);
+        let total = row.get("index_total").and_then(Value::as_u64).unwrap_or(0);
+        return format!("indexing {done}/{total}");
+    }
+    printable(status)
+}
+
+fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> String) -> String {
+    let status_width = rows
+        .iter()
+        .map(|row| {
+            if row.get("kind").is_some() {
+                remote_status(row).chars().count()
+            } else {
+                str_field(row, "status").chars().count()
+            }
+        })
+        .fold(9, usize::max);
+    let mut out = format!("{:<20} {:<status_width$} PATH\n", "NAME", "STATUS");
+    for row in rows {
+        let name = printable(str_field(row, "name"));
+        let path = printable(str_field(row, "path"));
+        if row.get("kind").is_none() {
+            let status = str_field(row, "status");
+            let marker = if status == "offline" {
+                " (offline)"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "{name:<20} {status:<status_width$} {path}{marker}\n"
+            ));
+            continue;
+        }
+        let status = remote_status(row);
+        out.push_str(&format!("{name:<20} {status:<status_width$} {path}\n"));
+        let drive = str_field(row, "kind") == "drive";
+        let branch = row
+            .get("branch")
+            .and_then(Value::as_str)
+            .map_or_else(|| "-".to_string(), printable);
+        let cache = if bool_field(row, "cache") {
+            "on"
+        } else {
+            "off"
+        };
+        let bytes = |key: &str| row.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let synced = row
+            .get("last_scanned_at")
+            .and_then(Value::as_i64)
+            .map_or_else(|| "never".to_string(), format_time);
+        if drive {
+            // A Drive folder has no branch and no clone.
+            out.push_str(&format!(
+                "{:<20} cache {cache}, cached {} bytes, last sync {synced}\n",
+                "",
+                bytes("cache_bytes"),
+            ));
+        } else {
+            out.push_str(&format!(
+                "{:<20} branch {branch}, cache {cache}, cached {} bytes, .git {} bytes, last sync {synced}\n",
+                "",
+                bytes("cache_bytes"),
+                bytes("git_bytes"),
+            ));
+        }
+        // The clone's own work (G13, G15): nothing is printed for 0.
+        let changes = row.get("not_pushed").and_then(Value::as_u64).unwrap_or(0);
+        if changes > 0 {
+            let noun = if changes == 1 { "change" } else { "changes" };
+            out.push_str(&format!("{name}: {changes} {noun} not pushed\n"));
+        }
+        let behind = row.get("behind").and_then(Value::as_u64).unwrap_or(0);
+        if behind > 0 {
+            let fixes = row.get("fix_behind").and_then(Value::as_u64).unwrap_or(0);
+            out.push_str(&behind_line(&name, behind, fixes));
+        }
+        // A Drive source's unsent work (PR-11, G14): nothing is printed for 0.
+        let pending = row
+            .get("pending_upload")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if pending > 0 {
+            out.push_str(&format!("{name}: {pending} pending upload\n"));
+        }
+        let held = row
+            .get("needs_attention")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let listed = row.get("attention").and_then(Value::as_array);
+        for item in listed.into_iter().flatten() {
+            out.push_str(&format!(
+                "{name}: {}: needs attention: {}\n",
+                printable(str_field(item, "path")),
+                printable(str_field(item, "reason"))
+            ));
+        }
+        let shown = listed.map_or(0, |l| l.len() as u64);
+        if held > shown {
+            out.push_str(&format!(
+                "{name}: and {} more need attention\n",
+                held - shown
+            ));
+        }
+        if let Some(reason) = row.get("status_reason").and_then(Value::as_str) {
+            out.push_str(&format!("{:<20} note: {}\n", "", printable(reason)));
+        }
+    }
+    out
+}
+
+/// `source add github` success: what was listed, at which commit, and that
+/// the text index carries on in the background.
+pub fn render_github_source_added(result: &Value) -> String {
+    let name = printable(str_field(result, "name"));
+    let repo = printable(str_field(result, "repo"));
+    let branch = printable(str_field(result, "branch"));
+    let commit: String = str_field(result, "commit").chars().take(7).collect();
+    let files = result.get("files").and_then(Value::as_u64).unwrap_or(0);
+    let total = result
+        .get("index_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let at = if commit.is_empty() {
+        "no commits yet".to_string()
+    } else {
+        format!("commit {commit}")
+    };
+    let mut out = format!("Registered GitHub source \"{name}\": {repo} @ {branch} ({at})\n");
+    out.push_str(&format!(
+        "  {files} files listed, all remote, 0 bytes cached; nothing is written to disk\n"
+    ));
+    if total == 0 {
+        out.push_str("  no text files to index\n");
+    } else {
+        out.push_str(&format!(
+            "  indexing {total} text files in the background: see `tephractl source list`\n"
+        ));
+    }
+    out
+}
+
+/// `source add drive` success: the folder, what was listed, and that the
+/// text index carries on in the background.
+pub fn render_drive_source_added(result: &Value) -> String {
+    let name = printable(str_field(result, "name"));
+    let folder = printable(str_field(result, "folder_name"));
+    let files = result.get("files").and_then(Value::as_u64).unwrap_or(0);
+    let total = result
+        .get("index_total")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut out = format!("Registered Google Drive source \"{name}\": {folder}\n");
+    out.push_str(&format!(
+        "  {files} files listed, all remote, 0 bytes cached; nothing is written to disk\n"
+    ));
+    if total == 0 {
+        out.push_str("  no text files to index\n");
+    } else {
+        out.push_str(&format!(
+            "  indexing {total} text files in the background: see `tephractl source list`\n"
         ));
     }
     out
@@ -722,7 +1015,9 @@ pub fn render_backlinks(result: &Value) -> String {
 /// ` - message` when the entry carries one (why it has no fix). An entry that
 /// touched files of two sources names them as `@source:path`. An empty
 /// log prints `no fixes`. A `source_rename` entry already names both
-/// sources in full (`@old:` and `@new:`), so it is printed as it is.
+/// sources in full (`@old:` and `@new:`), so it is printed as it is. An entry
+/// fixed by a commit on GitHub carries `commit_message`: it is printed under
+/// the entry as `    commit message: <exact message>`.
 ///
 /// Paths come from file names, so control characters in them are shown
 /// as `?`.
@@ -779,6 +1074,11 @@ pub fn render_fixes(result: &Value) -> String {
             if files == 1 { "file" } else { "files" },
             printable(str_field(entry, "status")),
         ));
+        // A fix made on GitHub: the exact message of the commit, on its own
+        // line under the entry.
+        if let Some(message) = entry.get("commit_message").and_then(Value::as_str) {
+            out.push_str(&format!("    commit message: {}\n", printable(message)));
+        }
     }
     out
 }
@@ -902,10 +1202,285 @@ fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
+/// `fetch`: the path of the fetched file on a line of its own, nothing else.
+pub fn render_fetched(result: &Value) -> String {
+    format!("{}\n", result["path"].as_str().unwrap_or_default())
+}
+
+/// The size line of a pin, before anything is downloaded: how many files,
+/// how many bytes (exact, and in 1000-based units), the cache limit, and
+/// what is skipped because it is never downloaded.
+pub fn render_pin_size(result: &Value) -> String {
+    let n = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let files = n("files");
+    let total = n("total_bytes");
+    let mut out = format!(
+        "{} {}: {files} {}, {total} bytes ({})",
+        if result.get("kind").and_then(Value::as_str) == Some("folder") {
+            "folder"
+        } else {
+            "file"
+        },
+        printable(str_field(result, "unit")),
+        if files == 1 { "file" } else { "files" },
+        human_bytes(total),
+    );
+    let cap = n("cap_bytes");
+    if cap > 0 {
+        out.push_str(&format!("; cache limit {cap} bytes ({})", human_bytes(cap)));
+    }
+    if let Some(skipped) = result.get("skipped").and_then(Value::as_object) {
+        let parts: Vec<String> = skipped
+            .iter()
+            .filter_map(|(kind, count)| Some(format!("{} {}", count.as_u64()?, printable(kind))))
+            .collect();
+        if !parts.is_empty() {
+            out.push_str(&format!(
+                "\nskipped, not fetchable (not counted): {}",
+                parts.join(", ")
+            ));
+        }
+    }
+    out
+}
+
+/// `pin`: what was stored and how much will come down, or that it already
+/// was. The files download in the background, so this says where to look.
+pub fn render_pinned(result: &Value) -> String {
+    let unit = printable(str_field(result, "unit"));
+    let size = render_pin_size(result);
+    let mut out = if str_field(result, "status") == "already_pinned" {
+        format!("{unit} is already pinned; nothing changed\n{size}\n")
+    } else {
+        format!(
+            "pinned {unit}\n{size}\nthe files download in the background; `tephractl ls` shows \
+             them as downloading, then pinned\n"
+        )
+    };
+    if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+        out.push_str(&format!("warning: {}\n", printable(warning)));
+    }
+    out
+}
+
+/// `unpin`: that the pin is gone and the files stay cached, or that there
+/// was nothing to remove (and which folder pin still keeps the file).
+pub fn render_unpinned(result: &Value) -> String {
+    let unit = printable(str_field(result, "unit"));
+    if str_field(result, "status") == "unpinned" {
+        return format!(
+            "unpinned {unit}\nthe files stay cached and may be dropped again when the cache \
+             needs room\n"
+        );
+    }
+    match result.get("covered_by").and_then(Value::as_str) {
+        Some(folder) => format!(
+            "{unit} is not pinned itself; the pin on the folder {} still keeps it; nothing changed\n",
+            printable(folder)
+        ),
+        None => format!("{unit} is not pinned; nothing changed\n"),
+    }
+}
+
+/// `resolve`: what was done and where the item is now, in plain lines.
+pub fn render_resolved(result: &Value) -> String {
+    let text = |key: &str| result.get(key).and_then(Value::as_str);
+    let unit = text("unit").unwrap_or_default();
+    let state = text("state").unwrap_or_default();
+    let mut out = String::new();
+    if text("keep") == Some("theirs") {
+        if let Some(mine) = text("mine_path") {
+            out.push_str(&format!("kept your edits of {unit} as {mine}\n"));
+        } else {
+            out.push_str(&format!("{unit} had no edited copy on disk to keep\n"));
+        }
+        match (text("path"), text("fetch_failed")) {
+            (Some(path), _) => out.push_str(&format!("refreshed from Drive: {path}\n")),
+            (None, Some(why)) => out.push_str(&format!(
+                "not refreshed yet ({why}); `tephractl fetch {unit}` gets it\n"
+            )),
+            (None, None) => {}
+        }
+    } else {
+        match state {
+            "cached" => out.push_str(&format!(
+                "sent your version of {unit} to Drive as a new revision\n"
+            )),
+            "needs_attention" => out.push_str(&format!(
+                "{unit} is held again: {}\n",
+                text("reason").unwrap_or("needs attention")
+            )),
+            _ => out.push_str(&format!(
+                "your version of {unit} is queued and goes to Drive as a new revision\n"
+            )),
+        }
+    }
+    out
+}
+
+/// A size for people: 1000-based, one decimal, the unit the limit is
+/// written in (`3.0 MB`). Exact bytes are always printed next to it.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 3] = [("GB", 1_000_000_000), ("MB", 1_000_000), ("KB", 1_000)];
+    for (unit, size) in UNITS {
+        let tenths = (bytes as u128 * 10 + size as u128 / 2) / size as u128;
+        // A value that rounds to 1.0 of a unit is shown in it, so 999 975
+        // bytes read `1.0 MB`, not `1000.0 KB`.
+        if tenths >= 10 && (bytes >= 1_000 || unit != "KB") {
+            return format!("{}.{} {unit}", tenths / 10, tenths % 10);
+        }
+    }
+    format!("{bytes} bytes")
+}
+
+/// `cache status`: what the content cache takes against its limit.
+///
+/// `over limit` appears only while it is true; the `.git` bytes are on a
+/// line of their own because they are not counted and never dropped; a
+/// warning follows when pinned files alone are over the limit.
+pub fn render_cache_status(result: &Value) -> String {
+    let n = |key: &str| result.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let cached = n("cache_bytes");
+    let limit_bytes = n("limit_bytes");
+    let idle = result
+        .get("idle_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(600);
+    let mut out = format!("cached      {cached} bytes ({})\n", human_bytes(cached));
+    out.push_str(&format!(
+        "limit       {} ({limit_bytes} bytes)\n",
+        printable(str_field(result, "limit"))
+    ));
+    if bool_field(result, "over_limit") {
+        out.push_str(&format!(
+            "over limit  by {} bytes: files used in the last {idle} s, pinned files and edits not yet sent are kept; the rest go back to remote once idle\n",
+            cached.saturating_sub(limit_bytes)
+        ));
+    }
+    out.push_str(&format!(
+        "pinned      {} bytes (never dropped)\n",
+        n("pinned_bytes")
+    ));
+    out.push_str(&format!(
+        ".git        {} bytes (not counted toward the limit, never dropped)\n",
+        n("git_bytes")
+    ));
+    if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+        out.push_str(&format!("warning: {}\n", printable(warning)));
+    }
+    let sources = result
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !sources.is_empty() {
+        out.push_str(&format!(
+            "\n{:<20} {:<5} {:>12} {:>12}\n",
+            "SOURCE", "CACHE", "CACHED BYTES", ".GIT BYTES"
+        ));
+        for row in sources {
+            let flag = if bool_field(row, "cache") {
+                "on"
+            } else {
+                "off"
+            };
+            let bytes = |key: &str| row.get(key).and_then(Value::as_u64).unwrap_or(0);
+            out.push_str(&format!(
+                "{:<20} {flag:<5} {:>12} {:>12}\n",
+                printable(str_field(row, "name")),
+                bytes("cache_bytes"),
+                bytes("git_bytes"),
+            ));
+        }
+    }
+    out
+}
+
+/// `cache set-limit` success: the change, what the pass did, and the
+/// status after it.
+pub fn render_cache_limit_set(result: &Value) -> String {
+    let dropped = result.get("dropped").and_then(Value::as_u64).unwrap_or(0);
+    let freed = result
+        .get("freed_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut out = format!(
+        "Cache limit set to {} (was {}); saved to config.toml.\n",
+        printable(str_field(result, "limit")),
+        printable(str_field(result, "previous")),
+    );
+    if dropped == 0 {
+        out.push_str("No files dropped.\n");
+    } else {
+        out.push_str(&format!(
+            "Dropped {dropped} file(s), {freed} bytes, back to remote.\n"
+        ));
+    }
+    out.push('\n');
+    out.push_str(&render_cache_status(result));
+    out
+}
+
+/// `cache on|off`: the flag after the call.
+pub fn render_cache_flag(result: &Value) -> String {
+    let name = printable(str_field(result, "name"));
+    let on = bool_field(result, "cache");
+    let was = bool_field(result, "was");
+    if on == was {
+        return format!(
+            "Cache for \"{name}\" is already {}.\n",
+            if on { "on" } else { "off" }
+        );
+    }
+    if on {
+        format!("Cache for \"{name}\" is on: fetched files stay until the limit needs the room.\n")
+    } else {
+        format!(
+            "Cache for \"{name}\" is off: a fetched file is dropped about 10 minutes after its last use. Pinned files stay.\n"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_behind_line_names_a_tephra_fix_whenever_one_is_among_the_commits() {
+        assert_eq!(behind_line("g", 2, 0), "g: behind by 2\n");
+        assert_eq!(behind_line("g", 1, 1), "g: behind by 1 (Tephra fix)\n");
+        assert_eq!(behind_line("g", 3, 3), "g: behind by 3 (Tephra fix)\n");
+        // Dan's rename and the fix: the push is refused because of the fix, so
+        // the line says so (E26), never a bare `behind by 2`.
+        assert_eq!(behind_line("g", 2, 1), "g: behind by 2 (1 Tephra fix)\n");
+        assert_eq!(behind_line("g", 5, 2), "g: behind by 5 (2 Tephra fix)\n");
+    }
+
+    #[test]
+    fn source_list_prints_the_tephra_fix_note_for_every_row_with_a_fix_behind() {
+        let row = |name: &str, behind: u64, fix_behind: u64| {
+            json!({
+                "name": name, "path": "github:o/r", "status": "active", "kind": "github",
+                "branch": "main", "behind": behind, "fix_behind": fix_behind,
+                "last_scanned_at": 1,
+            })
+        };
+        let rows = vec![
+            row("all", 1, 1),
+            row("some", 2, 1),
+            row("none", 2, 0),
+            row("clean", 0, 0),
+        ];
+        let text = render_source_table_with(&rows, &|_| "t".to_string());
+        assert!(text.contains("all: behind by 1 (Tephra fix)\n"), "{text}");
+        assert!(
+            text.contains("some: behind by 2 (1 Tephra fix)\n"),
+            "{text}"
+        );
+        assert!(text.contains("none: behind by 2\n"), "{text}");
+        assert!(!text.contains("clean: behind"), "{text}");
+    }
 
     #[test]
     fn source_table_renders_rows_with_offline_marker() {
@@ -1097,6 +1672,36 @@ mod tests {
 
     fn fixed_time(secs: i64) -> String {
         format!("T{secs}")
+    }
+
+    #[test]
+    fn fixes_prints_the_exact_commit_message_under_an_entry_made_on_github() {
+        let message = "Tephra: update links after rename docs/setup.md \u{2192} docs/install.md";
+        let rendered = render_fixes(&json!([
+            {"id": 2, "time": 1_700_000_000, "kind": "rename", "sources": ["github-atlas"],
+             "old": "docs/setup.md", "new": "docs/install.md", "files_changed": 1,
+             "status": "applied", "commit_message": message},
+            {"id": 1, "time": 1_700_000_000, "kind": "rename", "sources": ["notes"],
+             "old": "a.md", "new": "b.md", "files_changed": 1, "status": "applied"},
+        ]));
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3, "{rendered}");
+        assert!(
+            lines[0].ends_with("rename docs/setup.md -> docs/install.md (1 file) applied"),
+            "{rendered}"
+        );
+        assert_eq!(lines[1], format!("    commit message: {message}"));
+        assert!(!lines[2].contains("commit message"), "a local fix has none");
+    }
+
+    #[test]
+    fn fixes_shows_a_hostile_commit_message_without_control_characters() {
+        let rendered = render_fixes(&json!([
+            {"id": 1, "time": 0, "kind": "rename", "sources": ["g"], "old": "a", "new": "b",
+             "files_changed": 1, "status": "applied", "commit_message": "x\ny\u{1b}[2J"},
+        ]));
+        assert_eq!(rendered.lines().count(), 2, "{rendered}");
+        assert!(!rendered.contains('\u{1b}'));
     }
 
     fn sample_list(offline: bool, recursive: bool) -> Value {

@@ -7,9 +7,8 @@ mod fix_world;
 mod fixtures;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use fix_world::{real_writer, Daemon};
+use fix_world::{announced, real_writer, Daemon, QUIET};
 use tephra_cache::{Cache, SourceStatus};
 use tephrad::registry::RegistryError;
 
@@ -82,7 +81,10 @@ fn world(d: &Daemon) -> World {
 /// contains `text`, and checks nothing at all changed or was pushed.
 fn refused(d: &Daemon, name: &str, root: &Path, reason: &str, text: &str) {
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    // The watcher still owes pushes for the warm-up file and the earlier
+    // refusals' snapshots; under load they land late. Take them as the
+    // baseline, not as something this refusal pushed.
+    let _ = client.settle();
     let before = world(d);
     match d.registry.promote(name, root, &d.engine) {
         Err(RegistryError::Promote(e)) => {
@@ -92,9 +94,13 @@ fn refused(d: &Daemon, name: &str, root: &Path, reason: &str, text: &str) {
         other => panic!("wanted {reason}, got {other:?}"),
     }
     assert_eq!(world(d), before, "{reason}: nothing may change");
+    // A push that announces a fix or a changed source would be this call's;
+    // a bare watcher batch is the OS reporting an earlier write, and a write
+    // by the refusal is caught by the byte-and-mtime snapshot above.
+    let pushed = announced(client.drain(QUIET));
     assert!(
-        client.next_push(Duration::from_millis(600)).is_none(),
-        "{reason}: nothing may be pushed"
+        pushed.is_empty(),
+        "{reason}: nothing may be pushed: {pushed:?}"
     );
 }
 

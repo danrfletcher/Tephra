@@ -15,7 +15,10 @@ use tephra_cache::{Cache, SourceStatus, STATE_NEEDS_MANUAL_FIX, STATE_PENDING};
 use tephrad::fixes::log::{
     FixDetail, FILE_CANCELLED, FILE_NEEDS_MANUAL_FIX, FILE_NOTHING_TO_FIX, FILE_WRITTEN,
 };
-use tephrad::fixes::{Clock, FileWriter, FixEngine, FixSpec, ManualClock};
+use tephrad::fixes::{
+    Clock, FileWriter, FixEngine, FixSpec, GithubFixPort, GithubJob, ManualClock, RowResult,
+    Trigger,
+};
 use tephrad::refactor::fix_write::{
     item_backoff, FailureClass, FileFixRequest, FileWriteResult, RetryPlan, WriteStatus,
     MAX_ITEM_ROUNDS,
@@ -695,4 +698,215 @@ fn a_clock_is_only_read_never_waited_on() {
     r.clock.advance(item_backoff(1).as_secs() as i64);
     let s = r.batch("Unrelated.md");
     assert_eq!(s.deferred, 1);
+}
+
+// ---------------------------------------------------------------
+// Rows of a GitHub source (PR-14): the sync is their trigger
+// ---------------------------------------------------------------
+
+/// A GitHub port that refuses every commit, and counts them.
+struct Refusing {
+    /// Each job's `resumed` and the tip an earlier run pinned.
+    jobs: Mutex<Vec<(bool, Option<String>)>>,
+    burn: bool,
+}
+
+impl GithubFixPort for Refusing {
+    fn is_github(&self, source: &str) -> bool {
+        source == "notes"
+    }
+    fn commit(&self, job: &GithubJob<'_>) -> Vec<RowResult> {
+        self.jobs
+            .lock()
+            .unwrap()
+            .push((job.resumed, job.pinned_tip.clone()));
+        job.rows
+            .iter()
+            .map(|_| RowResult::Wait {
+                reason: "branch protected".to_string(),
+                burn: self.burn,
+            })
+            .collect()
+    }
+}
+
+fn github_rig(burn: bool) -> (Rig, Arc<Refusing>) {
+    let r = rig(written);
+    let port = Arc::new(Refusing {
+        jobs: Mutex::new(Vec::new()),
+        burn,
+    });
+    r.engine.set_github_port(port.clone());
+    (r, port)
+}
+
+fn sync_of(source: &str) -> Trigger {
+    Trigger::RemoteSync {
+        source: source.to_string(),
+        newer_than: None,
+    }
+}
+
+#[test]
+fn a_remote_row_is_retried_by_a_sync_of_its_source_once_its_backoff_has_passed_and_by_no_timer() {
+    let (r, port) = github_rig(true);
+    let entry = r.begin();
+    let tries = || port.jobs.lock().unwrap().len();
+    // One commit for the whole entry, not one for each of its files; the
+    // local writer is not asked at all.
+    assert_eq!(tries(), 1);
+    assert_eq!(r.writer.count(), 0);
+    let rows = r.cache().pending_fixes(None, None).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows
+        .iter()
+        .all(|row| row.state == STATE_PENDING && row.attempts == 1));
+
+    // Time alone does nothing: nothing is called until a trigger comes.
+    r.clock.advance(100_000);
+    assert_eq!(tries(), 1);
+    // A change of a file in the clone is the clone's own business, not a try
+    // (the retry loop would otherwise run inside the sync that made it).
+    r.batch(GOALS);
+    assert_eq!(tries(), 1);
+
+    // A sync of ANOTHER source does not pick it.
+    let before = tries();
+    r.engine.retry(&sync_of("elsewhere")).unwrap();
+    assert_eq!(tries(), before);
+    // A sync of its own source does, once, for the whole entry; the
+    // refusal counts toward the rounds.
+    r.engine.retry(&sync_of("notes")).unwrap();
+    assert_eq!(tries(), before + 1);
+    let rows = r.cache().pending_fixes(None, None).unwrap();
+    assert!(rows.iter().all(|row| row.attempts as u32 > 1), "{rows:?}");
+    assert!(rows
+        .iter()
+        .all(|row| row.reason.as_deref() == Some("branch protected")));
+    // The entry is still the one: a retry never adds another.
+    assert!(r.cache().get_fix_log(entry.id).unwrap().is_some());
+    assert_eq!(r.cache().list_fix_log(None, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn a_sync_leaves_the_rows_of_an_entry_made_during_it_for_the_next_one() {
+    let (r, port) = github_rig(true);
+    let entry = r.begin();
+    let tries = || port.jobs.lock().unwrap().len();
+    assert_eq!(tries(), 1);
+    r.clock.advance(100_000);
+    // The mark was taken before the entry: the sync that made it is over
+    // with its row.
+    let older = Trigger::RemoteSync {
+        source: "notes".to_string(),
+        newer_than: Some(entry.id - 1),
+    };
+    r.engine.retry(&older).unwrap();
+    assert_eq!(tries(), 1, "made in this very sync");
+    // The mark of a later sync includes it.
+    let later = Trigger::RemoteSync {
+        source: "notes".to_string(),
+        newer_than: Some(entry.id),
+    };
+    r.engine.retry(&later).unwrap();
+    assert_eq!(tries(), 2);
+}
+
+#[test]
+fn a_sync_before_the_backoff_has_passed_leaves_the_row_alone() {
+    let (r, port) = github_rig(true);
+    r.begin();
+    let row = r.cache().pending_fixes(None, None).unwrap().remove(0);
+    let wait = item_backoff(row.attempts as u32).as_secs() as i64;
+    let tries = || port.jobs.lock().unwrap().len();
+    assert_eq!(tries(), 1);
+
+    r.clock.advance(wait - 1);
+    r.engine.retry(&sync_of("notes")).unwrap();
+    assert_eq!(tries(), 1, "one second short of the backoff");
+    r.clock.advance(1);
+    r.engine.retry(&sync_of("notes")).unwrap();
+    assert_eq!(tries(), 2, "the backoff has passed");
+}
+
+#[test]
+fn refusals_count_toward_the_rounds_and_end_in_needs_manual_fix_but_waiting_for_dan_does_not() {
+    // A refusal burns a round each time; the cap sends the row to a person,
+    // and a sync no longer picks it up (only the three old triggers do).
+    let (r, port) = github_rig(true);
+    r.begin();
+    for _ in 0..(MAX_ITEM_ROUNDS * 2) {
+        r.clock.advance(1_000_000);
+        r.engine.retry(&sync_of("notes")).unwrap();
+    }
+    let rows = r.cache().pending_fixes(None, None).unwrap();
+    assert!(
+        rows.iter().all(|row| row.state == STATE_NEEDS_MANUAL_FIX),
+        "{rows:?}"
+    );
+    let tries = port.jobs.lock().unwrap().len();
+    assert_eq!(tries as u32, MAX_ITEM_ROUNDS, "no try beyond the cap");
+    r.clock.advance(1_000_000);
+    r.engine.retry(&sync_of("notes")).unwrap();
+    assert_eq!(port.jobs.lock().unwrap().len(), tries);
+
+    // The same refusals that are not the row's fault (waiting for Dan, the
+    // network, a rate limit) never run the rounds out.
+    let (r, port) = github_rig(false);
+    r.begin();
+    for _ in 0..(MAX_ITEM_ROUNDS * 2) {
+        r.clock.advance(1_000_000);
+        r.engine.retry(&sync_of("notes")).unwrap();
+    }
+    let rows = r.cache().pending_fixes(None, None).unwrap();
+    assert!(
+        rows.iter().all(|row| row.state == STATE_PENDING),
+        "{rows:?}"
+    );
+    assert_eq!(
+        port.jobs.lock().unwrap().len() as u32,
+        MAX_ITEM_ROUNDS * 2 + 1
+    );
+}
+
+#[test]
+fn a_remote_row_that_is_finally_committed_closes_the_original_entry() {
+    struct Once(Mutex<bool>);
+    impl GithubFixPort for Once {
+        fn is_github(&self, source: &str) -> bool {
+            source == "notes"
+        }
+        fn commit(&self, job: &GithubJob<'_>) -> Vec<RowResult> {
+            let mut first = self.0.lock().unwrap();
+            let wrote = !*first;
+            *first = true;
+            job.rows
+                .iter()
+                .map(|_| {
+                    if wrote {
+                        RowResult::Wait {
+                            reason: "changed on GitHub".to_string(),
+                            burn: true,
+                        }
+                    } else {
+                        RowResult::Written { links: 1 }
+                    }
+                })
+                .collect()
+        }
+    }
+    let r = rig(written);
+    r.engine.set_github_port(Arc::new(Once(Mutex::new(false))));
+    let entry = r.begin();
+    assert!(!r.cache().pending_fixes(None, None).unwrap().is_empty());
+    r.clock.advance(1_000_000);
+    r.engine.retry(&sync_of("notes")).unwrap();
+    assert!(r.cache().pending_fixes(None, None).unwrap().is_empty());
+    let log = r.cache().list_fix_log(None, 10).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].id, entry.id);
+    assert_eq!(
+        (log[0].status.as_str(), log[0].files_changed),
+        ("applied", 3)
+    );
 }

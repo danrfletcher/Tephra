@@ -11,6 +11,8 @@
 
 use std::fmt;
 
+use tephra_remote::credentials::Provider;
+
 use crate::since::Since;
 
 pub const USAGE: &str = "\
@@ -18,10 +20,12 @@ tephractl - command-line client for the tephrad daemon
 
 USAGE:
     tephractl source add <name> <path> [--json]
+    tephractl source add github <name> <owner/repo> [--branch <b>] [--json]
+    tephractl source add drive <name> <folder> [--json]
     tephractl source promote <name> <path> [--json]
     tephractl source unpromote <name> [--json]
     tephractl source rename <old> <new> [--json]
-    tephractl source remove <name> [--json]
+    tephractl source remove <name> [--force] [--json]
     tephractl source list [--json]
     tephractl status [--json]
     tephractl ls <source> [folder] [-r] [--json]
@@ -30,13 +34,55 @@ USAGE:
     tephractl search \"^^<query>\" [--limit <n>] [--json]
     tephractl block-id <unit-id> --line <n> | --symbol <name> [--json]
     tephractl backlinks <id> [--json]
+    tephractl fetch <id> [--json]
+    tephractl pin <id> [--yes] [--json]
+    tephractl unpin <id> [--json]
+    tephractl resolve <id> --mine | --theirs [--json]
+    tephractl cache status [--json]
+    tephractl cache set-limit <limit> [--json]
+    tephractl cache on <source> [--json]
+    tephractl cache off <source> [--json]
     tephractl fixes [--since <30m|2h|7d|date>] [--json]
     tephractl link resolve [--source <name>] <target> [--json]
     tephractl link refactor --source <name> --old <path> --new <path> [--apply] [--yes] [--json]
     tephractl daemon install [--from <path>] [--json]
     tephractl daemon uninstall
     tephractl daemon status [--json]
+    tephractl auth github [-]
+    tephractl auth google
+    tephractl auth status [--json]
+    tephractl auth logout github|google
     tephractl -h | --help
+
+GITHUB SOURCES:
+    source add github <name> <owner/repo> [--branch <b>]
+                          Register ONE GitHub repository on ONE branch (default: the repo's
+                          default branch). Needs `tephractl auth github` first. The whole file
+                          list shows within seconds, every file `remote` with 0 bytes cached;
+                          nothing is written to disk. Text files are then read once through
+                          the API in the background (`source list` shows indexing done/total,
+                          then active) for links, headings, blocks and symbols, and the bytes
+                          are dropped. Only owner/repo is accepted: an owner alone, owner/*,
+                          a URL or a path inside the repo is refused (pick one repo).
+                          A local source literally named github: `source add github <path>`
+                          (ONE argument after `github`) adds the folder <path> as the source
+                          named github; TWO arguments after `github` are always the GitHub
+                          form.
+
+DRIVE SOURCES:
+    source add drive <name> <folder>
+                          Register ONE Google Drive folder from My Drive. <folder> is its path
+                          from My Drive (Notes/2026), its id, or its drive.google.com URL;
+                          quote it when it has spaces. Needs `tephractl auth google` first.
+                          The listing shows within seconds, every file `remote` with 0 bytes
+                          cached; nothing is written to disk. Text files and Google Docs are
+                          then read once in the background (`source list` shows indexing
+                          done/total, then active) and the bytes are dropped; Sheets, Slides,
+                          Forms, Drawings, shortcuts, binaries and files over 20 MB are listed
+                          by name only. A folder in a Shared Drive, or all of Drive, is refused.
+                          Two files with one name: the later one is `name (2)`.
+                          A local source literally named drive: `source add drive <path>`
+                          (ONE argument after `drive`); TWO arguments are always the Drive form.
 
 LS:
     ls <source> [folder]  List one folder of a source: kind, size, modified time and name.
@@ -72,6 +118,78 @@ BACKLINKS:
                           file:line, then the link text. A link to a block that now sits in
                           another file (it moved) still counts, once it finds the block there.
                           An id nothing links to prints \"no backlinks\" and exits 0.
+
+FETCH:
+    fetch <id>            Download ONE file of a remote (GitHub) source into Tephra's own cache
+                          (unit.fetch) and print where it is: <data_dir>/remote/<source>/clone/
+                          <path>, and nothing else, so `cat \"$(tephractl fetch @g:README.md)\"`
+                          works. <id> is @source:path/to/file. A file already fetched is not
+                          downloaded again. Nothing is downloaded unless you ask: this is the
+                          only command that does it. A file with edits of yours waiting to be
+                          pushed is printed as it is, never overwritten. Exits 1 with the reason
+                          on stderr when there is no file: the source is offline or needs
+                          `tephractl auth github`, the download failed (the file stays
+                          remote and `ls` says why), the disk is full, or the item is never
+                          fetched (Google Docs, Sheets, Slides, Forms and Drawings, shortcuts,
+                          symlinks, submodules and Git LFS pointers: the message says where to
+                          open it).
+
+PIN:
+    pin <id>              Keep a remote file or folder downloaded (unit.pin). <id> is
+                          @source:path/to/file or @source:path/to/folder/ (a Drive folder with a
+                          space in it needs quotes). It is stored as a path prefix, so a folder
+                          pin covers the files in it now and the ones added later. Prints how
+                          many files and how many bytes (1000-based) will be downloaded, and
+                          which kinds are skipped because they are never downloaded (Google
+                          Docs, Sheets, Slides and Forms, symlinks, submodules, Git LFS
+                          pointers). The files come down in the background as the pin is
+                          stored, then are never dropped by the cache: `ls` shows them as
+                          downloading, then pinned. A pin larger than a fifth of the cache
+                          limit asks first on a terminal (`[y/N]`, on stderr); --yes skips the
+                          question. Without a terminal and without --yes a pin that needs the
+                          question exits 1 and pins nothing. A pin over the limit itself only
+                          warns. Pinning what is already pinned exits 0, changes nothing and
+                          says so. Pinning a Google Doc or Sheet exits 1 with where to open
+                          it. Nothing is written to the remote.
+    unpin <id>            Remove a pin. The files stay cached but may be dropped again when the
+                          cache needs room, and stay listed. A file under a pinned folder stays
+                          pinned while the folder is. Unpinning what is not pinned exits 0,
+                          changes nothing and says so.
+
+RESOLVE:
+    resolve <id> --mine|--theirs
+                          Settle a Google Drive file that you edited and that was also changed on
+                          Drive (`ls` shows it as needs_attention: changed on Drive). Nothing was
+                          sent to Drive for it, and your edits are still on disk. <id> is
+                          @source:path/to/file (the @ may be left off: gdrive:Plan.md).
+                          --mine    your version is sent to Drive as a new revision on top of what
+                                    Drive has now; the other change stays in Drive's history.
+                          --theirs  your edits are kept beside the file as <name>.mine (a number
+                                    is added if that name is taken) and the file is refreshed from
+                                    Drive.
+                          Exactly one of the two is required. An id that is not a file of a Drive
+                          source, or a file with no change on Drive to settle, exits 1 with the
+                          reason on stderr and nothing is changed.
+
+CACHE:
+    cache status          What Tephra's content cache of remote files takes, against its limit:
+                          bytes cached, the limit, `over limit` while it is true, the bytes
+                          pinned files take, and the `.git` bytes on a line of their own (not
+                          counted toward the limit, never dropped). A warning says so when pinned
+                          files alone are over the limit. One line per source with its cache flag.
+    cache set-limit <l>   Change the limit now, save it to config.toml and run an eviction pass.
+                          <l> is a number and a unit: MB, GB (1000-based) or MiB, GiB, e.g.
+                          `10GB` or `500 MiB`; `0` is allowed and drops everything that may go.
+                          A value that does not parse is refused with the reason and the old
+                          limit is kept. Over the limit, the least recently used files go back to
+                          `remote` (still listed, links intact) once unused for 10 minutes;
+                          pinned files, edits not yet sent and files in use are never dropped.
+    cache on <source>     Keep fetched files of a remote source until the limit needs the room
+                          (the default).
+    cache off <source>    Drop a fetched file of a remote source about 10 minutes after its last
+                          use, even under the limit. Pinned files stay. The flag is kept across
+                          restarts. Nothing is ever sent to the remote: a dropped file is only
+                          the local copy.
 
 FIXES:
     fixes                 The log of automatic link fixes (fix.list), newest first, one line per
@@ -116,6 +234,20 @@ DAEMON (macOS only; need no token and no running daemon):
     daemon uninstall  Unload the agent and remove the plist and the installed copy
     daemon status     Show whether the agent is installed and running
 
+AUTH (need no token and no running daemon; credentials go to the macOS Keychain only):
+    auth github [-]       Sign in to GitHub. Reads the token with echo off, or one line from
+                          stdin with `-` (so it can be piped in). A token is never taken as an
+                          argument. Checks it with GET /user and stores it only if GitHub
+                          accepts it. Needs a fine-grained read-only token.
+    auth google           Sign in to Google Drive in your browser (loopback redirect, PKCE).
+                          Needs google_client_json in config.toml: your own Desktop-app OAuth
+                          client, published In production (in Testing mode Google expires
+                          refresh tokens after 7 days). Waits up to 5 minutes.
+    auth status [--json]  One line per provider: signed in or auth_required. Reads the
+                          credential store only; makes no network call and shows no token.
+    auth logout <provider>  Delete that provider's stored credential (github or google). It
+                          is local only: nothing is revoked at GitHub or Google.
+
 GLOBAL OPTIONS:
     --json          Print raw structured JSON instead of human-readable text
     --addr <addr>   Daemon address to connect to (default: 127.0.0.1:4812)
@@ -157,8 +289,25 @@ pub enum Command {
         name: String,
         path: String,
     },
+    /// `source add github <name> <owner/repo> [--branch <b>]`: one repo, one
+    /// branch (`None`: the repo's default branch).
+    SourceAddGithub {
+        name: String,
+        repo: String,
+        branch: Option<String>,
+    },
+    /// `source add drive <name> <folder>`: one Drive folder (a path from My
+    /// Drive, an id or a URL).
+    SourceAddDrive {
+        name: String,
+        folder: String,
+    },
+    /// `source remove <name> [--force]`. A GitHub or Drive source that
+    /// holds work the remote does not have is refused unless `force`,
+    /// which discards that work and the cache (never the remote).
     SourceRemove {
         name: String,
+        force: bool,
     },
     /// `source promote <name> <path>`: a folder of a registered source
     /// becomes the source `name`.
@@ -227,6 +376,38 @@ pub enum Command {
     Backlinks {
         id: String,
     },
+    /// `fetch <id>`: `unit.fetch`. `unit` is a unit id, `@source:path`.
+    Fetch {
+        unit: String,
+    },
+    /// `pin <id> [--yes]`: `unit.pin`. `unit` is a unit id, `@source:path`.
+    /// `yes` skips the confirmation a large pin asks for.
+    Pin {
+        unit: String,
+        yes: bool,
+    },
+    /// `unpin <id>`: `unit.unpin`.
+    Unpin {
+        unit: String,
+    },
+    /// `resolve <id> --mine|--theirs`: `resolve`. `unit` is a unit id,
+    /// `@source:path`; `keep` is `mine` or `theirs`.
+    Resolve {
+        unit: String,
+        keep: String,
+    },
+    /// `cache status`: `cache.status`.
+    CacheStatus,
+    /// `cache set-limit <limit>`: `cache.set_limit`. `limit` goes to the
+    /// daemon as typed (it owns the size rules), words joined by a space.
+    CacheSetLimit {
+        limit: String,
+    },
+    /// `cache on|off <source>`: `source.set_cache`.
+    CacheSet {
+        source: String,
+        on: bool,
+    },
     /// `fixes [--since <when>]`: `fix.list`. Read-only (F9).
     Fixes {
         since: Option<Since>,
@@ -250,6 +431,19 @@ pub enum Command {
     },
     DaemonUninstall,
     DaemonStatus,
+    /// `auth github [-]`. `stdin` is the `-`: read the token from one
+    /// line of stdin instead of the hidden prompt.
+    AuthGithub {
+        stdin: bool,
+    },
+    /// `auth google`.
+    AuthGoogle,
+    /// `auth status`.
+    AuthStatus,
+    /// `auth logout <provider>`.
+    AuthLogout {
+        provider: Provider,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,8 +563,24 @@ where
         "link" => parse_link(&mut iter)?,
         "block-id" => parse_block_id(&mut iter)?,
         "backlinks" => parse_backlinks(&mut iter)?,
+        "fetch" => parse_fetch(&mut iter)?,
+        "pin" => parse_pin(&mut iter, true)?,
+        "unpin" => parse_pin(&mut iter, false)?,
+        "resolve" => parse_resolve(&mut iter)?,
+        "cache" => parse_cache(&mut iter)?,
         "fixes" => parse_fixes(&mut iter)?,
         "daemon" => parse_daemon(&mut iter)?,
+        "auth" => {
+            let (command, json) = parse_auth(&mut iter)?;
+            // `--json` and `--addr` before the word: only `auth status`
+            // has JSON output, and no `auth` command talks to the daemon.
+            if (leading_json && !matches!(command, Command::AuthStatus)) || leading_addr.is_some() {
+                return Err(ArgsError(
+                    "auth commands take no --addr, and --json only on auth status".to_string(),
+                ));
+            }
+            (command, json, None)
+        }
         other => return Err(ArgsError(format!("unrecognized command: {other}"))),
     };
 
@@ -416,6 +626,12 @@ fn parse_source<'a>(
                 .next()
                 .ok_or_else(|| ArgsError("source add requires <name> <path>".to_string()))?
                 .to_string();
+            if name == "github" {
+                return parse_source_add_github(iter);
+            }
+            if name == "drive" {
+                return parse_source_add_drive(iter);
+            }
             validate_source_name(&name)?;
             let path = iter
                 .next()
@@ -465,8 +681,18 @@ fn parse_source<'a>(
                 .next()
                 .ok_or_else(|| ArgsError("source remove requires <name>".to_string()))?
                 .to_string();
-            let (json, addr) = parse_trailing_flags(iter)?;
-            Ok((Command::SourceRemove { name }, json, addr))
+            let mut force = false;
+            let mut json = false;
+            let mut addr = None;
+            while let Some(arg) = iter.next() {
+                match arg {
+                    "--force" => force = true,
+                    "--json" => json = true,
+                    "--addr" => addr = Some(take_value(iter, "--addr")?),
+                    other => return Err(ArgsError(format!("unrecognized argument: {other}"))),
+                }
+            }
+            Ok((Command::SourceRemove { name, force }, json, addr))
         }
         "list" => {
             let (json, addr) = parse_trailing_flags(iter)?;
@@ -476,6 +702,157 @@ fn parse_source<'a>(
             "unrecognized source subcommand: {other} (expected add, promote, unpromote, rename, remove, or list)"
         ))),
     }
+}
+
+/// What follows `source add github`: the GitHub form (`<name> <owner/repo>
+/// [--branch <b>]`) when two positional arguments come before any flag, and
+/// otherwise a local source literally named `github` (`source add github
+/// <path>`, one positional). The rule looks at the argument list alone, so
+/// it needs no daemon: a local `<path>` is never taken for a repo, and a
+/// repo is never taken for a path.
+fn parse_source_add_github<'a>(
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    let rest: Vec<&str> = iter.collect();
+    let positionals = rest.iter().take_while(|t| !t.starts_with("--")).count();
+    match positionals {
+        0 => Err(ArgsError(
+            "source add requires <name> <path> (or `source add github <name> <owner/repo>`)"
+                .to_string(),
+        )),
+        1 => {
+            // A local source named "github".
+            let mut tail = rest[1..].iter().copied();
+            let (json, addr) = parse_trailing_flags(&mut tail)?;
+            Ok((
+                Command::SourceAdd {
+                    name: "github".to_string(),
+                    path: rest[0].to_string(),
+                },
+                json,
+                addr,
+            ))
+        }
+        2 => {
+            let name = rest[0].to_string();
+            validate_source_name(&name)?;
+            validate_repo_spec(rest[1])?;
+            let repo = rest[1].to_string();
+            let mut json = false;
+            let mut addr = None;
+            let mut branch = None;
+            let mut tail = rest[2..].iter().copied();
+            while let Some(arg) = tail.next() {
+                match arg {
+                    "--json" => json = true,
+                    "--addr" => addr = Some(take_value(&mut tail, "--addr")?),
+                    "--branch" => {
+                        if branch.is_some() {
+                            return Err(ArgsError(
+                                "--branch given twice: a GitHub source has one branch".to_string(),
+                            ));
+                        }
+                        let b = take_value(&mut tail, "--branch")?;
+                        validate_branch(&b)?;
+                        branch = Some(b);
+                    }
+                    other => {
+                        return Err(ArgsError(format!("unrecognized argument: {other}")));
+                    }
+                }
+            }
+            Ok((Command::SourceAddGithub { name, repo, branch }, json, addr))
+        }
+        _ => Err(ArgsError(
+            "source add github takes <name> <owner/repo>: pick one repo".to_string(),
+        )),
+    }
+}
+
+/// What follows `source add drive`: the Drive form (`<name> <folder>`) when
+/// two positional arguments come before any flag, otherwise a local source
+/// literally named `drive` (`source add drive <path>`). Like the GitHub
+/// form, the argument list alone decides: no daemon is asked.
+fn parse_source_add_drive<'a>(
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    let rest: Vec<&str> = iter.collect();
+    let positionals = rest.iter().take_while(|t| !t.starts_with("--")).count();
+    match positionals {
+        0 => Err(ArgsError(
+            "source add requires <name> <path> (or `source add drive <name> <folder>`)".to_string(),
+        )),
+        1 => {
+            let mut tail = rest[1..].iter().copied();
+            let (json, addr) = parse_trailing_flags(&mut tail)?;
+            Ok((
+                Command::SourceAdd {
+                    name: "drive".to_string(),
+                    path: rest[0].to_string(),
+                },
+                json,
+                addr,
+            ))
+        }
+        2 => {
+            let name = rest[0].to_string();
+            validate_source_name(&name)?;
+            let folder = rest[1].to_string();
+            if folder.trim().is_empty() || folder.chars().any(char::is_control) {
+                return Err(ArgsError(
+                    "source add drive needs the folder as a path from My Drive, an id or a URL"
+                        .to_string(),
+                ));
+            }
+            let mut tail = rest[2..].iter().copied();
+            let (json, addr) = parse_trailing_flags(&mut tail)?;
+            Ok((Command::SourceAddDrive { name, folder }, json, addr))
+        }
+        _ => Err(ArgsError(
+            "source add drive takes <name> <folder>: quote a folder that has spaces".to_string(),
+        )),
+    }
+}
+
+/// `text` with control characters shown as `?`, for an error message.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// F4: a GitHub source is exactly one `owner/repo`. An owner alone, a
+/// wildcard, a URL, a path inside the repo and anything else that could name
+/// more than one repository is refused here, before the daemon (and GitHub)
+/// hear of it. Mirrors the daemon's own check.
+fn validate_repo_spec(repo: &str) -> Result<(), ArgsError> {
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && p != "."
+            && p != ".."
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let mut parts = repo.split('/');
+    let (owner, name, extra) = (parts.next(), parts.next(), parts.next());
+    match (owner, name, extra) {
+        (Some(o), Some(n), None) if part_ok(o) && part_ok(n) => Ok(()),
+        _ => Err(ArgsError(format!(
+            "\"{}\" is not one repository: give owner/repo (pick one repo; a whole account or a \
+             list of repos cannot be added)",
+            shown(repo)
+        ))),
+    }
+}
+
+fn validate_branch(branch: &str) -> Result<(), ArgsError> {
+    if branch.is_empty() || branch.starts_with('-') || branch.chars().any(char::is_control) {
+        return Err(ArgsError(format!(
+            "invalid branch name \"{}\"",
+            shown(branch)
+        )));
+    }
+    Ok(())
 }
 
 fn parse_status<'a>(
@@ -718,6 +1095,58 @@ fn parse_daemon_trailing<'a>(
     Ok((json, ()))
 }
 
+/// `auth ...`. The messages here never repeat an argument: a token
+/// typed after `auth github` by mistake must not be echoed back into the
+/// terminal scrollback, a log or a CI transcript.
+fn parse_auth<'a>(iter: &mut impl Iterator<Item = &'a str>) -> Result<(Command, bool), ArgsError> {
+    let sub = iter.next().ok_or_else(|| {
+        ArgsError("expected an auth subcommand: github, google, status, or logout".to_string())
+    })?;
+    match sub {
+        "github" => match (iter.next(), iter.next()) {
+            (None, _) => Ok((Command::AuthGithub { stdin: false }, false)),
+            (Some("-"), None) => Ok((Command::AuthGithub { stdin: true }, false)),
+            _ => Err(ArgsError(
+                "auth github takes no token argument (a token on the command line would \
+                 reach your shell history and the process list); run `auth github` and \
+                 type it at the prompt, or pipe it in with `auth github -`"
+                    .to_string(),
+            )),
+        },
+        "google" => match iter.next() {
+            None => Ok((Command::AuthGoogle, false)),
+            Some(_) => Err(ArgsError("auth google takes no arguments".to_string())),
+        },
+        "status" => match (iter.next(), iter.next()) {
+            (None, _) => Ok((Command::AuthStatus, false)),
+            (Some("--json"), None) => Ok((Command::AuthStatus, true)),
+            _ => Err(ArgsError(
+                "auth status takes no arguments except --json".to_string(),
+            )),
+        },
+        "logout" => {
+            let provider = match iter.next() {
+                Some("github") => Provider::Github,
+                Some("google") => Provider::Google,
+                _ => {
+                    return Err(ArgsError(
+                        "auth logout needs one provider: github or google".to_string(),
+                    ))
+                }
+            };
+            match iter.next() {
+                None => Ok((Command::AuthLogout { provider }, false)),
+                Some(_) => Err(ArgsError(
+                    "auth logout takes exactly one provider: github or google".to_string(),
+                )),
+            }
+        }
+        _ => Err(ArgsError(
+            "unrecognized auth subcommand (expected github, google, status, or logout)".to_string(),
+        )),
+    }
+}
+
 fn parse_block_id<'a>(
     iter: &mut impl Iterator<Item = &'a str>,
 ) -> Result<(Command, bool, Option<String>), ArgsError> {
@@ -858,6 +1287,238 @@ fn parse_backlinks<'a>(
     })?;
     validate_backlinks_id(&id)?;
     Ok((Command::Backlinks { id }, json, addr))
+}
+
+/// `fetch <id> [--json] [--addr <addr>]`. A bad id is a usage error, decided
+/// here, before any request.
+fn parse_fetch<'a>(
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    let mut unit: Option<String> = None;
+    let mut json = false;
+    let mut addr = None;
+
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--json" => json = true,
+            "--addr" => addr = Some(take_value(iter, "--addr")?),
+            other if other.starts_with('-') && other.len() > 1 => {
+                return Err(ArgsError(format!("unrecognized argument: {other}")))
+            }
+            other if unit.is_none() => unit = Some(other.to_string()),
+            other => {
+                return Err(ArgsError(format!(
+                    "fetch takes one id; unexpected extra argument: {other}"
+                )))
+            }
+        }
+    }
+
+    let unit = unit.ok_or_else(|| {
+        ArgsError("fetch requires an <id> like \"@source:path/to/file\"".to_string())
+    })?;
+    match unit.strip_prefix('@').and_then(|r| r.split_once(':')) {
+        Some((source, path)) if !source.is_empty() && !path.is_empty() => {}
+        _ => {
+            return Err(ArgsError(format!(
+                "fetch needs an id like \"@source:path/to/file\", got \"{unit}\""
+            )))
+        }
+    }
+    Ok((Command::Fetch { unit }, json, addr))
+}
+
+/// `pin <id> [--yes] [--json] [--addr <addr>]` and `unpin <id> [--json]
+/// [--addr <addr>]`. A bad id is a usage error, decided here, before any
+/// request. An id may name a folder (`@g:docs/`), and its path may hold
+/// spaces: it is one argument.
+fn parse_pin<'a>(
+    iter: &mut impl Iterator<Item = &'a str>,
+    pin: bool,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    let verb = if pin { "pin" } else { "unpin" };
+    let mut unit: Option<String> = None;
+    let mut yes = false;
+    let mut json = false;
+    let mut addr = None;
+
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--json" => json = true,
+            "--yes" if pin => yes = true,
+            "--addr" => addr = Some(take_value(iter, "--addr")?),
+            other if other.starts_with('-') && other.len() > 1 => {
+                return Err(ArgsError(format!("unrecognized argument: {other}")))
+            }
+            other if unit.is_none() => unit = Some(other.to_string()),
+            other => {
+                return Err(ArgsError(format!(
+                    "{verb} takes one id; unexpected extra argument: {other}"
+                )))
+            }
+        }
+    }
+
+    let unit = unit.ok_or_else(|| {
+        ArgsError(format!(
+            "{verb} requires an <id> like \"@source:path/to/file\" or \"@source:path/to/folder/\""
+        ))
+    })?;
+    match unit.strip_prefix('@').and_then(|r| r.split_once(':')) {
+        Some((source, path)) if !source.is_empty() && !path.is_empty() => {}
+        _ => {
+            return Err(ArgsError(format!(
+                "{verb} needs an id like \"@source:path/to/file\", got \"{unit}\""
+            )))
+        }
+    }
+    let command = if pin {
+        Command::Pin { unit, yes }
+    } else {
+        Command::Unpin { unit }
+    };
+    Ok((command, json, addr))
+}
+
+/// `resolve <id> --mine|--theirs [--json] [--addr <addr>]`. The id may come
+/// without its `@` (`gdrive:Plan.md`); it is sent with one. Exactly one of
+/// the two flags: a usage error otherwise, before any request.
+fn parse_resolve<'a>(
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    let mut unit: Option<String> = None;
+    let mut keep: Option<&'static str> = None;
+    let mut json = false;
+    let mut addr = None;
+
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--json" => json = true,
+            "--addr" => addr = Some(take_value(iter, "--addr")?),
+            "--mine" | "--theirs" => {
+                let this = if arg == "--mine" { "mine" } else { "theirs" };
+                if keep.is_some() {
+                    return Err(ArgsError(
+                        "resolve takes --mine or --theirs, not both and not twice".to_string(),
+                    ));
+                }
+                keep = Some(this);
+            }
+            other if other.starts_with('-') && other.len() > 1 => {
+                return Err(ArgsError(format!("unrecognized argument: {other}")))
+            }
+            other if unit.is_none() => unit = Some(other.to_string()),
+            other => {
+                return Err(ArgsError(format!(
+                    "resolve takes one id; unexpected extra argument: {other}"
+                )))
+            }
+        }
+    }
+
+    let unit = unit.ok_or_else(|| {
+        ArgsError("resolve requires an <id> like \"@source:path/to/file\"".to_string())
+    })?;
+    let keep = keep.ok_or_else(|| {
+        ArgsError(
+            "resolve needs --mine (send your version to Drive) or --theirs (keep yours as \
+             <name>.mine and take Drive's)"
+                .to_string(),
+        )
+    })?;
+    let unit = if unit.starts_with('@') {
+        unit
+    } else {
+        format!("@{unit}")
+    };
+    match unit.strip_prefix('@').and_then(|r| r.split_once(':')) {
+        Some((source, path)) if !source.is_empty() && !path.is_empty() => {}
+        _ => {
+            return Err(ArgsError(format!(
+                "resolve needs an id like \"@source:path/to/file\", got \"{unit}\""
+            )))
+        }
+    }
+    Ok((
+        Command::Resolve {
+            unit,
+            keep: keep.to_string(),
+        },
+        json,
+        addr,
+    ))
+}
+
+/// `cache status | set-limit <limit> | on <source> | off <source>`, each
+/// with `[--json] [--addr <addr>]`. The limit is NOT checked here: the
+/// daemon owns the size rules, and `abc`, `-5MB` or an empty value must
+/// come back as its refusal, with the old limit named. `set-limit 10 GB`
+/// (two words) is read as `10 GB`.
+fn parse_cache<'a>(
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    let sub = iter.next().ok_or_else(|| {
+        ArgsError("expected a cache subcommand: status, set-limit, on, or off".to_string())
+    })?;
+    let mut words: Vec<String> = Vec::new();
+    let mut json = false;
+    let mut addr = None;
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--json" => json = true,
+            "--addr" => addr = Some(take_value(iter, "--addr")?),
+            other if other.starts_with("--") => {
+                return Err(ArgsError(format!("unrecognized argument: {other}")))
+            }
+            other => words.push(other.to_string()),
+        }
+    }
+    let command = match sub {
+        "status" => {
+            if let Some(extra) = words.first() {
+                return Err(ArgsError(format!(
+                    "cache status takes no argument; unexpected: {extra}"
+                )));
+            }
+            Command::CacheStatus
+        }
+        "set-limit" => {
+            if words.is_empty() {
+                return Err(ArgsError(
+                    "cache set-limit requires a limit like \"10GB\" or \"500 MiB\"".to_string(),
+                ));
+            }
+            if words.len() > 2 {
+                return Err(ArgsError(
+                    "cache set-limit takes one limit, like \"10GB\" or \"500 MiB\"".to_string(),
+                ));
+            }
+            Command::CacheSetLimit {
+                limit: words.join(" "),
+            }
+        }
+        "on" | "off" => {
+            let on = sub == "on";
+            match words.as_slice() {
+                [source] => Command::CacheSet {
+                    source: source.clone(),
+                    on,
+                },
+                [] => return Err(ArgsError(format!("cache {sub} requires a <source>"))),
+                [_, extra, ..] => {
+                    return Err(ArgsError(format!(
+                        "cache {sub} takes one source; unexpected extra argument: {extra}"
+                    )))
+                }
+            }
+        }
+        other => {
+            return Err(ArgsError(format!(
+                "unrecognized cache subcommand: {other} (expected status, set-limit, on, or off)"
+            )))
+        }
+    };
+    Ok((command, json, addr))
 }
 
 /// `fixes [--since <when>] [--json] [--addr <addr>]`. A bad `--since` is
@@ -1206,9 +1867,41 @@ mod tests {
         assert_eq!(
             parsed.command,
             Command::SourceRemove {
-                name: "notes".to_string()
+                name: "notes".to_string(),
+                force: false
             }
         );
+    }
+
+    #[test]
+    fn source_remove_force_parses_before_or_after_json_and_addr() {
+        for argv in [
+            &["source", "remove", "g", "--force"][..],
+            &["source", "remove", "g", "--force", "--json"],
+            &["source", "remove", "g", "--json", "--force"],
+            &["source", "remove", "g", "--addr", "127.0.0.1:1", "--force"],
+            &["source", "remove", "g", "--force", "--addr", "127.0.0.1:1"],
+        ] {
+            let parsed = run(argv).unwrap();
+            assert_eq!(
+                parsed.command,
+                Command::SourceRemove {
+                    name: "g".to_string(),
+                    force: true
+                },
+                "{argv:?}"
+            );
+        }
+        assert!(run(&["source", "remove", "g", "--json"]).is_ok());
+        assert!(run(&["source", "remove", "g", "--forced"]).is_err());
+        assert!(run(&["source", "remove", "g", "extra"]).is_err());
+        assert!(run(&["source", "remove", "--force"])
+            .map(|p| p.command)
+            .is_ok_and(|c| c
+                == Command::SourceRemove {
+                    name: "--force".to_string(),
+                    force: false
+                }));
     }
 
     #[test]

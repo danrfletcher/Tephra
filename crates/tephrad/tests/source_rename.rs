@@ -16,7 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use fix_world::{fixes_of, real_writer, Daemon};
+use fix_world::{announced, fixes_of, real_writer, Daemon, QUIET};
 use tephra_cache::Cache;
 use tephra_graph::{EdgeTarget, UnitGraph};
 use tephrad::fixes::{FixEngine, FixError};
@@ -139,7 +139,7 @@ fn gp12_every_link_of_every_kind_is_respelled_with_its_anchor_alias_and_form_int
     );
     let before_edges = edge_set(&d, "tephrad", "daemon");
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    let _ = client.settle();
     let (notes_before, other_before) = tree(&d);
 
     let out = rename(&d, "tephrad", "daemon").expect("rename");
@@ -202,20 +202,21 @@ fn gp12_every_link_of_every_kind_is_respelled_with_its_anchor_alias_and_form_int
         other_before.keys().collect::<Vec<_>>(),
         other_after.keys().collect::<Vec<_>>()
     );
-    for (rel, (bytes, _)) in notes_before.iter().chain(other_before.iter()) {
-        let now = notes_after
-            .get(rel)
-            .or_else(|| other_after.get(rel))
-            .map(|(b, _)| String::from_utf8(b.clone()).unwrap())
-            .unwrap();
-        let was = String::from_utf8(bytes.clone()).unwrap();
-        assert_eq!(
-            now,
-            was.replace("[[@tephrad:", "[[@daemon:")
-                .replace("![[@tephrad:", "![[@daemon:"),
-            "{rel}"
-        );
-        assert!(!now.contains("[[@tephrad:"), "{rel}");
+    // Each source is compared with its own "after": both sources hold a
+    // `Warmup.md` (the daemon fixture's watcher check), and the number of
+    // warm-up rounds, so its text, differs between them under load.
+    for (before, after) in [(&notes_before, &notes_after), (&other_before, &other_after)] {
+        for (rel, (bytes, _)) in before.iter() {
+            let now = String::from_utf8(after.get(rel).unwrap().0.clone()).unwrap();
+            let was = String::from_utf8(bytes.clone()).unwrap();
+            assert_eq!(
+                now,
+                was.replace("[[@tephrad:", "[[@daemon:")
+                    .replace("![[@tephrad:", "![[@daemon:"),
+                "{rel}"
+            );
+            assert!(!now.contains("[[@tephrad:"), "{rel}");
+        }
     }
 
     // Every link reaches the same file as before.
@@ -269,7 +270,7 @@ fn gp12_every_link_of_every_kind_is_respelled_with_its_anchor_alias_and_form_int
     );
 
     // E17: the rename's own writes start no watcher fix and no second entry.
-    let _ = client.drain(Duration::from_millis(800));
+    let _ = client.settle();
     assert_eq!(rename_entries(&d).len(), 1);
     assert_eq!(d.entries().len(), 2, "the promote entry and the rename's");
     d.close();
@@ -339,7 +340,7 @@ fn every_refusal_changes_nothing_and_has_its_stable_reason() {
     let names_before = names(&d);
     let entries_before = d.entries().len();
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    let _ = client.settle();
 
     let cases: [(&str, &str, &str); 11] = [
         ("tephrad", "", "invalid_name"),
@@ -370,10 +371,8 @@ fn every_refusal_changes_nothing_and_has_its_stable_reason() {
     assert_eq!(other, other_after, "bytes and mtimes of other");
     assert_eq!(names(&d), names_before);
     assert_eq!(d.entries().len(), entries_before);
-    assert!(
-        client.drain(Duration::from_millis(500)).is_empty(),
-        "no push"
-    );
+    let late = announced(client.drain(QUIET));
+    assert!(late.is_empty(), "no push: {late:?}");
     d.close();
 }
 
@@ -383,17 +382,15 @@ fn renaming_to_the_same_name_is_a_no_op_success() {
     let (notes, other) = tree(&d);
     let entries_before = d.entries().len();
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    let _ = client.settle();
 
     let out = rename(&d, "tephrad", "tephrad").expect("a no-op is a success");
     assert!(out.unchanged);
     assert_eq!(out.files_changed, 0);
     assert_eq!(tree(&d), (notes, other));
     assert_eq!(d.entries().len(), entries_before);
-    assert!(
-        client.drain(Duration::from_millis(500)).is_empty(),
-        "no push"
-    );
+    let late = announced(client.drain(QUIET));
+    assert!(late.is_empty(), "no push: {late:?}");
     // An unknown name is still refused first.
     assert!(matches!(
         rename(&d, "ghost", "ghost"),
@@ -624,16 +621,14 @@ fn a_repeat_of_a_committed_rename_is_a_silent_no_op_but_an_unregistered_name_is_
     let (notes, other) = tree(&d);
     let entries_before = d.entries().len();
     let mut client = d.connect();
-    let _ = client.drain(Duration::from_millis(300));
+    let _ = client.settle();
 
     let again = rename(&d, "tephrad", "daemon").expect("the retry is a no-op success");
     assert!(again.unchanged);
     assert_eq!(tree(&d), (notes, other), "nothing on disk changed");
     assert_eq!(d.entries().len(), entries_before, "no second log entry");
-    assert!(
-        client.drain(Duration::from_millis(500)).is_empty(),
-        "no push"
-    );
+    let late = announced(client.drain(QUIET));
+    assert!(late.is_empty(), "no push: {late:?}");
 
     // Only the pair that was renamed counts: another new name, or a name
     // that was never a source, is still unknown.

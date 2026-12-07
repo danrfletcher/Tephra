@@ -1,0 +1,9 @@
+{
+  "checks": [
+    {
+      "name": "linux-tephrad script tests",
+      "cmd": "scripts/tests/linux-tephrad.test.sh",
+      "why": "Tests scripts/linux-tephrad.sh argument handling, exit codes, --help and refusals against a stubbed docker, so it needs no Docker or container."
+    }
+  ]
+}

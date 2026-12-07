@@ -10,9 +10,11 @@
 //! and `link refactor --apply` without `--yes`, which (R3) first
 //! calls `link.preview_refactor` to render the affected files/lines
 //! ahead of the confirmation prompt, then `link.apply_refactor` once
-//! confirmed — `--yes` still issues exactly one RPC.
+//! confirmed — `--yes` still issues exactly one RPC. `pin` (PR-12) is the
+//! other: it calls `unit.pin`, and when the daemon answers `needs_confirm`
+//! it asks on a terminal and calls again with `confirm`.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 
 use serde_json::{json, Value};
 
@@ -74,7 +76,14 @@ pub fn execute<R: BufRead>(
     client: &RpcClient,
     stdin: &mut R,
 ) -> CommandOutcome {
-    execute_with_prompt_writer(command, json, client, stdin, &mut std::io::stderr())
+    execute_with_terminal(
+        command,
+        json,
+        client,
+        stdin,
+        &mut std::io::stderr(),
+        std::io::stdin().is_terminal(),
+    )
 }
 
 /// Same as [`execute`], but writes the interactive confirmation
@@ -88,12 +97,32 @@ pub fn execute_with_prompt_writer<R: BufRead, W: Write>(
     stdin: &mut R,
     prompt_out: &mut W,
 ) -> CommandOutcome {
+    // The caller supplies the answers, so they count as typed.
+    execute_with_terminal(command, json, client, stdin, prompt_out, true)
+}
+
+/// Same as [`execute_with_prompt_writer`], told whether `stdin` is a
+/// terminal. A question that needs a person (a large `pin` without
+/// `--yes`) is asked only then: from a pipe or a file the command exits 1
+/// and changes nothing, so a script never confirms by accident.
+pub fn execute_with_terminal<R: BufRead, W: Write>(
+    command: &Command,
+    json: bool,
+    client: &RpcClient,
+    stdin: &mut R,
+    prompt_out: &mut W,
+    stdin_is_terminal: bool,
+) -> CommandOutcome {
     match command {
         Command::SourceAdd { name, path } => source_add(name, path, json, client),
+        Command::SourceAddDrive { name, folder } => source_add_drive(name, folder, json, client),
+        Command::SourceAddGithub { name, repo, branch } => {
+            source_add_github(name, repo, branch.as_deref(), json, client)
+        }
         Command::SourcePromote { name, path } => source_promote(name, path, json, client),
         Command::SourceUnpromote { name } => source_unpromote(name, json, client),
         Command::SourceRename { old, new } => source_rename(old, new, json, client),
-        Command::SourceRemove { name } => source_remove(name, json, client),
+        Command::SourceRemove { name, force } => source_remove(name, *force, json, client),
         Command::SourceList => source_list(json, client),
         Command::Status => status(json, client),
         Command::Ls {
@@ -111,6 +140,21 @@ pub fn execute_with_prompt_writer<R: BufRead, W: Write>(
         Command::SearchAllBlocks { query, limit } => search_all_blocks(query, *limit, json, client),
         Command::BlockId { unit, target } => block_id(unit, target, json, client),
         Command::Backlinks { id } => backlinks(id, json, client),
+        Command::Fetch { unit } => fetch(unit, json, client),
+        Command::Pin { unit, yes } => pin(
+            unit,
+            *yes,
+            json,
+            client,
+            stdin,
+            prompt_out,
+            stdin_is_terminal,
+        ),
+        Command::Unpin { unit } => unpin(unit, json, client),
+        Command::Resolve { unit, keep } => resolve(unit, keep, json, client),
+        Command::CacheStatus => cache_status(json, client),
+        Command::CacheSetLimit { limit } => cache_set_limit(limit, json, client),
+        Command::CacheSet { source, on } => cache_set(source, *on, json, client),
         Command::Fixes { since } => fixes(*since, json, client),
         Command::LinkResolve {
             target,
@@ -148,6 +192,20 @@ pub fn execute_with_prompt_writer<R: BufRead, W: Write>(
                 stderr: String::from_utf8_lossy(&err).into_owned(),
             }
         }
+        // Same: `main.rs` runs the `auth` commands before any token or
+        // client exists.
+        Command::AuthGithub { .. }
+        | Command::AuthGoogle
+        | Command::AuthStatus
+        | Command::AuthLogout { .. } => {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit_code = crate::auth::run_from_environment(command, json, &mut out, &mut err);
+            CommandOutcome {
+                exit_code,
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr: String::from_utf8_lossy(&err).into_owned(),
+            }
+        }
     }
 }
 
@@ -159,6 +217,47 @@ fn source_add(name: &str, path: &str, json: bool, client: &RpcClient) -> Command
         Ok(stats) => CommandOutcome::ok(json_or(
             &stats,
             || render::render_source_added(name, path, &stats),
+            json,
+        )),
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `source add github <name> <owner/repo> [--branch <b>]`: one
+/// `source.add_github` call. The daemon lists the repo's whole tree at one
+/// commit before it answers; the text index then runs in the background, so
+/// a refusal prints the daemon's plain reason and exits 1 with nothing
+/// registered.
+fn source_add_github(
+    name: &str,
+    repo: &str,
+    branch: Option<&str>,
+    json: bool,
+    client: &RpcClient,
+) -> CommandOutcome {
+    let mut params = json!({"name": name, "repo": repo});
+    if let Some(branch) = branch {
+        params["branch"] = json!(branch);
+    }
+    match client.call("source.add_github", params) {
+        Ok(result) => CommandOutcome::ok(json_or(
+            &result,
+            || render::render_github_source_added(&result),
+            json,
+        )),
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `source add drive <name> <folder>`: one `source.add_drive` call. The
+/// daemon checks the credential and the folder and lists the whole folder
+/// before it answers; the text index then runs in the background. A refusal
+/// prints the daemon's plain reason and exits 1 with nothing registered.
+fn source_add_drive(name: &str, folder: &str, json: bool, client: &RpcClient) -> CommandOutcome {
+    match client.call("source.add_drive", json!({"name": name, "folder": folder})) {
+        Ok(result) => CommandOutcome::ok(json_or(
+            &result,
+            || render::render_drive_source_added(&result),
             json,
         )),
         Err(e) => CommandOutcome::err(describe_error(&e)),
@@ -248,7 +347,7 @@ fn source_rename(old: &str, new: &str, json: bool, client: &RpcClient) -> Comman
     }
 }
 
-fn source_remove(name: &str, json: bool, client: &RpcClient) -> CommandOutcome {
+fn source_remove(name: &str, force: bool, json: bool, client: &RpcClient) -> CommandOutcome {
     // T1: tephrad's `source.unregister` is intentionally idempotent
     // (`registry::Registry::unregister`'s doc comment: "calling this
     // twice on an already-removed source returns Ok(()) both times
@@ -276,12 +375,41 @@ fn source_remove(name: &str, json: bool, client: &RpcClient) -> CommandOutcome {
         Err(e) => return CommandOutcome::err(describe_error(&e)),
     }
 
-    match client.call("source.unregister", json!({"name": name})) {
+    // `force` is sent only when given, and as the JSON boolean the daemon
+    // requires. The call is never retried on a lost connection (R1).
+    let params = if force {
+        json!({"name": name, "force": true})
+    } else {
+        json!({"name": name})
+    };
+    match client.call("source.unregister", params) {
         Ok(result) => CommandOutcome::ok(json_or(
             &result,
             || render::render_source_removed(name),
             json,
         )),
+        Err(RpcCallError::Rpc { data, .. })
+            if data
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                == Some("unsent_work") =>
+        {
+            let data = data.unwrap_or(Value::Null);
+            if json {
+                CommandOutcome {
+                    exit_code: 1,
+                    stdout: render::render_source_remove_refused_json(name, &data),
+                    stderr: String::new(),
+                }
+            } else {
+                CommandOutcome {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: render::render_source_remove_refused(name, &data),
+                }
+            }
+        }
         Err(RpcCallError::Rpc { message, .. }) if render::error_means_not_found(&message) => {
             CommandOutcome {
                 exit_code: 1,
@@ -443,6 +571,134 @@ fn backlinks(id: &str, json: bool, client: &RpcClient) -> CommandOutcome {
         Ok(result) => {
             CommandOutcome::ok(json_or(&result, || render::render_backlinks(&result), json))
         }
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `fetch <id>`: one `unit.fetch`. The daemon answers when the file is in
+/// its cache, so a slow download is a slow call. Plain output is the path
+/// and nothing else (a script can use it as it is); `--json` is the whole
+/// answer. A refusal prints the daemon's reason on stderr and exits 1.
+fn fetch(unit: &str, json: bool, client: &RpcClient) -> CommandOutcome {
+    match client.call("unit.fetch", json!({"unit": unit})) {
+        Ok(result) => {
+            CommandOutcome::ok(json_or(&result, || render::render_fetched(&result), json))
+        }
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `pin <id> [--yes]`: `unit.pin`. With `--yes` it is one call with
+/// `confirm: true`. Without it the first call asks the daemon for the size
+/// only when the pin is large: `needs_confirm` writes nothing, the size
+/// and the question go to `prompt_out` (stderr, so `--json` stays valid),
+/// and a yes on a terminal makes the second call with `confirm: true`.
+/// Anything else, or no terminal, exits 1 with nothing pinned.
+fn pin<R: BufRead, W: Write>(
+    unit: &str,
+    yes: bool,
+    json: bool,
+    client: &RpcClient,
+    stdin: &mut R,
+    prompt_out: &mut W,
+    stdin_is_terminal: bool,
+) -> CommandOutcome {
+    let mut params = json!({"unit": unit});
+    if yes {
+        params["confirm"] = json!(true);
+    }
+    let mut result = match client.call("unit.pin", params) {
+        Ok(result) => result,
+        Err(e) => return CommandOutcome::err(describe_error(&e)),
+    };
+    if result.get("status").and_then(Value::as_str) == Some("needs_confirm") {
+        let size = render::render_pin_size(&result);
+        if !stdin_is_terminal {
+            return CommandOutcome::err(format!(
+                "{size}\nnot pinned: this pin is large and there is no terminal to ask on; \
+                 run it again with --yes to pin it"
+            ));
+        }
+        let _ = writeln!(prompt_out, "{size}");
+        let _ = write!(prompt_out, "Pin it and download these files? [y/N]: ");
+        let _ = prompt_out.flush();
+        let mut line = String::new();
+        let answered_yes = match stdin.read_line(&mut line) {
+            Ok(0) | Err(_) => false,
+            Ok(_) => matches!(line.trim().to_lowercase().as_str(), "y" | "yes"),
+        };
+        if !answered_yes {
+            return CommandOutcome {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "aborted: not pinned\n".to_string(),
+            };
+        }
+        result = match client.call("unit.pin", json!({"unit": unit, "confirm": true})) {
+            Ok(result) => result,
+            Err(e) => return CommandOutcome::err(describe_error(&e)),
+        };
+    }
+    CommandOutcome::ok(json_or(&result, || render::render_pinned(&result), json))
+}
+
+/// `unpin <id>`: one `unit.unpin`. Unpinning what is not pinned is exit 0
+/// and says so.
+fn unpin(unit: &str, json: bool, client: &RpcClient) -> CommandOutcome {
+    match client.call("unit.unpin", json!({"unit": unit})) {
+        Ok(result) => {
+            CommandOutcome::ok(json_or(&result, || render::render_unpinned(&result), json))
+        }
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `resolve <id> --mine|--theirs`: one `resolve`. The daemon refuses an id
+/// that is not a held Drive conflict and changes nothing: exit 1 with its
+/// reason on stderr.
+fn resolve(unit: &str, keep: &str, json: bool, client: &RpcClient) -> CommandOutcome {
+    match client.call("resolve", json!({"unit": unit, "keep": keep})) {
+        Ok(result) => {
+            CommandOutcome::ok(json_or(&result, || render::render_resolved(&result), json))
+        }
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `cache status`: one `cache.status`, read-only.
+fn cache_status(json: bool, client: &RpcClient) -> CommandOutcome {
+    match client.call("cache.status", json!({})) {
+        Ok(result) => CommandOutcome::ok(json_or(
+            &result,
+            || render::render_cache_status(&result),
+            json,
+        )),
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `cache set-limit <limit>`: one `cache.set_limit`. A limit the daemon
+/// refuses is exit 1 with its reason (and the limit that was kept) on
+/// stderr; the limit is not checked here.
+fn cache_set_limit(limit: &str, json: bool, client: &RpcClient) -> CommandOutcome {
+    match client.call("cache.set_limit", json!({"limit": limit})) {
+        Ok(result) => CommandOutcome::ok(json_or(
+            &result,
+            || render::render_cache_limit_set(&result),
+            json,
+        )),
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `cache on|off <source>`: one `source.set_cache`.
+fn cache_set(source: &str, on: bool, json: bool, client: &RpcClient) -> CommandOutcome {
+    match client.call("source.set_cache", json!({"name": source, "cache": on})) {
+        Ok(result) => CommandOutcome::ok(json_or(
+            &result,
+            || render::render_cache_flag(&result),
+            json,
+        )),
         Err(e) => CommandOutcome::err(describe_error(&e)),
     }
 }

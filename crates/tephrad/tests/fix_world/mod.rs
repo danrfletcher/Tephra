@@ -503,6 +503,25 @@ impl Client {
         }
     }
 
+    /// Reads and drops every push the watcher still owes for writes made
+    /// before this call (the warm-up file, a fix's own writes, a promote)
+    /// and returns once the connection has been quiet for [`QUIET`], or
+    /// after [`WAIT`] in all if pushes keep coming. A watcher batch that
+    /// lands late under load is then taken here, as the baseline, and not
+    /// mistaken for a push the step under test caused: call it before the
+    /// step whose "no push" is asserted, never a fixed short drain.
+    pub fn settle(&mut self) -> Vec<Value> {
+        let deadline = Instant::now() + WAIT;
+        let mut pushes = Vec::new();
+        while Instant::now() < deadline {
+            match self.next_push(QUIET) {
+                Some(push) => pushes.push(push),
+                None => break,
+            }
+        }
+        pushes
+    }
+
     /// Every push that arrives until the connection has been quiet for
     /// `quiet`.
     pub fn drain(&mut self, quiet: Duration) -> Vec<Value> {
@@ -512,6 +531,21 @@ impl Client {
         }
         pushes
     }
+}
+
+/// The pushes that announce something a call did: one that carries `fixes`
+/// or `sources_changed`. A bare `{source, paths}` push is the OS watcher
+/// reporting an earlier write (the warm-up file, a promote's rewrite)
+/// that reached the daemon late under load; it is not caused by the call
+/// under test, and a call that wrote a file is caught by the byte-and-mtime
+/// snapshot each of these tests takes, not by a push that may come at any time.
+pub fn announced(pushes: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    pushes
+        .into_iter()
+        .filter(|p| {
+            p["params"].get("fixes").is_some() || p["params"].get("sources_changed").is_some()
+        })
+        .collect()
 }
 
 pub fn fixes_of(push: &Value) -> &Vec<Value> {

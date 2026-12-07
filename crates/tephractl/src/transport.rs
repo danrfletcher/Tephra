@@ -48,7 +48,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// reported as "aborted" by the staleness guard while files were
 /// already changed (R1).
 const MUTATING_METHODS: &[&str] = &[
+    // `resolve` is not replayed after a lost reply: the second try would
+    // answer "nothing to resolve" to a first that worked.
+    "resolve",
+    // The same for a pin and an unpin (PR-12): a second try would answer
+    // "already pinned" (or "not pinned") to a first that worked.
+    "unit.pin",
+    "unit.unpin",
     "source.register",
+    "source.add_github",
+    "source.add_drive",
     "source.unregister",
     "source.rescan",
     "source.promote",
@@ -60,8 +69,18 @@ const MUTATING_METHODS: &[&str] = &[
 /// Methods long/expensive enough on the daemon side that they need
 /// more than [`REQUEST_TIMEOUT`] to complete under normal operation
 /// (not just under failure).
+///
+/// `unit.fetch` is here because it answers once the file is on disk (a
+/// big file over a slow link takes longer than ten seconds). It is not
+/// in [`MUTATING_METHODS`]: a fetch is safe to repeat, and a repeat while
+/// one runs joins it.
 const LONG_RUNNING_METHODS: &[&str] = &[
+    "unit.fetch",
+    // `--mine` waits for the upload it queued; `--theirs` fetches the file.
+    "resolve",
     "source.register",
+    "source.add_github",
+    "source.add_drive",
     "source.rescan",
     "source.promote",
     "source.unpromote",

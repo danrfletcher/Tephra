@@ -138,6 +138,21 @@ fn f2_the_rpc_method_list_is_the_one_before_this_pr_plus_fix_list_rename_event_p
         "fix.list",
         // atlas-25 PR-8 (G3, F12): the one method that PR adds.
         "link.rename_event",
+        // atlas-27 PR-5: the one method that PR adds.
+        "source.add_github",
+        // atlas-27 PR-7: the one method that PR adds.
+        "unit.fetch",
+        // atlas-27 PR-8: the three methods that PR adds.
+        "cache.status",
+        "cache.set_limit",
+        "source.set_cache",
+        // atlas-27 PR-10: the one method that PR adds.
+        "source.add_drive",
+        // atlas-27 PR-11: the one method that PR adds.
+        "resolve",
+        // atlas-27 PR-12: the two methods that PR adds.
+        "unit.pin",
+        "unit.unpin",
     ]
     .iter()
     .map(|s| s.to_string())

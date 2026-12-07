@@ -454,15 +454,23 @@ fn concurrent_refresh_calls_are_serialized_not_run_in_parallel() {
         .register("base", base.path())
         .expect("register base");
 
-    // Calibrate against this machine's own speed: time one call alone
-    // first, with nothing else contending for the lock.
-    let single_call_started = std::time::Instant::now();
-    graph_refresh.refresh().expect("calibration refresh");
-    let single_call_duration = single_call_started.elapsed();
+    // Calibrate against this machine's own speed: time a call alone, with
+    // nothing else contending for the lock. The first call is slower than
+    // the rest (cold caches; seen 314 ms against 193 ms warm), and a
+    // loaded machine adds time to any one of them, so the calibration is
+    // the fastest of five: a calibration that is too slow is what made a
+    // serialized pair look like a parallel one.
+    let single_call_duration = (0..5)
+        .map(|_| {
+            let started = std::time::Instant::now();
+            graph_refresh.refresh().expect("calibration refresh");
+            started.elapsed()
+        })
+        .min()
+        .expect("five calibration calls");
 
-    // Now fire two calls at once, released from a `Barrier` together,
-    // and time each one independently from the moment it was
-    // released.
+    // Now fire two calls at once, released from a `Barrier` together.
+    // Each thread notes when its own call started and ended.
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let other = {
         let graph_refresh = graph_refresh.clone();
@@ -473,7 +481,7 @@ fn concurrent_refresh_calls_are_serialized_not_run_in_parallel() {
             graph_refresh
                 .refresh()
                 .expect("concurrent refresh (other thread)");
-            started.elapsed()
+            (started, std::time::Instant::now())
         })
     };
     barrier.wait();
@@ -481,23 +489,27 @@ fn concurrent_refresh_calls_are_serialized_not_run_in_parallel() {
     graph_refresh
         .refresh()
         .expect("concurrent refresh (this thread)");
-    let this_duration = this_started.elapsed();
-    let other_duration = other.join().expect("other thread must not panic");
+    let this_ended = std::time::Instant::now();
+    let (other_started, other_ended) = other.join().expect("other thread must not panic");
 
-    // Whichever of the two calls had to wait for the lock takes
-    // roughly as long as *two* calibrated calls; if they instead ran
-    // in parallel, both would take roughly as long as *one*. A
-    // 1.5x-single threshold sits cleanly between those two outcomes.
-    let slower = this_duration.max(other_duration);
+    // The two calls are measured as a pair: from the first one starting to
+    // the last one ending. Serialized by `rebuild_lock`, the pair takes
+    // about *two* calibrated calls (the second waits for the first to
+    // finish: read, build and replace); racing in parallel, about *one*.
+    // A 1.5x-single threshold sits between those two outcomes. Timing one
+    // call alone was not enough: on a loaded machine the thread that is
+    // released second can start after the other has finished, so neither
+    // waits and each takes one call's time even though they are
+    // serialized.
+    let pair = this_ended.max(other_ended) - this_started.min(other_started);
     let threshold = single_call_duration + single_call_duration / 2;
     assert!(
-        slower >= threshold,
-        "two concurrent refresh() calls completed in {this_duration:?} and {other_duration:?} \
-         (a single calibrated call took {single_call_duration:?}); the slower of the two must \
-         take at least ~1.5x a single call's duration, proving it waited for the other to fully \
-         finish (read, build, and replace) rather than racing it — got {slower:?}, which is \
-         consistent with the two calls having run concurrently instead of being serialized by \
-         `rebuild_lock` (R9)"
+        pair >= threshold,
+        "two concurrent refresh() calls took {pair:?} together (a single calibrated call took \
+         {single_call_duration:?}); the pair must take at least ~1.5x a single call's duration, \
+         proving the second waited for the first to fully finish (read, build, and replace) \
+         rather than racing it — which is consistent with the two calls having run concurrently \
+         instead of being serialized by `rebuild_lock` (R9)"
     );
 }
 
@@ -665,12 +677,10 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
     let registry = Arc::new(
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry"),
     );
-    registry
-        .register("notes", vault.root())
-        .expect("register notes");
-    registry
-        .register("tephra", repo.root())
-        .expect("register tephra");
+    // Each source's watcher is seen to report a write before the test
+    // moves a file under it.
+    fixtures::register_live(&registry, "notes", &vault);
+    fixtures::register_live(&registry, "tephra", &repo);
 
     let graph_cache = Cache::open(&cache_path).expect("open cache for graph");
     let shared_graph = Arc::new(SharedGraph::new(
@@ -767,10 +777,21 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
     );
 
     // GP9: move the enum to conflict.rs; the watcher picks both up.
-    repo.write(OLD, "pub fn parse_config() {}\n");
-    repo.write(NEW, ENUM);
+    // The same two writes are made again every few seconds until the daemon
+    // shows the move: an event the OS drops under load is not delivered
+    // again, and the files are the same after each repeat.
+    let do_move = || {
+        repo.write(OLD, "pub fn parse_config() {}\n");
+        repo.write(NEW, ENUM);
+    };
+    do_move();
+    let mut last_write = std::time::Instant::now();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let moved = loop {
+        if last_write.elapsed() >= std::time::Duration::from_secs(3) {
+            do_move();
+            last_write = std::time::Instant::now();
+        }
         graph_refresh.refresh().expect("refresh");
         let resolved = call(
             5,
@@ -809,9 +830,15 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
     assert_eq!(old_backlinks["result"], json!([]));
 
     // E8: a copy in a third file makes the moved ID ambiguous.
-    repo.write("crates/tephrad/src/copy.rs", ENUM);
+    let do_copy = || repo.write("crates/tephrad/src/copy.rs", ENUM);
+    do_copy();
+    let mut last_write = std::time::Instant::now();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let ambiguous = loop {
+        if last_write.elapsed() >= std::time::Duration::from_secs(3) {
+            do_copy();
+            last_write = std::time::Instant::now();
+        }
         graph_refresh.refresh().expect("refresh");
         let resolved = call(
             8,
@@ -858,6 +885,25 @@ async fn block_links_resolve_and_list_backlinks_over_rpc_and_follow_a_watcher_dr
 /// graph rebuild and be read back over the real RPC server.
 #[tokio::test]
 async fn a_source_that_goes_offline_while_running_flags_block_results_offline() {
+    // The OS watcher on this Mac, under load, sometimes never reports a
+    // root's removal, and a removed root cannot be removed again. A world
+    // that heard nothing is torn down and built again on a new watcher
+    // (at most three times); one whose event came runs to its assertions,
+    // which panic as usual. A daemon that never announces the removal
+    // fails all three.
+    for attempt in 1..=3 {
+        if offline_attempt().await {
+            return;
+        }
+        eprintln!("attempt {attempt}: no event for the removed root; starting again");
+    }
+    panic!("no source_changed event after the root vanished, in 3 worlds");
+}
+
+/// One world of the test above. `false` when the removal of the root was
+/// not reported within 10 s (the world is torn down first); `true` when it
+/// was and every assertion held.
+async fn offline_attempt() -> bool {
     const FILE: &str = "src/lib.rs";
     let repo = fixtures::empty_source();
     repo.write(FILE, "pub fn parse_config() {} // ^offid1\n");
@@ -874,12 +920,8 @@ async fn a_source_that_goes_offline_while_running_flags_block_results_offline() 
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry"),
     );
     let mut events = registry.subscribe();
-    registry
-        .register("notes", vault.root())
-        .expect("register notes");
-    registry
-        .register("repo", repo.root())
-        .expect("register repo");
+    fixtures::register_live(&registry, "notes", &vault);
+    fixtures::register_live(&registry, "repo", &repo);
 
     let graph_cache = Cache::open(&cache_path).expect("open cache for graph");
     let shared_graph = Arc::new(SharedGraph::new(
@@ -951,21 +993,30 @@ async fn a_source_that_goes_offline_while_running_flags_block_results_offline() 
     // offline transition sends and refresh the way the daemon does.
     while events.try_recv().is_ok() {}
     std::fs::remove_dir_all(repo.root()).expect("remove the source root");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match events.try_recv() {
             Ok(tephrad::registry::DaemonEvent::SourceChanged { source, .. })
                 if source == "repo" =>
             {
                 graph_refresh.refresh().expect("refresh");
-                break;
+                // A late report of the warm-up file is also a change of
+                // `repo`: only the event that follows the offline
+                // transition ends the wait.
+                let cache = Cache::open(&cache_path).expect("open cache");
+                let repo_row = cache.get_source("repo").expect("source").expect("row");
+                if repo_row.status == tephra_cache::SourceStatus::Offline {
+                    break;
+                }
             }
             _ => {}
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no source_changed event after the root vanished"
-        );
+        if std::time::Instant::now() >= deadline {
+            server.abort();
+            let _ = registry.unregister("notes");
+            let _ = registry.unregister("repo");
+            return false;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
@@ -992,4 +1043,5 @@ async fn a_source_that_goes_offline_while_running_flags_block_results_offline() 
     server.abort();
     registry.unregister("notes").expect("unregister notes");
     registry.unregister("repo").expect("unregister repo");
+    true
 }

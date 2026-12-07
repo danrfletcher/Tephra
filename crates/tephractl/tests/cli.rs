@@ -6,6 +6,9 @@
 #[path = "cli/support/mock_server.rs"]
 mod support;
 
+#[path = "cli/support/auth_support.rs"]
+mod auth_support;
+
 #[path = "cli/args.rs"]
 mod args;
 
@@ -30,6 +33,12 @@ mod link_commands;
 #[path = "cli/backlinks.rs"]
 mod backlinks;
 
+#[path = "cli/cache_commands.rs"]
+mod cache_commands;
+
+#[path = "cli/pin_commands.rs"]
+mod pin_commands;
+
 #[path = "cli/fixes_commands.rs"]
 mod fixes_commands;
 
@@ -38,3 +47,23 @@ mod transport;
 
 #[path = "cli/search_in_file.rs"]
 mod search_in_file;
+
+#[path = "cli/remote_auth.rs"]
+mod remote_auth;
+
+#[path = "cli/google_loopback.rs"]
+mod google_loopback;
+
+#[path = "cli/auth_secrets.rs"]
+mod auth_secrets;
+
+#[path = "cli/source_add_github.rs"]
+mod source_add_github;
+
+#[path = "cli/fetch_commands.rs"]
+mod fetch_commands;
+#[path = "cli/resolve_commands.rs"]
+mod resolve_commands;
+
+#[path = "cli/source_add_drive.rs"]
+mod source_add_drive;
