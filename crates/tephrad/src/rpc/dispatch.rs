@@ -211,8 +211,8 @@ fn optional_switch(params: &Value, key: &str) -> Result<bool, DispatchError> {
 /// `source.add_github {name, repo?, branch?, include_orgs?, include_forks?}`
 /// (PR-5, whole account: tephra-3): one repository on one branch, or with
 /// `repo` left out the whole account. A refusal is a `SOURCE_ERROR` with the
-/// stable `data.reason` (a whole-account call that passes its checks is
-/// refused plainly, with no reason, until the listing exists).
+/// stable `data.reason` (a whole-account call that passes its checks lists
+/// the account; a second one for one login is `already_covered`).
 ///
 /// The shape is checked before the registry hears of it, so a call that
 /// breaks it registers nothing and reaches no one: a `branch` needs a

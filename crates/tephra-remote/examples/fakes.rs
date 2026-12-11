@@ -5,7 +5,9 @@
 //!
 //! MODE is `normal` (any token is accepted), `rate-limit` (both fakes
 //! answer every request with a limit: GitHub 403 with Retry-After, Drive
-//! 429 with Retry-After) or `revoked` (every request gets 401). SECONDS
+//! 429 with Retry-After), `revoked` (every request gets 401) or `account`
+//! (GitHub holds a 209-repo account signed in as `danrfletcher`: see
+//! `FakeGithub::seed_whole_account`; it replaces `octo/hello`). SECONDS
 //! (default 60) is how long to serve. CLIENT_JSON, if given, is a path to
 //! write a Desktop-app Google client JSON to: it points `auth_uri` and
 //! `token_uri` at the third fake (the Google sign-in pair that
@@ -25,8 +27,12 @@ async fn main() {
     let client_json_path = args.next();
 
     let github = FakeGithub::start().await;
-    github.add_repo("octo/hello", "main");
-    github.put_file("octo/hello", "main", "README.md", b"# hello\n");
+    if mode == "account" {
+        github.seed_whole_account();
+    } else {
+        github.add_repo("octo/hello", "main");
+        github.put_file("octo/hello", "main", "README.md", b"# hello\n");
+    }
 
     let drive = FakeDrive::start().await;
     drive.add_folder("fld", "Notes", None);
@@ -41,7 +47,7 @@ async fn main() {
     }
 
     match mode.as_str() {
-        "normal" => {}
+        "normal" | "account" => {}
         "rate-limit" => {
             let hour = Duration::from_secs(3600);
             github.rate_limit_for(hour, GithubLimit::RetryAfter403);
@@ -52,7 +58,7 @@ async fn main() {
             drive.revoke_token();
         }
         other => {
-            eprintln!("unknown mode `{other}`: use normal, rate-limit or revoked");
+            eprintln!("unknown mode `{other}`: use normal, rate-limit, revoked or account");
             std::process::exit(2);
         }
     }

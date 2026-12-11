@@ -2,8 +2,9 @@
 //! `source.add_drive` with the target left out, and of a whole source's
 //! `source.list` row. A real daemon over the fake GitHub and Drive servers:
 //! the server-side E10 refusals change nothing and send nothing to the fakes;
-//! a valid whole-account call is refused plainly, registers nothing and makes
-//! no request; a seeded `remote_source_options` row gives the `scope` text,
+//! a valid whole-Drive call is refused plainly, registers nothing and makes
+//! no request (the whole-account GitHub call is built: see
+//! `remote_github_account.rs`); a seeded `remote_source_options` row gives the `scope` text,
 //! `branch: null`, `head_sha: null` and the count.
 #![allow(dead_code)]
 
@@ -17,7 +18,6 @@ use tephra_cache::{Cache, NewRemoteItem, NewRemoteSource};
 const INVALID_PARAMS: i64 = -32602;
 const SOURCE_ERROR: i64 = -32011;
 
-const GITHUB_REFUSAL: &str = "adding a whole GitHub account is not available yet: nothing was added and GitHub was not called (to add one repository, give owner/repo)";
 const DRIVE_REFUSAL: &str = "adding the whole Google Drive is not available yet: nothing was added and Google was not called (to add one folder, give the folder)";
 
 /// Every request either fake has seen.
@@ -170,24 +170,9 @@ fn a_switch_given_as_true_with_a_target_says_nothing_and_is_accepted() {
 // ---- the plain refusal -----------------------------------------------------
 
 #[test]
-fn a_valid_whole_account_call_is_refused_plainly_stores_nothing_and_calls_no_one() {
+fn a_valid_whole_drive_call_is_refused_plainly_stores_nothing_and_calls_no_one() {
     let w = World::start();
     let before = requests(&w);
-    for params in [
-        json!({"name": "gh"}),
-        json!({"name": "gh", "include_orgs": false}),
-        json!({"name": "gh", "include_forks": false, "include_orgs": false}),
-        json!({"name": "gh", "include_orgs": true}),
-    ] {
-        let reply = w.d.rpc("source.add_github", params.clone());
-        assert_eq!(code(&reply), SOURCE_ERROR, "{params}: {reply}");
-        assert_eq!(reply["error"]["message"], json!(GITHUB_REFUSAL), "{params}");
-        assert_eq!(
-            reason(&reply),
-            None,
-            "a plain refusal has no reason: {reply}"
-        );
-    }
     for params in [
         json!({"name": "gd"}),
         json!({"name": "gd", "include_shared_with_me": false}),
@@ -218,21 +203,27 @@ fn a_valid_whole_account_call_is_refused_plainly_stores_nothing_and_calls_no_one
 }
 
 #[test]
-fn a_whole_call_refused_for_its_credential_is_not_asked_one() {
-    // Signed out: the whole-account call is still refused plainly, not with
-    // `auth_required` (it never looks at the credential).
+fn a_whole_call_signed_out_is_refused_for_its_credential_before_any_request() {
+    // GitHub: `auth_required`, with no request to the fake. Drive's whole
+    // form is still the plain refusal (it never looks at the credential).
     let w = World::start_with(
         remote_support::MemStore::signed_out(),
         remote_support::Tuning::default(),
     );
+    let before = requests(&w);
     let reply = w.d.rpc("source.add_github", json!({"name": "gh"}));
-    assert_eq!(reply["error"]["message"], json!(GITHUB_REFUSAL));
+    assert_eq!(code(&reply), SOURCE_ERROR, "{reply}");
+    assert_eq!(reason(&reply), Some("auth_required"), "{reply}");
+    let reply = w.d.rpc("source.add_drive", json!({"name": "gd"}));
+    assert_eq!(reply["error"]["message"], json!(DRIVE_REFUSAL));
     assert_eq!(reason(&reply), None);
+    assert_eq!(requests(&w), before);
+    assert_eq!(names(&w), Vec::<String>::new());
     w.close();
 }
 
 #[test]
-fn a_taken_or_invalid_name_is_refused_with_its_reason_before_the_whole_refusal() {
+fn a_taken_or_invalid_name_is_refused_with_its_reason_before_any_listing() {
     let w = World::start();
     w.d.ok("source.add_github", json!({"name": "atlas", "repo": REPO}));
     let local = tempfile::tempdir().unwrap();
@@ -264,13 +255,23 @@ fn a_taken_or_invalid_name_is_refused_with_its_reason_before_the_whole_refusal()
 }
 
 #[test]
-fn names_and_text_are_taken_as_typed_and_a_name_of_the_longest_length_reaches_the_plain_refusal() {
+fn names_and_text_are_taken_as_typed_and_a_name_of_the_longest_length_reaches_the_listing() {
     let w = World::start();
     let long = "n".repeat(64);
-    for name in [long.as_str(), "日本語-ノート", "Café", "a.b"] {
+    for (i, name) in [long.as_str(), "日本語-ノート", "Café", "a.b"]
+        .iter()
+        .enumerate()
+    {
+        // One account, one source (E5): each name is added as another login.
+        w.fake.gh.set_login(&format!("login-{i}"));
         let reply = w.d.rpc("source.add_github", json!({ "name": name }));
-        assert_eq!(code(&reply), SOURCE_ERROR, "{name}: {reply}");
-        assert_eq!(reply["error"]["message"], json!(GITHUB_REFUSAL), "{name}");
+        assert!(reply.get("error").is_none(), "{name}: {reply}");
+        assert_eq!(reply["result"]["name"], json!(name), "{name}");
+    }
+    // Drive's whole form is still the plain refusal. Its names share the
+    // namespace, so they differ from the GitHub ones above.
+    let long = "m".repeat(64);
+    for name in [long.as_str(), "日本語-ドライブ", "Drivé", "d.b"] {
         let reply = w.d.rpc("source.add_drive", json!({ "name": name }));
         assert_eq!(reply["error"]["message"], json!(DRIVE_REFUSAL), "{name}");
     }

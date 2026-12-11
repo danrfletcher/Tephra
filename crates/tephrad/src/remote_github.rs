@@ -390,10 +390,6 @@ impl Default for GithubScope {
     }
 }
 
-/// What a whole-account `source.add_github` that passed its checks answers
-/// until the listing exists: a plain refusal, with no `data.reason`.
-pub(crate) const WHOLE_ACCOUNT_REFUSAL: &str = "adding a whole GitHub account is not available yet: nothing was added and GitHub was not called (to add one repository, give owner/repo)";
-
 /// The target of a whole-account GitHub source in `remote_sources.target`
 /// (no `owner/repo` can look like it).
 pub const WHOLE_ACCOUNT_TARGET: &str = "@account";
@@ -413,6 +409,13 @@ pub struct RemoteAddWire {
     pub status: String,
     pub index_done: usize,
     pub index_total: usize,
+    /// The repos listed (a whole-account add only; left out for one repo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repos: Option<usize>,
+    /// The repos a whole-account add left out, each `needs_attention` with
+    /// its reason (left out of the reply for one repo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Vec<crate::remote::github_account::SkippedRepo>>,
 }
 
 /// The remote part of one `source.list` row.
@@ -665,13 +668,12 @@ impl SourceRegistry {
     /// `branch` is the repository's default branch when `None`.
     ///
     /// With `repo_text` left out (`None`) the call is the whole-account
-    /// form (`scope` holds its two switches). This version only checks the
-    /// name (`invalid_name`, then `name_taken`) and then refuses plainly,
-    /// with no `reason`: nothing is stored and GitHub is not called, not
-    /// even for the credential. `branch` and a switch turned off belong to
-    /// the two forms respectively; [`crate::rpc::dispatch`] refuses the
-    /// other combinations before this is reached, so this does not look at
-    /// them.
+    /// form (`scope` holds its two switches): the name is checked
+    /// (`invalid_name`, then `name_taken`), then the signed-in account is
+    /// listed as one source (see [`crate::remote::github_account`]).
+    /// `branch` and a switch turned off belong to the two forms
+    /// respectively; [`crate::rpc::dispatch`] refuses the other
+    /// combinations before this is reached, so this does not look at them.
     pub fn register_github(
         &self,
         name: &str,
@@ -688,15 +690,13 @@ impl SourceRegistry {
         })?;
         let Some(repo_text) = repo_text else {
             self.ensure_name_free(name)?;
-            tracing::info!(
-                source = %name,
-                include_orgs = scope.include_orgs,
-                include_forks = scope.include_forks,
-                "whole-account GitHub add refused: not available yet"
-            );
-            return Err(RegistryError::Remote(RemoteAddError::Failed(
-                WHOLE_ACCOUNT_REFUSAL.to_string(),
-            )));
+            let Some(hub) = self.remote.get().cloned() else {
+                return Err(refused(
+                    "auth_required",
+                    "this daemon has no credential store, so no GitHub source can be added",
+                ));
+            };
+            return self.register_whole_github(name, scope, &hub);
         };
         let repo = parse_one_repo(repo_text)?;
         if let Some(b) = branch {
@@ -795,6 +795,8 @@ impl SourceRegistry {
             status: STATUS_INDEXING.to_string(),
             index_done: progress.done,
             index_total: progress.total,
+            repos: None,
+            skipped: None,
         })
     }
 
@@ -802,6 +804,11 @@ impl SourceRegistry {
     /// the registry has a hub. One run per call: a caller starts it once
     /// per source per start.
     pub fn spawn_remote_index(&self, name: &str) {
+        if self.is_whole_account_github(name) {
+            // Its repos are read by later work, not by the one-repo indexer
+            // (which would read `@account` as a repository).
+            return;
+        }
         let Some(hub) = self.remote.get().cloned() else {
             tracing::warn!(source = %name, "no remote hub: the source is listed but not indexed");
             return;
@@ -814,6 +821,18 @@ impl SourceRegistry {
             hub,
         );
         self.runtime.spawn(job.run());
+    }
+
+    /// Whether `name` is a whole-account GitHub source (its target is
+    /// [`WHOLE_ACCOUNT_TARGET`]): one the one-repo indexer and poller must
+    /// not be started for.
+    pub(crate) fn is_whole_account_github(&self, name: &str) -> bool {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .remote_source(name)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.kind == GITHUB_KIND && s.target == WHOLE_ACCOUNT_TARGET)
     }
 
     /// Start-up for the remote sources: makes again the rows a schema
@@ -848,6 +867,17 @@ impl SourceRegistry {
             }
         };
         for row in rows {
+            // A whole-account GitHub source has no indexer and no poller to
+            // start: only its rows are made again, with no remote call.
+            if row.kind == GITHUB_KIND && row.target == WHOLE_ACCOUNT_TARGET {
+                let cache = self.cache.lock().unwrap();
+                if let Err(e) = retry_cache_on_busy(&self.gate, || {
+                    cache.restore_remote_units(&row.name, MAX_INDEXED_BYTES)
+                }) {
+                    tracing::warn!(source = %row.name, error = %e, "could not restore a whole-account source");
+                }
+                continue;
+            }
             // A Drive source cut off while its folder was listed has its
             // feed position and no listing: the poller lists it again from
             // scratch (`recover_drive`), so nothing is reset here.

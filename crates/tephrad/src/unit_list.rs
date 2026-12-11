@@ -229,8 +229,13 @@ fn list_remote(
     folder: &str,
     recursive: bool,
 ) -> Result<UnitListWire, UnitListError> {
+    // A whole-account GitHub source's repo with no commit has no file and
+    // is still a folder of the listing.
+    let empty_repos = cache
+        .remote_empty_repo_folders(source)
+        .map_err(source_error)?;
     let listing = cache
-        .list_folder(source, folder, recursive)
+        .list_folder_with_empty(source, folder, recursive, &empty_repos)
         .map_err(source_error)?;
     match listing.state {
         FolderState::Missing => return Err(no_such_folder(folder)),

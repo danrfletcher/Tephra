@@ -379,15 +379,21 @@ fn refusals_at_add() -> Run {
     }
 }
 
-/// The call shapes of a whole-account source (tephra-3 PR-2): the plain
-/// refusal, the two shape refusals, and the `source.list` row of a whole
-/// GitHub account and of a whole Drive. The rows are seeded the way the
-/// listing of a later change will write them (no call makes one yet).
+/// The call shapes of a whole-account source (tephra-3 PR-2 and PR-3): the
+/// whole-account GitHub add and the `already_covered` refusal of a second
+/// one, the whole-Drive plain refusal, the two shape refusals, and the
+/// `source.list` row of a whole GitHub account and of a whole Drive. The
+/// rows are seeded the way the listing of a later change will write them
+/// (no call makes the Drive one yet).
 fn whole_sources() -> Run {
     let w = World::start();
     let mut out = Vec::new();
     out.push(call(
-        "source.add_github refused: whole account",
+        "source.add_github: whole account",
+        w.call("source.add_github", json!({ "name": "account" })),
+    ));
+    out.push(call(
+        "source.add_github refused: already_covered",
         w.call(
             "source.add_github",
             json!({ "name": "everything", "include_forks": false }),

@@ -7,7 +7,10 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use tephra_cache::{Cache, CloneState, UnsentWork, REMOTE_SOURCE_TABLES, REMOTE_TABLES};
+use tephra_cache::{
+    AccountRepoRow, Cache, CloneState, NewRemoteItem, NewRemoteSource, RemoteSourceOptions,
+    UnsentWork, REMOTE_SOURCE_TABLES, REMOTE_TABLES,
+};
 
 /// Tables that have a `source` column and are not the remote's: the link
 /// fixes (`pending_fixes`, `promoted_roots`) are the vault's history and
@@ -406,4 +409,242 @@ fn a_name_that_is_no_remote_source_has_nothing_unsent() {
         tephra_cache::SourceStatus::Active,
     );
     assert!(unsent(&cache, "local").is_empty());
+}
+
+// ---- a whole-account GitHub source, added by the real call --------------------
+
+fn repo_row(owner: &str, repo: &str, head: Option<&str>) -> AccountRepoRow {
+    AccountRepoRow {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        default_branch: Some("main".to_string()),
+        head_sha: head.map(str::to_string),
+        pushed_at: Some("2026-01-01T00:00:00Z".to_string()),
+        can_push: true,
+        archived: false,
+        fork: false,
+    }
+}
+
+fn try_add_whole(
+    cache: &Cache,
+    name: &str,
+    login: &str,
+    repos: &[AccountRepoRow],
+) -> Result<i64, tephra_cache::CacheError> {
+    let items: Vec<NewRemoteItem<'_>> = vec![NewRemoteItem {
+        path: "dan/atlas/README.md",
+        kind: "prose",
+        sha: "abc",
+        size: Some(8),
+        file_id: None,
+        revision: None,
+    }];
+    let options = RemoteSourceOptions {
+        account: Some(login.to_string()),
+        include_orgs: false,
+        include_forks: true,
+        include_shared_drives: true,
+        include_shared_with_me: true,
+        subpath: None,
+    };
+    cache.add_whole_github_source(
+        &NewRemoteSource {
+            name,
+            kind: "github",
+            target: "@account",
+            branch: None,
+            cursor: "",
+            now: 1,
+        },
+        &options,
+        &items,
+        repos,
+        1 << 20,
+    )
+}
+
+fn add_whole(cache: &Cache, name: &str, login: &str, repos: &[AccountRepoRow]) {
+    try_add_whole(cache, name, login, repos).expect("add a whole-account source");
+}
+
+#[test]
+fn removing_a_whole_account_source_clears_its_options_and_repo_rows_and_no_other_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    add_whole(
+        &cache,
+        "gh",
+        "dan",
+        &[
+            repo_row("dan", "atlas", Some("s1")),
+            repo_row("dan", "empty", None),
+            repo_row("org", "tool", Some("s2")),
+        ],
+    );
+    add_whole(
+        &cache,
+        "other",
+        "someone",
+        &[repo_row("someone", "x", Some("s3"))],
+    );
+    assert_eq!(count(&cache, "remote_source_options", "source", "gh"), 1);
+    assert_eq!(count(&cache, "remote_account_repos", "source", "gh"), 3);
+
+    cache.delete_remote_source("gh").unwrap();
+
+    for table in [
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_items",
+        "remote_cursors",
+    ] {
+        assert_eq!(count(&cache, table, "source", "gh"), 0, "{table}");
+    }
+    assert_eq!(count(&cache, "remote_sources", "name", "gh"), 0);
+    assert_eq!(count(&cache, "remote_source_options", "source", "other"), 1);
+    assert_eq!(count(&cache, "remote_account_repos", "source", "other"), 1);
+    assert_eq!(cache.remote_account_repo_count("gh").unwrap(), 0);
+    assert!(cache.remote_source_options("gh").unwrap().is_none());
+}
+
+#[test]
+fn a_whole_account_source_that_fails_part_way_leaves_no_row_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    // The same repo twice breaks the primary key after the source, its
+    // options and its items were written.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        add_whole(
+            &cache,
+            "gh",
+            "dan",
+            &[
+                repo_row("dan", "atlas", Some("s1")),
+                repo_row("dan", "atlas", Some("s1")),
+            ],
+        )
+    }));
+    assert!(result.is_err(), "the duplicate repo row is refused");
+    for table in [
+        "remote_sources",
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_items",
+        "remote_cursors",
+    ] {
+        let column = if table == "remote_sources" {
+            "name"
+        } else {
+            "source"
+        };
+        assert_eq!(count(&cache, table, column, "gh"), 0, "{table}");
+    }
+    assert!(cache.get_source("gh").unwrap().is_none());
+}
+
+#[test]
+fn the_account_a_source_covers_is_found_by_login_without_regard_to_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    add_whole(&cache, "gh", "DanRFletcher", &[]);
+    for login in ["danrfletcher", "DANRFLETCHER", "DanRFletcher"] {
+        assert_eq!(
+            cache
+                .whole_account_source_for("github", "@account", login)
+                .unwrap(),
+            Some("gh".to_string()),
+            "{login}"
+        );
+    }
+    assert_eq!(
+        cache
+            .whole_account_source_for("github", "@account", "other")
+            .unwrap(),
+        None
+    );
+    // A drive source of the same account name is another kind of source.
+    assert_eq!(
+        cache
+            .whole_account_source_for("drive", "@drive", "danrfletcher")
+            .unwrap(),
+        None
+    );
+    seed_remote(&cache, "single", "github");
+    assert_eq!(
+        cache
+            .whole_account_source_for("github", "@account", "a-login")
+            .unwrap(),
+        None,
+        "a one-repo source covers no account"
+    );
+}
+
+#[test]
+fn a_repo_with_no_commit_is_an_empty_folder_of_the_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    add_whole(
+        &cache,
+        "gh",
+        "dan",
+        &[
+            repo_row("dan", "atlas", Some("s1")),
+            repo_row("dan", "empty", None),
+            repo_row("zed", "blank", None),
+        ],
+    );
+    let empties = cache.remote_empty_repo_folders("gh").unwrap();
+    assert_eq!(empties, ["dan/empty", "zed/blank"]);
+
+    let names = |folder: &str, recursive: bool| -> Vec<(String, String)> {
+        let listing = cache
+            .list_folder_with_empty("gh", folder, recursive, &empties)
+            .unwrap();
+        listing
+            .entries
+            .iter()
+            .map(|e| (e.rel_path.clone(), e.kind.clone()))
+            .collect()
+    };
+    // The root: both owners are folders, `zed` only because of its empty repo.
+    assert_eq!(
+        names("", false),
+        [
+            ("dan".to_string(), "folder".to_string()),
+            ("zed".to_string(), "folder".to_string())
+        ]
+    );
+    // An owner: the repo with files and the empty one, both folders.
+    assert_eq!(
+        names("dan", false),
+        [
+            ("dan/atlas".to_string(), "folder".to_string()),
+            ("dan/empty".to_string(), "folder".to_string())
+        ]
+    );
+    // The empty repo itself is a folder with nothing in it, not a missing one.
+    let listing = cache
+        .list_folder_with_empty("gh", "dan/empty", false, &empties)
+        .unwrap();
+    assert_eq!(listing.state, tephra_cache::FolderState::Folder);
+    assert!(listing.entries.is_empty());
+    // Without the empty folders it is not there (the plain listing is unchanged).
+    assert_eq!(
+        cache.list_folder("gh", "dan/empty", false).unwrap().state,
+        tephra_cache::FolderState::Missing
+    );
+    // Recursive: the whole tree, empty repos included.
+    let all: Vec<String> = names("", true).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(
+        all,
+        [
+            "dan",
+            "dan/atlas",
+            "dan/atlas/README.md",
+            "dan/empty",
+            "zed",
+            "zed/blank"
+        ]
+    );
 }

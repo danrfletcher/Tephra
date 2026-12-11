@@ -785,10 +785,34 @@ pub fn render_github_source_added(result: &Value) -> String {
     } else {
         format!("commit {commit}")
     };
-    let mut out = format!("Registered GitHub source \"{name}\": {repo} @ {branch} ({at})\n");
+    // A whole-account source is on no one branch or commit: it names how
+    // many repos it listed, and which ones it had to skip.
+    let mut out = match result.get("repos").and_then(Value::as_u64) {
+        Some(repos) => format!(
+            "Registered GitHub source \"{name}\": {repos} {}\n",
+            if repos == 1 { "repo" } else { "repos" }
+        ),
+        None => format!("Registered GitHub source \"{name}\": {repo} @ {branch} ({at})\n"),
+    };
     out.push_str(&format!(
         "  {files} files listed, all remote, 0 bytes cached; nothing is written to disk\n"
     ));
+    if let Some(skipped) = result.get("skipped").and_then(Value::as_array) {
+        if !skipped.is_empty() {
+            out.push_str(&format!(
+                "  {} {} skipped (needs_attention):\n",
+                skipped.len(),
+                if skipped.len() == 1 { "repo" } else { "repos" }
+            ));
+            for one in skipped {
+                out.push_str(&format!(
+                    "    {}: {}\n",
+                    printable(str_field(one, "repo")),
+                    printable(str_field(one, "reason"))
+                ));
+            }
+        }
+    }
     if total == 0 {
         out.push_str("  no text files to index\n");
     } else {
@@ -1477,6 +1501,35 @@ pub fn render_cache_flag(result: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_whole_account_add_names_its_repos_and_each_one_it_skipped_with_its_reason() {
+        let reply = json!({
+            "name": "gh", "kind": "github", "repo": "@account", "branch": "", "commit": "",
+            "files": 204, "status": "indexing", "index_done": 0, "index_total": 0,
+            "repos": 205,
+            "skipped": [
+                {"repo": "org/a", "status": "needs_attention", "reason": "GitHub answered 403"},
+                {"repo": "org/b\u{1b}[31m", "status": "needs_attention", "reason": "GitHub answered 404"}
+            ]
+        });
+        let shown = render_github_source_added(&reply);
+        assert_eq!(
+            shown,
+            "Registered GitHub source \"gh\": 205 repos\n  \
+             204 files listed, all remote, 0 bytes cached; nothing is written to disk\n  \
+             2 repos skipped (needs_attention):\n    \
+             org/a: GitHub answered 403\n    \
+             org/b?[31m: GitHub answered 404\n  \
+             no text files to index\n"
+        );
+        // One repo's reply has no `repos` and is unchanged.
+        let one = render_github_source_added(&json!({
+            "name": "g", "repo": "o/r", "branch": "main", "commit": "abcdef0123",
+            "files": 1, "index_total": 1
+        }));
+        assert!(one.starts_with("Registered GitHub source \"g\": o/r @ main (commit abcdef0)\n"));
+    }
 
     #[test]
     fn the_behind_line_names_a_tephra_fix_whenever_one_is_among_the_commits() {

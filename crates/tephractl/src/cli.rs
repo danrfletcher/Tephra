@@ -78,9 +78,10 @@ GITHUB SOURCES:
                           ONE source (paths are <owner>/<repo>/...). --no-orgs leaves out the
                           repos of organisations and the ones you collaborate on; --no-forks
                           leaves out forks. `source list` shows the scope: github (all repos),
-                          github (all repos · forks off · orgs off). This version only checks
-                          the command and then refuses it plainly: nothing is stored and GitHub
-                          is not called.
+                          github (all repos · forks off · orgs off). Every repo is listed on its
+                          default branch; one that GitHub refuses (403 SAML, 404, 451, a tree
+                          too large) is skipped and named, and the add still succeeds. A second
+                          whole-account source for the same login is refused.
                           --branch needs <owner/repo>, and --no-orgs and --no-forks need the
                           repo left out: any other mix is refused before anything is sent.
 

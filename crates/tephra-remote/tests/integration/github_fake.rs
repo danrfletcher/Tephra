@@ -810,3 +810,176 @@ async fn a_streamed_body_that_is_cut_fails_with_body_cut_after_some_pieces() {
         RemoteError::Unreachable(UnreachableCause::BodyCut)
     );
 }
+
+// ---- the account's repos (whole-account sources) ------------------------------
+
+#[tokio::test]
+async fn the_account_list_pages_a_hundred_at_a_time_and_names_every_repo_once() {
+    let env = github_env("ghp_x").await;
+    env.fake.seed_whole_account();
+    let mut names: Vec<String> = Vec::new();
+    let mut pages = 0;
+    let mut page = 1;
+    loop {
+        let got = env.client.list_account_repos(page).await.unwrap();
+        pages += 1;
+        names.extend(got.repos.iter().map(|r| r.full_name.clone()));
+        match got.next_page {
+            Some(next) => {
+                assert_eq!(next, page + 1);
+                assert_eq!(got.repos.len(), 100, "only a full page has a next one");
+                page = next;
+            }
+            None => break,
+        }
+    }
+    // The seeded account holds 209 repos (and the repo `github_env` made,
+    // which the account list names too).
+    assert_eq!(pages, 3);
+    assert_eq!(names.len(), 210, "{names:?}");
+    let mut once = names.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), names.len(), "no repo is named twice");
+    assert_eq!(names, env.fake.account_repo_names());
+}
+
+#[tokio::test]
+async fn an_account_repo_carries_owner_type_fork_archived_and_push() {
+    let env = github_env("ghp_x").await;
+    env.fake.seed_whole_account();
+    let mut all = Vec::new();
+    let mut page = 1;
+    loop {
+        let got = env.client.list_account_repos(page).await.unwrap();
+        all.extend(got.repos);
+        match got.next_page {
+            Some(next) => page = next,
+            None => break,
+        }
+    }
+    let by = |name: &str| all.iter().find(|r| r.full_name == name).unwrap().clone();
+
+    let own = by("danrfletcher/repo-050");
+    assert_eq!(own.owner, "danrfletcher");
+    assert!(!own.owner_is_org && !own.fork && !own.archived && own.can_push && !own.private);
+    assert_eq!(own.default_branch, "main");
+    assert!(own.pushed_at.is_some());
+
+    assert!(by("danrfletcher/repo-003").fork);
+    let archived = by("danrfletcher/archived-old");
+    assert!(archived.archived && !archived.can_push);
+
+    let org = by("northcoders/course-07");
+    assert!(org.owner_is_org);
+    assert_eq!(org.owner, "northcoders");
+    let collaborator = by("friend/shared-notes");
+    assert!(!collaborator.owner_is_org);
+    assert_eq!(collaborator.owner, "friend");
+
+    env.fake.set_can_push("friend/shared-notes", false);
+    env.fake.set_pushed_at("friend/shared-notes", None);
+    let got = env.client.list_account_repos(3).await.unwrap();
+    let again = got
+        .repos
+        .iter()
+        .chain(env.client.list_account_repos(2).await.unwrap().repos.iter())
+        .chain(env.client.list_account_repos(1).await.unwrap().repos.iter())
+        .find(|r| r.full_name == "friend/shared-notes")
+        .cloned()
+        .unwrap();
+    assert!(!again.can_push);
+    assert_eq!(again.pushed_at, None);
+}
+
+#[tokio::test]
+async fn listing_the_account_is_one_get_of_user_repos_and_nothing_else() {
+    let env = github_env("ghp_x").await;
+    env.fake.seed_whole_account();
+    env.fake.request_log().clear();
+    env.client.list_account_repos(1).await.unwrap();
+    let log = env.fake.request_log().all();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0].method, "GET");
+    assert_eq!(log[0].path, "/user/repos");
+    let query = log[0].query.clone().unwrap_or_default();
+    assert!(
+        query.contains("per_page=100") && query.contains("page=1"),
+        "{query}"
+    );
+    for other in [
+        "/orgs/",
+        "/search/",
+        "/starred",
+        "/installation",
+        "/git/blobs/",
+        "/contents/",
+    ] {
+        assert!(env.fake.request_log().matching(other).is_empty(), "{other}");
+    }
+    assert!(env
+        .fake
+        .request_log()
+        .all()
+        .iter()
+        .all(|r| r.method == "GET"));
+}
+
+#[tokio::test]
+async fn a_page_before_the_first_is_refused_before_any_request() {
+    let env = github_env("ghp_x").await;
+    env.fake.request_log().clear();
+    assert!(matches!(
+        env.client.list_account_repos(0).await.unwrap_err(),
+        RemoteError::InvalidInput(_)
+    ));
+    assert_eq!(env.fake.request_log().count(), 0);
+}
+
+#[tokio::test]
+async fn the_account_list_answers_a_rate_limit_like_any_call() {
+    let env = github_env("ghp_x").await;
+    env.fake
+        .rate_limit_for(secs(60), GithubLimit::RetryAfter403);
+    assert!(matches!(
+        env.client.list_account_repos(1).await.unwrap_err(),
+        RemoteError::RateLimited { .. }
+    ));
+}
+
+#[tokio::test]
+async fn the_account_list_answers_a_rejected_token_like_any_call() {
+    let env = github_env("ghp_x").await;
+    env.fake.revoke_token();
+    assert_eq!(
+        env.client.list_account_repos(1).await.unwrap_err(),
+        RemoteError::AuthRejected
+    );
+}
+
+#[tokio::test]
+async fn complete_tree_refuses_a_directory_github_cuts_short_that_full_tree_would_keep_partial() {
+    use tephra_remote::github::{complete_tree, full_tree, TREE_TOO_LARGE};
+    let env = github_env("ghp_x").await;
+    env.fake.set_repo_unlistable("octo/hello", true);
+    let head = env.fake.head_sha("octo/hello", "main");
+
+    // `full_tree` keeps what GitHub gave (never `truncated`, but not whole).
+    let partial = full_tree(&env.client, &env.repo, &head).await.unwrap();
+    assert!(!partial.truncated);
+
+    assert_eq!(
+        complete_tree(&env.client, &env.repo, &head)
+            .await
+            .unwrap_err(),
+        RemoteError::BadResponse(TREE_TOO_LARGE)
+    );
+
+    // A repo that can be completed is the same tree either way.
+    env.fake.set_repo_unlistable("octo/hello", false);
+    env.fake.set_repo_tree_limit("octo/hello", Some(1));
+    let whole = complete_tree(&env.client, &env.repo, &head).await.unwrap();
+    assert!(!whole.truncated);
+    let paths: Vec<&str> = whole.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["README.md", "docs", "docs/setup.md"]);
+}

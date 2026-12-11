@@ -123,6 +123,7 @@ pub(crate) fn list_folder(
     source_name: &str,
     folder: &str,
     recursive: bool,
+    empty_folders: &[String],
 ) -> Result<FolderListing, CacheError> {
     let source = sources::get_by_name(conn, source_name)?
         .ok_or_else(|| CacheError::SourceNotFound(source_name.to_string()))?;
@@ -203,6 +204,30 @@ pub(crate) fn list_folder(
         }
     }
 
+    // Folders the caller knows are there and no unit sits under (a
+    // whole-account source's empty repos): they are folders of this listing
+    // too, with no children.
+    for known in empty_folders {
+        let rest = if folder.is_empty() {
+            Some(known.as_str())
+        } else if known == folder {
+            any = true;
+            None
+        } else {
+            known.strip_prefix(prefix.as_str())
+        };
+        if let Some(rest) = rest {
+            let depth_cap = if recursive {
+                usize::MAX
+            } else {
+                NON_RECURSIVE_DEPTH
+            };
+            if insert_empty_folder(&mut root, rest, depth_cap) {
+                any = true;
+            }
+        }
+    }
+
     if !folder.is_empty() && !any {
         return Ok(empty(FolderState::Missing));
     }
@@ -242,6 +267,22 @@ fn insert_path(root: &mut Node, rest: &str, file: FileRow, depth_cap: usize) -> 
         }
     }
     true
+}
+
+/// Adds the folder `rest` (a path below the listed folder) to the tree with
+/// nothing in it, keeping at most `depth_cap` levels. A node a file already
+/// ends at is left alone. Returns whether the path had a segment.
+fn insert_empty_folder(root: &mut Node, rest: &str, depth_cap: usize) -> bool {
+    let mut node = root;
+    let mut any = false;
+    for (depth, segment) in rest.split('/').filter(|s| !s.is_empty()).enumerate() {
+        if depth >= depth_cap {
+            break;
+        }
+        node = node.children.entry(segment.to_string()).or_default();
+        any = true;
+    }
+    any
 }
 
 struct Builder<'c> {

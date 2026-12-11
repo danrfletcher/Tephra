@@ -95,6 +95,23 @@ pub struct RemoteSourceOptions {
     pub subpath: Option<String>,
 }
 
+/// A `remote_account_repos` row: one repo the last listing of a
+/// whole-account GitHub source saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRepoRow {
+    pub owner: String,
+    pub repo: String,
+    pub default_branch: Option<String>,
+    /// The commit the repo was listed at; `None` for a repo with no commit
+    /// (it is listed as an empty folder).
+    pub head_sha: Option<String>,
+    /// GitHub's own timestamp text.
+    pub pushed_at: Option<String>,
+    pub can_push: bool,
+    pub archived: bool,
+    pub fork: bool,
+}
+
 /// A `remote_sources` row to add.
 #[derive(Debug, Clone, Copy)]
 pub struct NewRemoteSource<'a> {
@@ -254,6 +271,19 @@ impl Cache {
         max_indexed_bytes: u64,
     ) -> Result<i64, CacheError> {
         let tx = self.connection().unchecked_transaction()?;
+        let source_id = self.write_remote_source(new, items, max_indexed_bytes)?;
+        tx.commit()?;
+        Ok(source_id)
+    }
+
+    /// The writes of [`Cache::add_remote_source`], inside the transaction
+    /// the caller has open.
+    fn write_remote_source(
+        &self,
+        new: &NewRemoteSource<'_>,
+        items: &[NewRemoteItem<'_>],
+        max_indexed_bytes: u64,
+    ) -> Result<i64, CacheError> {
         let source_id = self.register_source(
             new.name,
             &remote_root(new.kind, new.name),
@@ -278,8 +308,120 @@ impl Cache {
             params![new.name, new.cursor, new.now],
         )?;
         self.insert_remote_items(new.name, source_id, items, max_indexed_bytes)?;
+        Ok(source_id)
+    }
+
+    /// Adds a whole-account GitHub source with everything its first listing
+    /// found, in one transaction: what [`Cache::add_remote_source`] writes
+    /// (`items` are the files, paths `owner/repo/path`), the
+    /// `remote_source_options` row `options` and one `remote_account_repos`
+    /// row per entry of `repos`. Nothing is left behind if any step fails.
+    /// A name already in `sources` is [`CacheError::DuplicateSource`].
+    pub fn add_whole_github_source(
+        &self,
+        new: &NewRemoteSource<'_>,
+        options: &RemoteSourceOptions,
+        items: &[NewRemoteItem<'_>],
+        repos: &[AccountRepoRow],
+        max_indexed_bytes: u64,
+    ) -> Result<i64, CacheError> {
+        let tx = self.connection().unchecked_transaction()?;
+        let source_id = self.write_remote_source(new, items, max_indexed_bytes)?;
+        self.connection().execute(
+            "INSERT INTO remote_source_options \
+             (source, account, include_orgs, include_forks, include_shared_drives, \
+              include_shared_with_me, subpath) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new.name,
+                options.account,
+                options.include_orgs,
+                options.include_forks,
+                options.include_shared_drives,
+                options.include_shared_with_me,
+                options.subpath
+            ],
+        )?;
+        let mut stmt = self.connection().prepare(
+            "INSERT INTO remote_account_repos \
+             (source, owner, repo, default_branch, head_sha, pushed_at, can_push, archived, fork) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for r in repos {
+            stmt.execute(params![
+                new.name,
+                r.owner,
+                r.repo,
+                r.default_branch,
+                r.head_sha,
+                r.pushed_at,
+                r.can_push,
+                r.archived,
+                r.fork
+            ])?;
+        }
+        drop(stmt);
         tx.commit()?;
         Ok(source_id)
+    }
+
+    /// The name of the whole-account source (`kind`, `target`) already
+    /// stored for `account`, compared without regard to case: the source an
+    /// add for the same account would double (E5). `None` when none is.
+    /// Read-only.
+    pub fn whole_account_source_for(
+        &self,
+        kind: &str,
+        target: &str,
+        account: &str,
+    ) -> Result<Option<String>, CacheError> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT s.name FROM remote_sources s \
+                 JOIN remote_source_options o ON o.source = s.name \
+                 WHERE s.kind = ?1 AND s.target = ?2 AND lower(o.account) = lower(?3) \
+                 ORDER BY s.created_at, s.name LIMIT 1",
+                params![kind, target, account],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The repos the last listing of the whole-account source `name` saw,
+    /// by owner then repo. Read-only.
+    pub fn remote_account_repos(&self, name: &str) -> Result<Vec<AccountRepoRow>, CacheError> {
+        let mut stmt = self.connection().prepare(
+            "SELECT owner, repo, default_branch, head_sha, pushed_at, can_push, archived, fork \
+             FROM remote_account_repos WHERE source = ?1 ORDER BY owner, repo",
+        )?;
+        let rows = stmt
+            .query_map([name], |r| {
+                Ok(AccountRepoRow {
+                    owner: r.get(0)?,
+                    repo: r.get(1)?,
+                    default_branch: r.get(2)?,
+                    head_sha: r.get(3)?,
+                    pushed_at: r.get(4)?,
+                    can_push: r.get::<_, i64>(5)? != 0,
+                    archived: r.get::<_, i64>(6)? != 0,
+                    fork: r.get::<_, i64>(7)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// `owner/repo` of every repo of the whole-account source `name` that
+    /// has no commit: listed as an empty folder. Read-only.
+    pub fn remote_empty_repo_folders(&self, name: &str) -> Result<Vec<String>, CacheError> {
+        let mut stmt = self.connection().prepare(
+            "SELECT owner || '/' || repo FROM remote_account_repos \
+             WHERE source = ?1 AND head_sha IS NULL ORDER BY owner, repo",
+        )?;
+        let rows = stmt
+            .query_map([name], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
     }
 
     /// The first half of adding a source whose feed position must be kept
@@ -423,7 +565,7 @@ impl Cache {
 
     /// The `remote_source_options` row of `name`, if it has one: what a
     /// whole-account GitHub source or a whole-Drive source was added with.
-    /// Read-only; nothing in this crate writes the row.
+    /// Read-only; [`Cache::add_whole_github_source`] writes the row.
     pub fn remote_source_options(
         &self,
         name: &str,

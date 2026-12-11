@@ -10,6 +10,7 @@ pub mod drive_fix;
 pub mod drive_write;
 pub mod evict;
 pub mod fetch;
+pub mod github_account;
 pub mod github_fix;
 pub mod pin;
 pub mod poll;

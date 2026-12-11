@@ -623,7 +623,22 @@ impl Cache {
         folder: &str,
         recursive: bool,
     ) -> Result<crate::FolderListing, CacheError> {
-        crate::listing::list_folder(&self.conn, source_name, folder, recursive)
+        crate::listing::list_folder(&self.conn, source_name, folder, recursive, &[])
+    }
+
+    /// [`Cache::list_folder`] with folders the caller knows are there and
+    /// no unit sits under (`empty_folders`, paths relative to the source
+    /// root, no leading or trailing slash): they are listed as folders with
+    /// nothing in them. A whole-account GitHub source's empty repos are
+    /// such folders ([`Cache::remote_empty_repo_folders`]).
+    pub fn list_folder_with_empty(
+        &self,
+        source_name: &str,
+        folder: &str,
+        recursive: bool,
+        empty_folders: &[String],
+    ) -> Result<crate::FolderListing, CacheError> {
+        crate::listing::list_folder(&self.conn, source_name, folder, recursive, empty_folders)
     }
 
     /// `unit.search` with `scope: "names"` (G8): offers every unit of

@@ -3,10 +3,11 @@
 //!
 //! Part one is table-driven over `reasons::ALL`: the exact strings, no
 //! duplicates, `read_only` and `already_covered` present, and the dropped
-//! word for a taken name absent. Part two takes each of the fourteen reasons the add calls answer today through the real code path (a real daemon in front of the fake
+//! word for a taken name absent. Part two takes each of the fifteen reasons the add calls answer today through the real code path (a real daemon in front of the fake
 //! GitHub and Drive, a real refusal) and checks that the word on the wire is
 //! the constant's string, so a constant cannot drift from the literal the
-//! code returns. `read_only` and `already_covered` have no code path yet.
+//! code returns; `already_covered` is one of them since the whole-account
+//! GitHub add (a second one for one login). `read_only` has no code path yet.
 #![allow(dead_code)]
 
 mod remote_support;
@@ -169,6 +170,17 @@ fn github_rate_limited() -> (&'static str, String) {
     (reasons::RATE_LIMITED, reason)
 }
 
+fn github_already_covered() -> (&'static str, String) {
+    let fake = Fake::start();
+    fake.atlas();
+    let d = Daemon::start(&fake);
+    d.ok("source.add_github", serde_json::json!({"name": "all"}));
+    let reply = d.rpc("source.add_github", serde_json::json!({"name": "again"}));
+    let reason = reason_of(&reply);
+    d.close();
+    (reasons::ALREADY_COVERED, reason)
+}
+
 fn github_forbidden() -> (&'static str, String) {
     let fake = Fake::start();
     fake.atlas();
@@ -260,6 +272,7 @@ fn every_existing_reason_is_the_word_its_real_code_path_answers() {
     seen.push(github_signed_out());
     seen.push(github_rate_limited());
     seen.push(github_forbidden());
+    seen.push(github_already_covered());
     seen.extend(drive_refusals());
     seen.push(drive_signed_out());
     seen.push(drive_name_taken());
@@ -276,7 +289,7 @@ fn every_existing_reason_is_the_word_its_real_code_path_answers() {
     // Every reason that has a code path today was reached.
     let reached: BTreeSet<&str> = seen.iter().map(|(constant, _)| *constant).collect();
     for word in reasons::ALL {
-        if word == reasons::READ_ONLY || word == reasons::ALREADY_COVERED {
+        if word == reasons::READ_ONLY {
             assert!(!reached.contains(word), "{word} has no code path yet");
         } else {
             assert!(

@@ -118,6 +118,10 @@ impl SourceRegistry {
     /// however often this is called. The first poll is one [`POLL_INTERVAL`]
     /// from now, by the hub's clock.
     pub fn spawn_remote_poll(&self, name: &str) {
+        // A whole-account GitHub source has no poller yet.
+        if self.is_whole_account_github(name) {
+            return;
+        }
         let Some(hub) = self.remote.get().cloned() else {
             return;
         };

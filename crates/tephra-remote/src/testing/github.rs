@@ -157,6 +157,23 @@ struct Repo {
     /// A repo with no commit: GitHub answers 409 to the tree and commit
     /// routes, though the repo itself exists.
     empty: bool,
+    /// Shown by the account list as a fork.
+    fork: bool,
+    /// Shown by the account list as archived.
+    archived: bool,
+    /// `permissions.push` in the account list.
+    can_push: bool,
+    /// `pushed_at` in the account list.
+    pushed_at: Option<String>,
+    /// Every route of the repo answers this status (a 403 is the SAML kind,
+    /// a 451 the blocked kind), though the account list still names it.
+    fail: Option<u16>,
+    /// A recursive tree of this repo longer than this is cut and says
+    /// `truncated` (the fake-wide limit applies when this is `None`).
+    tree_limit: Option<usize>,
+    /// Every tree listing of this repo, one level or recursive, is cut and
+    /// says `truncated`: a tree that cannot be completed.
+    unlistable: bool,
 }
 
 struct State_ {
@@ -166,6 +183,14 @@ struct State_ {
     /// A recursive tree longer than this is cut and says `truncated`.
     tree_limit: Option<usize>,
     created: Created,
+    /// Owners the account list shows as organisations (any other owner is a
+    /// user).
+    org_owners: BTreeSet<String>,
+    /// How long a tree read takes before it answers.
+    tree_delay: std::time::Duration,
+    /// Tree reads being answered now, and the most there ever were.
+    trees_in_flight: usize,
+    max_trees_in_flight: usize,
 }
 
 impl Branch {
@@ -323,6 +348,10 @@ impl FakeGithub {
             repos: BTreeMap::new(),
             tree_limit: None,
             created: Created::default(),
+            org_owners: BTreeSet::new(),
+            tree_delay: std::time::Duration::ZERO,
+            trees_in_flight: 0,
+            max_trees_in_flight: 0,
         }));
         let common = Arc::new(Common::new(
             clock,
@@ -334,6 +363,7 @@ impl FakeGithub {
         ));
         let router = Router::new()
             .route("/user", get(user))
+            .route("/user/repos", get(user_repos))
             .route("/repos/{owner}/{repo}", get(repo_info))
             .route("/repos/{owner}/{repo}/git/trees/{*git_ref}", get(tree))
             .route("/repos/{owner}/{repo}/git/blobs/{sha}", get(blob))
@@ -385,8 +415,121 @@ impl FakeGithub {
                 hidden: false,
                 moved_to: None,
                 empty: false,
+                fork: false,
+                archived: false,
+                can_push: true,
+                pushed_at: Some("2026-01-01T00:00:00Z".to_string()),
+                fail: None,
+                tree_limit: None,
+                unlistable: false,
             },
         );
+    }
+
+    fn repo_mut<T>(&self, full_name: &str, f: impl FnOnce(&mut Repo) -> T) -> T {
+        let mut state = self.state();
+        f(state.repos.get_mut(full_name).expect("repo was added"))
+    }
+
+    /// The account list shows the repo as a fork (`fork: true`).
+    pub fn set_fork(&self, full_name: &str, fork: bool) {
+        self.repo_mut(full_name, |r| r.fork = fork);
+    }
+
+    /// The account list shows the repo as archived.
+    pub fn set_archived(&self, full_name: &str, archived: bool) {
+        self.repo_mut(full_name, |r| r.archived = archived);
+    }
+
+    /// `permissions.push` of the repo in the account list.
+    pub fn set_can_push(&self, full_name: &str, can_push: bool) {
+        self.repo_mut(full_name, |r| r.can_push = can_push);
+    }
+
+    /// `pushed_at` of the repo in the account list.
+    pub fn set_pushed_at(&self, full_name: &str, pushed_at: Option<&str>) {
+        self.repo_mut(full_name, |r| r.pushed_at = pushed_at.map(str::to_string));
+    }
+
+    /// The account list shows repos of `owner` as owned by an organisation
+    /// (`owner.type` is `Organization`); every other owner is a `User`.
+    pub fn set_org_owner(&self, owner: &str, is_org: bool) {
+        let mut state = self.state();
+        if is_org {
+            state.org_owners.insert(owner.to_string());
+        } else {
+            state.org_owners.remove(owner);
+        }
+    }
+
+    /// Every route of the repo answers `status` (`None` lifts it) while the
+    /// account list still names it: a 403 is the one an organisation's SAML
+    /// enforcement gives, a 451 the one a blocked repository gives.
+    pub fn fail_repo(&self, full_name: &str, status: Option<u16>) {
+        self.repo_mut(full_name, |r| r.fail = status);
+    }
+
+    /// Cuts every recursive tree of this repo longer than `limit` entries
+    /// (see [`FakeGithub::set_tree_limit`], which is for every repo).
+    pub fn set_repo_tree_limit(&self, full_name: &str, limit: Option<usize>) {
+        self.repo_mut(full_name, |r| r.tree_limit = limit);
+    }
+
+    /// Every tree listing of the repo, one directory or the whole, is cut
+    /// short and says `truncated`: a tree that can never be completed.
+    pub fn set_repo_unlistable(&self, full_name: &str, unlistable: bool) {
+        self.repo_mut(full_name, |r| r.unlistable = unlistable);
+    }
+
+    /// How long every tree read takes to answer (for a test of how many are
+    /// in flight at once).
+    pub fn set_tree_delay(&self, delay: std::time::Duration) {
+        self.state().tree_delay = delay;
+    }
+
+    /// The most tree reads that were being answered at one moment.
+    pub fn max_trees_in_flight(&self) -> usize {
+        self.state().max_trees_in_flight
+    }
+
+    /// The repos the account list names, in the order it names them.
+    pub fn account_repo_names(&self) -> Vec<String> {
+        let state = self.state();
+        listed_names(&state)
+    }
+
+    /// An account like Dan's: signed in as `danrfletcher`, 209 repos
+    /// reachable. Owned: 160 (20 forks, one archived `archived-old`, one
+    /// empty `empty-repo`), organisation `northcoders` 30, organisation
+    /// `nueral-dev` 18, and one collaborator repo `friend/shared-notes`
+    /// (a user's, not an organisation's). Each repo has a `README.md`
+    /// (the empty one has nothing).
+    pub fn seed_whole_account(&self) {
+        self.set_login("danrfletcher");
+        self.set_org_owner("northcoders", true);
+        self.set_org_owner("nueral-dev", true);
+        let add = |full: &str| {
+            self.add_repo(full, "main");
+            self.put_file(full, "main", "README.md", format!("# {full}\n").as_bytes());
+        };
+        for i in 0..158 {
+            add(&format!("danrfletcher/repo-{i:03}"));
+        }
+        add("danrfletcher/archived-old");
+        self.set_archived("danrfletcher/archived-old", true);
+        self.set_can_push("danrfletcher/archived-old", false);
+        self.add_repo("danrfletcher/empty-repo", "main");
+        self.set_empty("danrfletcher/empty-repo", true);
+        for i in 0..30 {
+            add(&format!("northcoders/course-{i:02}"));
+        }
+        for i in 0..18 {
+            add(&format!("nueral-dev/service-{i:02}"));
+        }
+        add("friend/shared-notes");
+        for i in 0..20 {
+            self.set_fork(&format!("danrfletcher/repo-{i:03}"), true);
+        }
     }
 
     /// Makes the repo one with no commit at all: the tree and commit
@@ -685,7 +828,23 @@ fn with_repo<T>(
     if r.hidden {
         return Err(not_found());
     }
+    if let Some(status) = r.fail {
+        return Err(Box::new(repo_failure(status)));
+    }
     f(r)
+}
+
+/// What a repo scripted to fail answers.
+fn repo_failure(status: u16) -> Response {
+    let message = match status {
+        403 => {
+            "Resource protected by organization SAML enforcement. You must grant your \
+                Personal Access token access to this organization."
+        }
+        451 => "Repository access blocked",
+        _ => return error_body(status),
+    };
+    json_response(status, &json!({ "message": message }))
 }
 
 fn resolve<'a>(repo: &'a Repo, git_ref: &str) -> Option<&'a Branch> {
@@ -714,6 +873,69 @@ async fn user(State(shared): State<Shared>, headers: HeaderMap) -> Response {
         .clone();
     let body = json!({ "login": login, "id": 1 }).to_string().into_bytes();
     etagged(&headers, "application/json", body)
+}
+
+/// The names the account list shows, in order: every repo the token can
+/// see (a hidden one is not named), by full name.
+fn listed_names(state: &State_) -> Vec<String> {
+    state
+        .repos
+        .iter()
+        .filter(|(_, r)| !r.hidden)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// `GET /user/repos`: the repos the token's user can reach, `per_page` (at
+/// most 100, 30 when not given) to a `page`.
+async fn user_repos(
+    State(shared): State<Shared>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let per_page = query
+        .get("per_page")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(30)
+        .clamp(1, 100);
+    let page = query
+        .get("page")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    let body: Vec<serde_json::Value> = listed_names(&state)
+        .into_iter()
+        .skip((page - 1) * per_page)
+        .take(per_page)
+        .map(|full| {
+            let r = &state.repos[&full];
+            let (owner, name) = full.split_once('/').unwrap_or((&full, ""));
+            let kind = if state.org_owners.contains(owner) {
+                "Organization"
+            } else {
+                "User"
+            };
+            json!({
+                "id": r.id,
+                "name": name,
+                "full_name": full,
+                "owner": { "login": owner, "type": kind },
+                "private": false,
+                "fork": r.fork,
+                "archived": r.archived,
+                "default_branch": r.default_branch,
+                "pushed_at": r.pushed_at,
+                "permissions": { "admin": false, "push": r.can_push, "pull": true },
+            })
+        })
+        .collect();
+    drop(state);
+    etagged(
+        &headers,
+        "application/json",
+        serde_json::Value::Array(body).to_string().into_bytes(),
+    )
 }
 
 async fn repo_info(
@@ -764,13 +986,18 @@ async fn tree(
     Query(query): Query<BTreeMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let limit = shared
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .tree_limit;
+    let (global_limit, delay) = {
+        let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.trees_in_flight += 1;
+        state.max_trees_in_flight = state.max_trees_in_flight.max(state.trees_in_flight);
+        (state.tree_limit, state.tree_delay)
+    };
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let recursive = query.contains_key("recursive");
-    unwrap(with_repo(&shared, &owner, &repo, |r| {
+    let answer = unwrap(with_repo(&shared, &owner, &repo, |r| {
+        let limit = r.tree_limit.or(global_limit);
         if r.empty {
             return Err(Box::new(json_response(
                 409,
@@ -811,6 +1038,10 @@ async fn tree(
                 truncated = true;
             }
         }
+        if r.unlistable && entries.len() > 1 {
+            entries.truncate(1);
+            truncated = true;
+        }
         let sha = if dir.is_empty() {
             branch.tree_sha()
         } else {
@@ -822,7 +1053,13 @@ async fn tree(
             "application/json",
             body.to_string().into_bytes(),
         ))
-    }))
+    }));
+    shared
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trees_in_flight -= 1;
+    answer
 }
 
 async fn blob(
