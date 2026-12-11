@@ -216,13 +216,22 @@ fn hits_sql(candidates: &str) -> String {
     )
 }
 
+/// The three candidate statements below each drop the rows of a source
+/// being deleted ([`crate::Cache::tombstone_source`]) with a `NOT EXISTS`
+/// *before* their `LIMIT ?4`: filtering after it would let thousands of
+/// rows of a removed source take every slot and leave the live hits out.
+///
 /// The candidates of a query long enough for the trigram index: the
 /// first `?4` rows FTS5 matches `?1`, scored by `bm25` (`rank`).
 const ALL_BLOCKS_CANDIDATES_SQL: &str = "\
     SELECT block_fts.rank AS score, block_fts.rowid, block_fts.unit_id, block_fts.kind, \
            block_fts.line, block_fts.block_id, block_fts.label, block_fts.place, \
            block_fts.place_n, block_fts.idx \
-    FROM block_fts WHERE block_fts MATCH ?1 LIMIT ?4";
+    FROM block_fts WHERE block_fts MATCH ?1 \
+      AND NOT EXISTS (SELECT 1 FROM units tu \
+                      JOIN deleting_sources td ON td.source_id = tu.source_id \
+                      WHERE tu.id = block_fts.unit_id) \
+    LIMIT ?4";
 
 /// The first `?4` rows whose text has `?1` (a `LIKE` pattern) in it, all
 /// with the same score.
@@ -230,7 +239,11 @@ const LIKE_CANDIDATES_SQL: &str = "\
     SELECT 0 AS score, block_fts.rowid, block_fts.unit_id, block_fts.kind, \
            block_fts.line, block_fts.block_id, block_fts.label, block_fts.place, \
            block_fts.place_n, block_fts.idx \
-    FROM block_fts WHERE block_fts.text LIKE ?1 ESCAPE '\\' LIMIT ?4";
+    FROM block_fts WHERE block_fts.text LIKE ?1 ESCAPE '\\' \
+      AND NOT EXISTS (SELECT 1 FROM units tu \
+                      JOIN deleting_sources td ON td.source_id = tu.source_id \
+                      WHERE tu.id = block_fts.unit_id) \
+    LIMIT ?4";
 
 /// The rows whose symbol or heading name is `?2` (lower case), the
 /// first `?4` of them: those rank before every other match.
@@ -238,7 +251,12 @@ const EXACT_NAME_CANDIDATES_SQL: &str = "\
     SELECT 0 AS score, block_fts.rowid, block_fts.unit_id, block_fts.kind, \
            block_fts.line, block_fts.block_id, block_fts.label, block_fts.place, \
            block_fts.place_n, block_fts.idx \
-    FROM (SELECT fts_rowid FROM block_names WHERE name_lower = ?2 LIMIT ?4) n \
+    FROM (SELECT fts_rowid FROM block_names \
+          WHERE name_lower = ?2 \
+            AND NOT EXISTS (SELECT 1 FROM units tu \
+                            JOIN deleting_sources td ON td.source_id = tu.source_id \
+                            WHERE tu.id = (block_names.fts_rowid >> 24)) \
+          LIMIT ?4) n \
     JOIN block_fts ON block_fts.rowid = n.fts_rowid";
 
 /// `^^` search: the best `limit` rows of every source (offline ones

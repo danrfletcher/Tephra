@@ -11,8 +11,9 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::schema::{self, KindInferrer};
 use crate::sources::{self, SourceRow, SourceStatus};
 use crate::units::{
-    self, BlockOccurrence, BlockRow, HeadingRow, IdBlockText, LinkRow, NewBlock, NewHeading,
-    NewLink, NewSymbol, NewTag, NewUnit, SymbolRow, TagRow, UnitRow, UnitWithSourceStatus,
+    self, effective_batch_size, BlockOccurrence, BlockRow, HeadingRow, IdBlockText, LinkRow,
+    NewBlock, NewHeading, NewLink, NewSymbol, NewTag, NewUnit, SymbolRow, TagRow, UnitRow,
+    UnitWithSourceStatus,
 };
 use crate::{CacheError, CURRENT_SCHEMA_VERSION};
 
@@ -266,14 +267,21 @@ impl Cache {
         }
     }
 
+    /// The source named `name`; `None` if there is none, or if it was
+    /// removed with [`Cache::tombstone_source`] (its name is free again).
     pub fn get_source(&self, name: &str) -> Result<Option<SourceRow>, CacheError> {
         sources::get_by_name(&self.conn, name)
     }
 
+    /// Every registered source, in registration order. A source removed
+    /// with [`Cache::tombstone_source`] is gone from this list at once,
+    /// whether or not its rows have been deleted yet.
     pub fn list_sources(&self) -> Result<Vec<SourceRow>, CacheError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, path, status, last_scanned_at FROM sources ORDER BY id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.name, s.path, s.status, s.last_scanned_at FROM sources s \
+                 WHERE NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id) \
+                 ORDER BY s.id",
+        )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -374,7 +382,9 @@ impl Cache {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.name, s.path, s.status, s.last_scanned_at \
              FROM sources s JOIN scan_state c ON c.source_id = s.id \
-             WHERE c.finished_at IS NULL ORDER BY s.id",
+             WHERE c.finished_at IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id) \
+             ORDER BY s.id",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -570,6 +580,203 @@ impl Cache {
                 .execute("DELETE FROM sources WHERE id = ?1", [row.id])?;
         }
         Ok(())
+    }
+
+    // ---- logical removal and bounded batches ---------------------------
+
+    /// Runs `f` as one write transaction (`BEGIN IMMEDIATE`, so the write
+    /// lock is taken up front rather than failing on an upgrade) and
+    /// commits it; an error rolls everything `f` wrote back. If this
+    /// connection is already inside a transaction, `f` simply joins it and
+    /// the caller's transaction decides.
+    fn in_write_tx<T>(&self, f: impl FnOnce() -> Result<T, CacheError>) -> Result<T, CacheError> {
+        if !self.conn.is_autocommit() {
+            return f();
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let out = f()?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Removes the named source logically, at once, in one short
+    /// transaction, and returns its id; `None` if there is no such source
+    /// (or it is already removed). Its `units` and their `links`, `tags`,
+    /// `blocks`, `headings`, `symbols` and index rows are NOT deleted here:
+    /// that is [`Cache::delete_source_batch`] and
+    /// [`Cache::finalize_tombstoned_source`], which the caller runs in
+    /// bounded batches afterwards (and resumes from
+    /// [`Cache::list_tombstoned_sources`] after a restart).
+    ///
+    /// The transaction:
+    /// - records the id in `deleting_sources` (a source is a tombstone
+    ///   exactly when its id is there; `sources.status` is untouched, so
+    ///   its CHECK and every existing cache file stay valid);
+    /// - renames the row to the sentinel `__tephra_tombstone__<id>`, which
+    ///   frees `UNIQUE(name)`: a new source of the old name can be
+    ///   registered the next instant;
+    /// - deletes its `scan_state` row and its `promoted_roots` rows (as
+    ///   parent or as promoted child, as [`Cache::delete_source`] does).
+    ///
+    /// From then on every reader skips the source: [`Cache::list_sources`],
+    /// [`Cache::get_source`], [`Cache::sources_with_unfinished_scan`],
+    /// [`Cache::list_folder`], [`Cache::units_with_status_for_source`],
+    /// [`Cache::units_by_hash`], [`Cache::units_by_identity`],
+    /// [`Cache::search_names`], [`Cache::search_all_blocks`] and the graph
+    /// built from them. The remote tables are not touched.
+    pub fn tombstone_source(&self, name: &str) -> Result<Option<i64>, CacheError> {
+        self.in_write_tx(|| {
+            let Some(row) = self.get_source(name)? else {
+                return Ok(None);
+            };
+            self.conn.execute(
+                "INSERT INTO deleting_sources (source_id, deleted_at) \
+                 VALUES (?1, CAST(strftime('%s','now') AS INTEGER))",
+                [row.id],
+            )?;
+            self.conn.execute(
+                "UPDATE sources SET name = ?1 || id WHERE id = ?2",
+                rusqlite::params![sources::TOMBSTONE_NAME_PREFIX, row.id],
+            )?;
+            self.conn
+                .execute("DELETE FROM scan_state WHERE source_id = ?1", [row.id])?;
+            self.conn.execute(
+                "DELETE FROM promoted_roots WHERE source = ?1 OR parent = ?1",
+                [name],
+            )?;
+            Ok(Some(row.id))
+        })
+    }
+
+    /// Deletes up to `limit` of a tombstoned source's `units` rows, with
+    /// everything that hangs off them (`links` it authored, `tags`,
+    /// `blocks`, `headings`, `symbols`, `block_fts` and `block_names`), in
+    /// ONE transaction, and returns how many units it deleted. A link of
+    /// another source that pointed at one of them keeps its row and has its
+    /// `to_unit_id` set to NULL first, so the foreign keys hold. Call it
+    /// until it returns `0`, then [`Cache::finalize_tombstoned_source`].
+    ///
+    /// `Ok(0)`, and nothing written, for `limit == 0`, for a source with no
+    /// units left, for an id already finalized or never present, and for a
+    /// source that is NOT a tombstone: this never deletes the rows of a
+    /// live source, whatever id it is given. [`crate::DEFAULT_BATCH_SIZE`]
+    /// is the limit to use when there is no reason to choose another.
+    pub fn delete_source_batch(&self, source_id: i64, limit: usize) -> Result<usize, CacheError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        self.in_write_tx(|| units::delete_source_batch(&self.conn, source_id, limit))
+    }
+
+    /// Ends the removal of a tombstoned source once its units are gone:
+    /// deletes its `deleting_sources` and `sources` rows (and any
+    /// `scan_state` row a late scan wrote) in one transaction and returns
+    /// `true`. Returns `false`, writing nothing, when units remain (keep
+    /// calling [`Cache::delete_source_batch`]), when the source is not a
+    /// tombstone, or when it is already finalized.
+    pub fn finalize_tombstoned_source(&self, source_id: i64) -> Result<bool, CacheError> {
+        self.in_write_tx(|| {
+            if !units::is_tombstoned(&self.conn, source_id)? {
+                return Ok(false);
+            }
+            let has_units: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM units WHERE source_id = ?1)",
+                [source_id],
+                |r| r.get(0),
+            )?;
+            if has_units {
+                return Ok(false);
+            }
+            self.conn
+                .execute("DELETE FROM scan_state WHERE source_id = ?1", [source_id])?;
+            self.conn.execute(
+                "DELETE FROM deleting_sources WHERE source_id = ?1",
+                [source_id],
+            )?;
+            self.conn
+                .execute("DELETE FROM sources WHERE id = ?1", [source_id])?;
+            Ok(true)
+        })
+    }
+
+    /// The ids of the tombstoned sources still waiting to be deleted, oldest
+    /// tombstone first (ties by id): what a start resumes the batched
+    /// deletion of after a restart interrupted it. Works on a
+    /// [`Cache::open_read_only`] connection.
+    pub fn list_tombstoned_sources(&self) -> Result<Vec<i64>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT source_id FROM deleting_sources ORDER BY deleted_at, source_id")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<i64>, _>>()?;
+        Ok(ids)
+    }
+
+    /// Calls `write` for every item of `items`, committing after every
+    /// `chunk_size` items (`0` means [`crate::DEFAULT_BATCH_SIZE`]; more than
+    /// [`crate::MAX_BATCH_SIZE`] is cut to it) rather than holding one write
+    /// transaction across the lot, so a scan of a very large source never
+    /// keeps the writer for its whole length. Returns how many items were
+    /// written.
+    ///
+    /// `write` runs inside the chunk's transaction and may use any
+    /// [`Cache`] writer (the unit and its `links`, `tags`, `blocks`, ...
+    /// of one file belong in the same call). If it fails, the failing
+    /// chunk is rolled back and the error returned; chunks committed
+    /// before it stay. Inside a transaction the caller opened, the chunks
+    /// join that transaction and nothing is committed here.
+    pub fn write_in_chunks<T>(
+        &self,
+        items: impl IntoIterator<Item = T>,
+        chunk_size: usize,
+        mut write: impl FnMut(&Cache, T) -> Result<(), CacheError>,
+    ) -> Result<usize, CacheError> {
+        let size = effective_batch_size(chunk_size);
+        let mut items = items.into_iter();
+        let mut written = 0;
+        loop {
+            let chunk: Vec<T> = items.by_ref().take(size).collect();
+            if chunk.is_empty() {
+                return Ok(written);
+            }
+            let n = chunk.len();
+            self.in_write_tx(|| {
+                for item in chunk {
+                    write(self, item)?;
+                }
+                Ok(())
+            })?;
+            written += n;
+        }
+    }
+
+    /// Writes `new` as `units` rows in chunks of `chunk_size` (see
+    /// [`Cache::write_in_chunks`]) and returns each row's id, in order. A
+    /// file that already has a row at `(source_id, rel_path)` is
+    /// overwritten, not inserted next to it: the old row is deleted with
+    /// everything that hangs off it (as a rescan does) and the new one
+    /// inserted, so no stale `links` or index rows survive and a rescan
+    /// racing a live edit cannot trip `UNIQUE(source_id, rel_path)`. The
+    /// caller writes the rows' children afterwards, or uses
+    /// [`Cache::write_in_chunks`] to write a unit and its children in one
+    /// chunk. A unit of a tombstoned source is refused with
+    /// [`CacheError::SourceNotFound`] (and its chunk rolled back): the
+    /// source is being deleted, a scan of it must stop.
+    pub fn upsert_units_chunked(
+        &self,
+        new: &[NewUnit<'_>],
+        chunk_size: usize,
+    ) -> Result<Vec<i64>, CacheError> {
+        let mut ids = Vec::with_capacity(new.len());
+        self.write_in_chunks(new, chunk_size, |cache, unit| {
+            ids.push(units::upsert_unit(&cache.conn, unit)?);
+            Ok(())
+        })?;
+        Ok(ids)
     }
 
     /// Deletes a remote source: [`Cache::delete_source`], and every row of

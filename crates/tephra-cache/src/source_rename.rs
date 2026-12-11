@@ -49,7 +49,8 @@ impl Cache {
         let tx = self.connection().unchecked_transaction()?;
         let source_id: i64 = tx
             .query_row(
-                "SELECT id FROM sources WHERE name = ?1",
+                "SELECT id FROM sources s WHERE s.name = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id)",
                 [new.old_name],
                 |r| r.get(0),
             )
@@ -60,7 +61,8 @@ impl Cache {
                 e => CacheError::from(e),
             })?;
         let taken: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sources WHERE id <> ?1 AND lower(name) = lower(?2))",
+            "SELECT EXISTS (SELECT 1 FROM sources s WHERE s.id <> ?1 AND lower(s.name) = lower(?2) \
+             AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id))",
             params![source_id, new.new_name],
             |r| r.get(0),
         )?;

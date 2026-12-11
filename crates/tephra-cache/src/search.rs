@@ -33,7 +33,9 @@ use crate::CacheError;
 /// since SQLite does not promise `AND` short-circuits and `json_type` on
 /// malformed JSON is an error); the heading is the file's first by line,
 /// found through `idx_headings_unit_id`. Neither is read for a unit that
-/// is not `prose`. Exposed so a test can check its query plan.
+/// is not `prose`. A source being deleted
+/// ([`crate::Cache::tombstone_source`]) is never offered. Exposed so a test
+/// can check its query plan.
 pub const NAME_SEARCH_SQL: &str = "\
     SELECT s.name, s.status, u.rel_path, u.kind, \
            CASE WHEN u.kind = 'prose' \
@@ -46,7 +48,8 @@ pub const NAME_SEARCH_SQL: &str = "\
                 THEN (SELECT h.text FROM headings h WHERE h.unit_id = u.id \
                       ORDER BY h.line, h.id LIMIT 1) \
            END \
-    FROM units u JOIN sources s ON s.id = u.source_id";
+    FROM units u JOIN sources s ON s.id = u.source_id \
+    WHERE NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id)";
 
 /// One unit offered to the scoring closure.
 #[derive(Debug, Clone, Copy)]
