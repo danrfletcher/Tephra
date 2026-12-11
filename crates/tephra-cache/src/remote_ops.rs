@@ -411,6 +411,49 @@ impl Cache {
         Ok(rows)
     }
 
+    /// Writes the `remote_account_repos` row of one repo of the whole-account
+    /// source `name`: a new row, or the new values of the row `owner`/`repo`
+    /// has. The caller's transaction decides when it becomes visible: a
+    /// repo's head sha moves in the transaction that applies its files.
+    pub fn upsert_account_repo(&self, name: &str, r: &AccountRepoRow) -> Result<(), CacheError> {
+        self.connection().execute(
+            "INSERT INTO remote_account_repos \
+             (source, owner, repo, default_branch, head_sha, pushed_at, can_push, archived, fork) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(source, owner, repo) DO UPDATE SET \
+                default_branch = excluded.default_branch, head_sha = excluded.head_sha, \
+                pushed_at = excluded.pushed_at, can_push = excluded.can_push, \
+                archived = excluded.archived, fork = excluded.fork",
+            params![
+                name,
+                r.owner,
+                r.repo,
+                r.default_branch,
+                r.head_sha,
+                r.pushed_at,
+                r.can_push,
+                r.archived,
+                r.fork
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes the `remote_account_repos` row `owner`/`repo` of the source
+    /// `name`. Its items and units are the caller's to remove.
+    pub fn delete_account_repo(
+        &self,
+        name: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<(), CacheError> {
+        self.connection().execute(
+            "DELETE FROM remote_account_repos WHERE source = ?1 AND owner = ?2 AND repo = ?3",
+            params![name, owner, repo],
+        )?;
+        Ok(())
+    }
+
     /// `owner/repo` of every repo of the whole-account source `name` that
     /// has no commit: listed as an empty folder. Read-only.
     pub fn remote_empty_repo_folders(&self, name: &str) -> Result<Vec<String>, CacheError> {

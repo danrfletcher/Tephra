@@ -32,6 +32,7 @@
 //! The index, links and `unit.list` rows are untouched by all of them; the
 //! next good poll returns the source to `active` with no re-index.
 
+mod account;
 mod drive;
 
 use std::collections::{HashMap, HashSet};
@@ -118,10 +119,6 @@ impl SourceRegistry {
     /// however often this is called. The first poll is one [`POLL_INTERVAL`]
     /// from now, by the hub's clock.
     pub fn spawn_remote_poll(&self, name: &str) {
-        // A whole-account GitHub source has no poller yet.
-        if self.is_whole_account_github(name) {
-            return;
-        }
         let Some(hub) = self.remote.get().cloned() else {
             return;
         };
@@ -170,6 +167,7 @@ impl SourceRegistry {
             events_tx: self.events_tx.clone(),
             hub,
             folders: std::sync::Mutex::new(None),
+            account: account::Memory::default(),
         };
         self.runtime.spawn(job.run());
     }
@@ -283,6 +281,9 @@ struct PollJob {
     /// A Drive source's folders as the last listing saw them (see
     /// `drive.rs`); unused by a GitHub source.
     folders: drive::FolderMap,
+    /// What a whole-account GitHub source's poller remembers between polls
+    /// (see `account.rs`); unused by any other source.
+    account: account::Memory,
 }
 
 /// What a tree changed, against the items the index has.
@@ -476,6 +477,11 @@ impl PollJob {
         if source.kind == crate::remote_github::DRIVE_KIND {
             return self.poll_drive(&source, &state).await;
         }
+        if source.kind == crate::remote_github::GITHUB_KIND
+            && source.target == crate::remote_github::WHOLE_ACCOUNT_TARGET
+        {
+            return self.poll_account(&source, &state).await;
+        }
         let Ok(repo) = RepoRef::parse(&source.target) else {
             return Step::Next(None);
         };
@@ -560,7 +566,8 @@ impl PollJob {
         let plan = {
             let items = items.clone();
             let root = clone_root.clone();
-            self.db(move |c, n| build_plan(c, n, &items, &root)).await
+            self.db(move |c, n| build_plan(c, n, "", &items, &root))
+                .await
         };
         let plan = match plan {
             Ok(plan) => plan,
@@ -572,29 +579,10 @@ impl PollJob {
 
         // Read the text of every added or changed file. Nothing is written
         // yet: a failure here (or a shutdown) leaves the index as it was.
-        let mut staged: Vec<(usize, Vec<u8>)> = Vec::new();
-        let mut staged_bytes = 0u64;
-        let mut left_unread = false;
-        for &i in plan.added.iter().chain(plan.changed.iter()) {
-            let item = &items[i];
-            if !tephra_cache::is_text_item_kind(item.kind)
-                || item.size.is_some_and(|s| s as u64 > MAX_INDEXED_BYTES)
-            {
-                continue;
-            }
-            let size = item.size.unwrap_or(0) as u64;
-            if staged_bytes + size > STAGE_CAP_BYTES {
-                left_unread = true;
-                continue;
-            }
-            match self.hub.adapter.get_blob(repo, &item.sha).await {
-                Ok(bytes) => {
-                    staged_bytes += bytes.len() as u64;
-                    staged.push((i, bytes));
-                }
-                Err(e) => return self.fail(source, repo, &branch, e, Phase::Later).await,
-            }
-        }
+        let (staged, left_unread) = match self.stage_blobs(repo, &items, &plan).await {
+            Ok(done) => done,
+            Err(e) => return self.fail(source, repo, &branch, e, Phase::Later).await,
+        };
 
         // The one transaction.
         let now = now_secs(&*self.hub.clock);
@@ -621,19 +609,7 @@ impl PollJob {
         // before it is deleted.
         // A git clone is Dan's working tree: a file gone from GitHub leaves
         // it when the clone fast-forwards, never by this delete.
-        let removals = plan.clone();
-        let root = clone_root.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if clone_sync::is_git_clone(&root) {
-                return;
-            }
-            for r in &removals.removed {
-                if let (false, Some(copy), Some(sha)) = (r.keep, &r.copy, &r.sha) {
-                    remove_unmodified_copy(&root, copy, sha);
-                }
-            }
-        })
-        .await;
+        self.drop_copies(&plan, &clone_root).await;
 
         tracing::info!(
             source = %self.name,
@@ -666,6 +642,55 @@ impl PollJob {
             .await;
         }
         Step::Next(None)
+    }
+
+    /// Reads the text of every added or changed file of a plan, up to the
+    /// poll's byte budget. The flag is `true` when some were left unread for
+    /// the first index's reader. Nothing is written.
+    async fn stage_blobs(
+        &self,
+        repo: &RepoRef,
+        items: &[TreeItem],
+        plan: &Plan,
+    ) -> Result<(Vec<(usize, Vec<u8>)>, bool), RemoteError> {
+        let mut staged: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut staged_bytes = 0u64;
+        let mut left_unread = false;
+        for &i in plan.added.iter().chain(plan.changed.iter()) {
+            let item = &items[i];
+            if !tephra_cache::is_text_item_kind(item.kind)
+                || item.size.is_some_and(|s| s as u64 > MAX_INDEXED_BYTES)
+            {
+                continue;
+            }
+            let size = item.size.unwrap_or(0) as u64;
+            if staged_bytes + size > STAGE_CAP_BYTES {
+                left_unread = true;
+                continue;
+            }
+            let bytes = self.hub.adapter.get_blob(repo, &item.sha).await?;
+            staged_bytes += bytes.len() as u64;
+            staged.push((i, bytes));
+        }
+        Ok((staged, left_unread))
+    }
+
+    /// Removes the cached copy of each removed file nobody edited. A git
+    /// clone is left alone (its own pass moves it).
+    async fn drop_copies(&self, plan: &Arc<Plan>, clone_root: &Path) {
+        let removals = plan.clone();
+        let root = clone_root.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            if clone_sync::is_git_clone(&root) {
+                return;
+            }
+            for r in &removals.removed {
+                if let (false, Some(copy), Some(sha)) = (r.keep, &r.copy, &r.sha) {
+                    remove_unmodified_copy(&root, copy, sha);
+                }
+            }
+        })
+        .await;
     }
 
     /// The newest fix log entry before this sync fixes its renames.
@@ -782,24 +807,40 @@ impl PollJob {
                 format!("a poll did not finish ({other}); trying again"),
             ),
         };
-        let unchanged =
-            source.status == status && source.status_reason.as_deref() == Some(reason.as_str());
-        if !unchanged {
-            let why = reason.clone();
-            let wrote = self
-                .db(move |c, n| c.set_remote_status(n, status, Some(&why), None))
-                .await;
-            match wrote {
-                Ok(()) => {
-                    tracing::warn!(source = %self.name, status, "remote source is not being kept current");
-                    self.announce();
-                }
-                Err(e) => {
-                    tracing::warn!(source = %self.name, error = %e, "could not record a failed poll")
-                }
-            }
+        if self.write_status(source, status, reason).await {
+            self.announce();
         }
         Step::Next(retry_at)
+    }
+
+    /// Writes a failure's status and reason unless the source already shows
+    /// exactly them. `true` when the row changed (the clients are news for
+    /// it); the caller announces, so a poll that also changed files says it
+    /// once.
+    async fn write_status(
+        &self,
+        source: &RemoteSourceRow,
+        status: &'static str,
+        reason: String,
+    ) -> bool {
+        let unchanged =
+            source.status == status && source.status_reason.as_deref() == Some(reason.as_str());
+        if unchanged {
+            return false;
+        }
+        let wrote = self
+            .db(move |c, n| c.set_remote_status(n, status, Some(&reason), None))
+            .await;
+        match wrote {
+            Ok(()) => {
+                tracing::warn!(source = %self.name, status, "remote source is not being kept current");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(source = %self.name, error = %e, "could not record a failed poll");
+                false
+            }
+        }
     }
 }
 
@@ -851,15 +892,22 @@ fn run_renames(
     fixer.finish_batch();
 }
 
-/// What the tree changed against the items. A removed file's cached copy is
-/// looked at here, so the commit knows which items to keep.
+/// What the tree changed against the items under `prefix` (every item for a
+/// one-repo source, `owner/repo/` for one repo of a whole-account source). A
+/// removed file's cached copy is looked at here, so the commit knows which
+/// items to keep.
 fn build_plan(
     cache: &Cache,
     name: &str,
+    prefix: &str,
     items: &[TreeItem],
     clone_root: &Path,
 ) -> Result<Plan, CacheError> {
-    let rows = cache.remote_items(name)?;
+    let rows: Vec<RemoteItemRow> = cache
+        .remote_items(name)?
+        .into_iter()
+        .filter(|r| r.path.starts_with(prefix))
+        .collect();
     let existing: HashMap<&str, &RemoteItemRow> =
         rows.iter().map(|r| (r.path.as_str(), r)).collect();
     let present: HashSet<&str> = items.iter().map(|i| i.path.as_str()).collect();
@@ -921,8 +969,36 @@ fn commit_poll(
         return Ok(false);
     };
     let tx = cache.connection().unchecked_transaction()?;
+    apply_plan(cache, name, source.id, items, plan, staged)?;
+    cache.set_remote_poll_state(name, &head.sha, head.etag.as_deref(), now)?;
+    // A status the clone's pass wrote stays (see `settle`).
+    match cache
+        .remote_source(name)?
+        .filter(|r| r.status_reason.as_deref().is_some_and(is_clone_reason))
+    {
+        Some(kept) => {
+            cache.set_remote_status(name, &kept.status, kept.status_reason.as_deref(), Some(now))?
+        }
+        None => cache.set_remote_status(name, STATUS_ACTIVE, None, Some(now))?,
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The rows of a plan and its staged files: removed items (kept ones marked,
+/// the others deleted with their units), then added and changed ones. Opens
+/// no transaction: the caller's is the one. Shared by a one-repo poll and
+/// each repo of a whole-account poll.
+fn apply_plan(
+    cache: &Cache,
+    name: &str,
+    source_id: i64,
+    items: &[TreeItem],
+    plan: &Plan,
+    staged: &[(usize, Vec<u8>)],
+) -> Result<(), CacheError> {
     for r in &plan.removed {
-        if let Some(unit) = cache.get_unit_by_rel_path(source.id, &r.path)? {
+        if let Some(unit) = cache.get_unit_by_rel_path(source_id, &r.path)? {
             cache.delete_unit(unit.id)?;
         }
         if r.keep {
@@ -938,30 +1014,18 @@ fn commit_poll(
         cache.upsert_remote_item(name, &new)?;
         match read.get(&i) {
             Some(bytes) if is_lfs_pointer(bytes) => {
-                cache.replace_remote_unit_listing(source.id, &new, MAX_INDEXED_BYTES)?;
+                cache.replace_remote_unit_listing(source_id, &new, MAX_INDEXED_BYTES)?;
                 cache.set_remote_item_reason(name, &item.path, Some(REASON_LFS_POINTER))?;
             }
             Some(bytes) => {
-                crate::scan::write_remote_unit(cache, source.id, &item.path, bytes)
+                crate::scan::write_remote_unit(cache, source_id, &item.path, bytes)
                     .map(|_| ())
                     .map_err(crate::scan::cache_error_of)?;
             }
-            None => cache.replace_remote_unit_listing(source.id, &new, MAX_INDEXED_BYTES)?,
+            None => cache.replace_remote_unit_listing(source_id, &new, MAX_INDEXED_BYTES)?,
         }
     }
-    cache.set_remote_poll_state(name, &head.sha, head.etag.as_deref(), now)?;
-    // A status the clone's pass wrote stays (see `settle`).
-    match cache
-        .remote_source(name)?
-        .filter(|r| r.status_reason.as_deref().is_some_and(is_clone_reason))
-    {
-        Some(kept) => {
-            cache.set_remote_status(name, &kept.status, kept.status_reason.as_deref(), Some(now))?
-        }
-        None => cache.set_remote_status(name, STATUS_ACTIVE, None, Some(now))?,
-    }
-    tx.commit()?;
-    Ok(true)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

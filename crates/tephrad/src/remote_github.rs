@@ -821,18 +821,6 @@ impl SourceRegistry {
         self.runtime.spawn(job.run());
     }
 
-    /// Whether `name` is a whole-account GitHub source (its target is
-    /// [`WHOLE_ACCOUNT_TARGET`]): one the one-repo indexer and poller must
-    /// not be started for.
-    pub(crate) fn is_whole_account_github(&self, name: &str) -> bool {
-        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache
-            .remote_source(name)
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.kind == GITHUB_KIND && s.target == WHOLE_ACCOUNT_TARGET)
-    }
-
     /// Start-up for the remote sources: makes again the rows a schema
     /// rebuild dropped (from `remote_items`, with no remote call), then
     /// indexes again from scratch every source whose first index was cut
@@ -865,8 +853,8 @@ impl SourceRegistry {
             }
         };
         for row in rows {
-            // A whole-account GitHub source has no poller to start (later
-            // work). Its rows are made again from its items when a rebuild
+            // A whole-account GitHub source is kept current by its own poller
+            // (`remote::poll::account`). Its rows are made again from its items when a rebuild
             // dropped them, and a first index that did not finish goes on:
             // the account indexer reads again, from scratch, every repo
             // whose pass did not finish and sends no request for a repo
@@ -892,6 +880,8 @@ impl SourceRegistry {
                     tracing::info!(source = %row.name, "the first index did not finish; each repo it did not finish is read again from scratch");
                     self.spawn_remote_index(&row.name);
                 }
+                // Kept current from the account list (`remote::poll::account`).
+                self.spawn_remote_poll(&row.name);
                 continue;
             }
             // A Drive source cut off while its folder was listed has its
@@ -1065,6 +1055,12 @@ pub(crate) struct IndexJob {
     gate: Arc<WriterGate>,
     events_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
     pub(crate) hub: Arc<RemoteHub>,
+    /// The job runs inside a poll of a whole-account source: the poll tells
+    /// the clients once, so the job says nothing, and a rate limit ends the
+    /// pass (the poll shows it and waits) instead of being waited out here.
+    from_poll: bool,
+    /// When a pass of a poll was stopped by a rate limit: the time it lifts.
+    limited_until: Arc<std::sync::Mutex<Option<SystemTime>>>,
 }
 
 /// The job's one cache connection and what it needs to use it, cheap to
@@ -1144,7 +1140,31 @@ impl IndexJob {
             gate,
             events_tx,
             hub,
+            from_poll: false,
+            limited_until: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// The job as a poll of a whole-account source runs it for the repos
+    /// the poll found: silent, and stopped (not waiting) by a rate limit.
+    /// The poll keeps [`IndexJob::limit_cell`] to learn when it lifts.
+    pub(crate) fn for_poll(mut self) -> Self {
+        self.from_poll = true;
+        self
+    }
+
+    /// Where a rate limit that stopped the pass is noted (see
+    /// [`IndexJob::for_poll`]); read it after `run` has consumed the job.
+    pub(crate) fn limit_cell(&self) -> Arc<std::sync::Mutex<Option<SystemTime>>> {
+        self.limited_until.clone()
+    }
+
+    pub(crate) fn note_limit(&self, until: SystemTime) {
+        *self.limited_until.lock().unwrap_or_else(|p| p.into_inner()) = Some(until);
+    }
+
+    pub(crate) fn is_from_poll(&self) -> bool {
+        self.from_poll
     }
 
     /// Runs the whole first index, unless another job is reading this
@@ -1209,6 +1229,9 @@ impl IndexJob {
     }
 
     pub(crate) fn announce(&self) {
+        if self.from_poll {
+            return;
+        }
         let _ = self.events_tx.send(DaemonEvent::SourceChanged {
             source: self.name.clone(),
             paths: Vec::new(),

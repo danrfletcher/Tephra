@@ -611,6 +611,45 @@ impl FakeGithub {
         }
     }
 
+    /// Makes the repo's `pushed_at` later than any it has had, as a push to
+    /// it does on GitHub (`put_file` changes the files, not this stamp).
+    /// Returns the new stamp.
+    pub fn bump_pushed_at(&self, full_name: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TICKS: AtomicU64 = AtomicU64::new(1);
+        let n = TICKS.fetch_add(1, Ordering::SeqCst);
+        let stamp = format!(
+            "2026-06-{:02}T{:02}:{:02}:{:02}Z",
+            1 + (n / 86_400) % 28,
+            (n / 3600) % 24,
+            (n / 60) % 60,
+            n % 60
+        );
+        self.set_pushed_at(full_name, Some(&stamp));
+        stamp
+    }
+
+    /// An account that needs paging: signed in as `danrfletcher`, 250 repos
+    /// of three owners, `danrfletcher` 130, the organisation `northcoders`
+    /// 70 and the organisation `nueral-dev` 50. Each repo has a
+    /// `README.md`. Three pages of 100 at the largest page size.
+    pub fn seed_paging_account(&self) {
+        self.set_login("danrfletcher");
+        self.set_org_owner("northcoders", true);
+        self.set_org_owner("nueral-dev", true);
+        for (owner, count) in [
+            ("danrfletcher", 130),
+            ("northcoders", 70),
+            ("nueral-dev", 50),
+        ] {
+            for i in 0..count {
+                let full = format!("{owner}/repo-{i:03}");
+                self.add_repo(&full, "main");
+                self.put_file(&full, "main", "README.md", format!("# {full}\n").as_bytes());
+            }
+        }
+    }
+
     /// Makes the repo one with no commit at all: the tree and commit
     /// routes answer 409 ("Git Repository is empty."), as GitHub does.
     pub fn set_empty(&self, full_name: &str, empty: bool) {
@@ -1061,7 +1100,17 @@ async fn user_repos(
         .unwrap_or(1)
         .max(1);
     let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-    let body: Vec<serde_json::Value> = listed_names(&state)
+    let mut names = listed_names(&state);
+    // `sort=pushed`: the latest push first, as GitHub orders it (a repo
+    // never pushed to comes last), ties by name.
+    if query.get("sort").map(String::as_str) == Some("pushed") {
+        names.sort_by(|a, b| {
+            let (pa, pb) = (&state.repos[a].pushed_at, &state.repos[b].pushed_at);
+            pb.cmp(pa).then_with(|| a.cmp(b))
+        });
+    }
+    let total = names.len();
+    let body: Vec<serde_json::Value> = names
         .into_iter()
         .skip((page - 1) * per_page)
         .take(per_page)
@@ -1088,11 +1137,36 @@ async fn user_repos(
         })
         .collect();
     drop(state);
-    etagged(
+    let response = etagged(
         &headers,
         "application/json",
         serde_json::Value::Array(body).to_string().into_bytes(),
-    )
+    );
+    // GitHub names the other pages in a `Link` header, and sends none when
+    // the whole list fits on one page.
+    let last = total.div_ceil(per_page).max(1);
+    if last == 1 {
+        return response;
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let at =
+        |p: usize| format!("http://{host}/user/repos?per_page={per_page}&page={p}&sort=pushed");
+    let mut links = Vec::new();
+    if page < last {
+        links.push(format!("<{}>; rel=\"next\"", at(page + 1)));
+        links.push(format!("<{}>; rel=\"last\"", at(last)));
+    }
+    if page > 1 {
+        links.push(format!("<{}>; rel=\"first\"", at(1)));
+        links.push(format!("<{}>; rel=\"prev\"", at(page - 1)));
+    }
+    if links.is_empty() {
+        return response;
+    }
+    with_header(response, "link", &links.join(", "))
 }
 
 async fn repo_info(

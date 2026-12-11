@@ -983,3 +983,164 @@ async fn complete_tree_refuses_a_directory_github_cuts_short_that_full_tree_woul
     let paths: Vec<&str> = whole.entries.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(paths, ["README.md", "docs", "docs/setup.md"]);
 }
+
+// ---- PR-5: the conditional read of page 1, Link paging, per-repo answers -------
+
+#[tokio::test]
+async fn the_conditional_account_read_is_a_304_until_the_list_changes() {
+    let env = github_env("ghp_x").await;
+    env.fake.seed_paging_account();
+
+    let first = env.client.poll_account_list(None).await.unwrap();
+    let Conditional::Modified(head) = first else {
+        panic!("a read with no ETag is a full answer");
+    };
+    assert_eq!(head.page.repos.len(), 100);
+    assert_eq!(head.page.next_page, Some(2));
+    let etag = head.etag.clone().expect("the fake sends an ETag");
+
+    // Same list, same ETag: a 304 that carries nothing.
+    env.fake.request_log().clear();
+    let again = env.client.poll_account_list(Some(&etag)).await.unwrap();
+    assert_eq!(again, Conditional::NotModified);
+    let sent = env.fake.request_log().all();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].method, "GET");
+    assert_eq!(sent[0].path, "/user/repos");
+    assert_eq!(sent[0].header("if-none-match"), Some(etag.as_str()));
+    let query = sent[0].query.clone().unwrap_or_default();
+    for part in ["per_page=100", "page=1", "sort=pushed"] {
+        assert!(query.contains(part), "{query}");
+    }
+
+    // A push moves the repo to the front and changes the ETag.
+    let stamp = env.fake.bump_pushed_at("nueral-dev/repo-049");
+    let Conditional::Modified(after) = env.client.poll_account_list(Some(&etag)).await.unwrap()
+    else {
+        panic!("a push changes page 1's answer");
+    };
+    assert_eq!(after.page.repos[0].full_name, "nueral-dev/repo-049");
+    assert_eq!(
+        after.page.repos[0].pushed_at.as_deref(),
+        Some(stamp.as_str())
+    );
+    assert_ne!(after.etag.as_deref(), Some(etag.as_str()));
+
+    // A flag change on a repo of page 1 is a new answer too.
+    let new_etag = after.etag.unwrap();
+    env.fake.set_archived("nueral-dev/repo-049", true);
+    let Conditional::Modified(flagged) =
+        env.client.poll_account_list(Some(&new_etag)).await.unwrap()
+    else {
+        panic!("a flag change is a new answer");
+    };
+    assert!(flagged.page.repos[0].archived);
+
+    // A foreign ETag is a full answer.
+    assert!(matches!(
+        env.client
+            .poll_account_list(Some("\"nope\""))
+            .await
+            .unwrap(),
+        Conditional::Modified(_)
+    ));
+}
+
+#[tokio::test]
+async fn the_conditional_account_read_answers_limits_and_a_rejected_token() {
+    let env = github_env("ghp_x").await;
+    env.fake
+        .rate_limit_for(secs(60), GithubLimit::RetryAfter429);
+    assert!(matches!(
+        env.client.poll_account_list(None).await.unwrap_err(),
+        RemoteError::RateLimited { .. }
+    ));
+    env.fake.clear_rate_limit();
+    env.clock.advance(secs(120));
+    env.fake.revoke_token();
+    assert_eq!(
+        env.client.poll_account_list(None).await.unwrap_err(),
+        RemoteError::AuthRejected
+    );
+}
+
+#[tokio::test]
+async fn the_account_list_follows_link_headers_over_250_repos_newest_push_first() {
+    let env = github_env("ghp_x").await;
+    env.fake.seed_paging_account();
+    env.fake.request_log().clear();
+
+    let mut names = Vec::new();
+    let mut stamps = Vec::new();
+    let mut page = 1;
+    let mut pages = 0;
+    loop {
+        let got = env.client.list_account_repos(page).await.unwrap();
+        pages += 1;
+        for r in &got.repos {
+            names.push(r.full_name.clone());
+            stamps.push(r.pushed_at.clone());
+        }
+        match got.next_page {
+            Some(next) => {
+                assert_eq!(next, page + 1);
+                assert_eq!(got.repos.len(), 100);
+                page = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    // 250 seeded repos and the one `github_env` made.
+    assert_eq!(names.len(), 251, "{}", names.len());
+    let mut once = names.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), 251, "no repo twice, none lost");
+    for owner in ["danrfletcher/", "northcoders/", "nueral-dev/"] {
+        assert!(names.iter().any(|n| n.starts_with(owner)), "{owner}");
+    }
+    assert!(
+        stamps.windows(2).all(|w| w[0] >= w[1]),
+        "latest push first (sort=pushed)"
+    );
+    let log = env.fake.request_log().matching("/user/repos");
+    assert_eq!(log.len(), 3);
+    assert!(log.iter().all(|r| r.method == "GET"));
+
+    // An account that fits one page has no `Link` and no next page.
+    let small = github_env("ghp_x").await;
+    let only = small.client.list_account_repos(1).await.unwrap();
+    assert_eq!(only.next_page, None);
+}
+
+#[tokio::test]
+async fn a_repo_the_list_names_but_cannot_be_read_answers_403_404_451_by_kind() {
+    let env = github_env("ghp_x").await;
+    for (status, want) in [
+        (403, RemoteError::PermissionDenied),
+        (404, RemoteError::NotFound),
+        (451, RemoteError::Unexpected { status: 451 }),
+    ] {
+        env.fake.fail_repo("octo/hello", Some(status));
+        // The account list still names it.
+        let page = env.client.list_account_repos(1).await.unwrap();
+        assert!(page.repos.iter().any(|r| r.full_name == "octo/hello"));
+        // Every read of the repo is refused the same way.
+        assert_eq!(
+            env.client.list_tree(&env.repo, "main").await.unwrap_err(),
+            want,
+            "{status}"
+        );
+        assert_eq!(
+            env.client
+                .poll_ref(&env.repo, "main", None)
+                .await
+                .unwrap_err(),
+            want,
+            "{status}"
+        );
+    }
+    env.fake.fail_repo("octo/hello", None);
+    env.client.list_tree(&env.repo, "main").await.unwrap();
+}

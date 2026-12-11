@@ -122,6 +122,8 @@ enum Stop {
     Auth,
     Offline(String),
     Shutdown,
+    /// A pass a poll runs met a rate limit: the poll shows it and waits.
+    RateLimited,
 }
 
 impl IndexJob {
@@ -129,8 +131,11 @@ impl IndexJob {
     /// module text.
     pub(crate) async fn index_account(&self, source: &RemoteSourceRow) -> Result<PassEnd, String> {
         // A run after a stop starts on a source that says `offline` or
-        // `auth_required`: its first good read puts `indexing` back.
-        if source.status == STATUS_OFFLINE || source.status == STATUS_AUTH_REQUIRED {
+        // `auth_required`: its first good read puts `indexing` back. A job
+        // a poll runs leaves the status to the poll.
+        if !self.is_from_poll()
+            && (source.status == STATUS_OFFLINE || source.status == STATUS_AUTH_REQUIRED)
+        {
             self.reason_set
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -148,7 +153,7 @@ impl IndexJob {
                     let prefix = format!("{full}/");
                     self.db(move |c, n| fail_repo(c, n, &prefix, &why)).await?;
                 }
-                RepoEnd::Stop(Stop::Shutdown) => return Ok(PassEnd::Stopped),
+                RepoEnd::Stop(Stop::Shutdown | Stop::RateLimited) => return Ok(PassEnd::Stopped),
                 RepoEnd::Stop(Stop::Auth) => {
                     self.stop_with(
                         source,
@@ -164,6 +169,10 @@ impl IndexJob {
                 }
             }
             self.announce();
+        }
+        // A pass a poll runs is part of the poll: the poll sets the status.
+        if self.is_from_poll() {
+            return Ok(PassEnd::Done);
         }
         let now = now_secs(&*self.hub.clock);
         self.db(move |c, n| {
@@ -268,6 +277,10 @@ impl IndexJob {
                     return Ok(body);
                 }
                 Err(RemoteError::RateLimited { retry_at }) => {
+                    if self.is_from_poll() {
+                        self.note_limit(retry_at);
+                        return Err(RepoEnd::Stop(Stop::RateLimited));
+                    }
                     if let Err(ReadStop::Shutdown) = self.wait_out(retry_at).await {
                         return Err(RepoEnd::Stop(Stop::Shutdown));
                     }

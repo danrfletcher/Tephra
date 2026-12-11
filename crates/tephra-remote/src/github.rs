@@ -136,6 +136,13 @@ pub struct AccountReposPage {
     pub next_page: Option<u32>,
 }
 
+/// Page 1 of the account list with the ETag GitHub gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountListHead {
+    pub page: AccountReposPage,
+    pub etag: Option<String>,
+}
+
 /// What a tree entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeEntryKind {
@@ -212,6 +219,17 @@ pub trait GithubAdapter: Send + Sync {
     /// organisation, collaborator and fork. The only call that is not about
     /// one named repo. A GET of `/user/repos` and nothing else.
     fn list_account_repos(&self, page: u32) -> BoxFut<'_, RemoteResult<AccountReposPage>>;
+
+    /// Page 1 of the account list, conditional on `etag` (the one of an
+    /// earlier read): `NotModified` when GitHub answers 304, else the page
+    /// and its new ETag. The same GET of `/user/repos` as
+    /// [`GithubAdapter::list_account_repos`], newest push first, plus an
+    /// `If-None-Match` header. What a poll of a whole-account source asks
+    /// every minute.
+    fn poll_account_list<'a>(
+        &'a self,
+        etag: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<Conditional<AccountListHead>>>;
 
     /// The bytes of the blob with this sha.
     fn get_blob<'a>(&'a self, repo: &'a RepoRef, sha: &'a str)
@@ -455,6 +473,77 @@ struct PermissionsWire {
     push: bool,
 }
 
+/// The request for one page of the account list. Always a GET of
+/// `/user/repos`, newest push first, with the ETag of an earlier read when
+/// one is given.
+fn account_list_request(page: u32, etag: Option<&str>) -> Request {
+    Request {
+        path: "/user/repos".to_string(),
+        query: vec![
+            ("per_page", ACCOUNT_REPOS_PER_PAGE.to_string()),
+            ("page", page.to_string()),
+            ("sort", "pushed".to_string()),
+        ],
+        accept: Some(JSON),
+        if_none_match: etag.map(str::to_string),
+    }
+}
+
+/// One page of the account list, from the reply to the read of `page`.
+fn account_page(
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+    page: u32,
+) -> RemoteResult<AccountReposPage> {
+    let wire: Vec<AccountRepoWire> =
+        serde_json::from_slice(body).map_err(|_| RemoteError::BadResponse("repository list"))?;
+    // GitHub names the next page in the `Link` header. A reply without one
+    // is a single page, or a server that does not page: then a full page
+    // means there may be one more.
+    let next_page = match headers.get(reqwest::header::LINK) {
+        Some(link) => link.to_str().ok().and_then(next_page_of_link),
+        None => (wire.len() as u32 >= ACCOUNT_REPOS_PER_PAGE).then_some(page + 1),
+    };
+    let repos = wire
+        .into_iter()
+        .map(|w| AccountRepo {
+            full_name: w.full_name,
+            owner: w.owner.login,
+            owner_is_org: w.owner.kind == "Organization",
+            default_branch: w.default_branch,
+            fork: w.fork,
+            archived: w.archived,
+            private: w.private,
+            can_push: w.permissions.is_some_and(|p| p.push),
+            pushed_at: w.pushed_at,
+        })
+        .collect();
+    Ok(AccountReposPage { repos, next_page })
+}
+
+/// The `page` number of the `rel="next"` entry of a `Link` header. Only the
+/// number is taken: the URL itself is never followed, so a header cannot
+/// send a request (and the token) anywhere.
+pub(crate) fn next_page_of_link(link: &str) -> Option<u32> {
+    link.split(',')
+        .map(str::trim)
+        .filter(|part| {
+            part.split(';')
+                .skip(1)
+                .any(|p| p.trim().replace(' ', "") == "rel=\"next\"")
+        })
+        .find_map(|part| {
+            let url = part.split(';').next()?.trim();
+            let url = url.strip_prefix('<')?.strip_suffix('>')?;
+            let query = url.split_once('?')?.1;
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("page="))
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| *n >= 1)
+        })
+}
+
 pub(crate) fn is_hex_sha(s: &str) -> bool {
     (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -595,38 +684,27 @@ impl GithubAdapter for GithubClient {
             if page == 0 {
                 return Err(RemoteError::InvalidInput("page"));
             }
-            let reply = self
-                .core
-                .get(Request {
-                    path: "/user/repos".to_string(),
-                    query: vec![
-                        ("per_page", ACCOUNT_REPOS_PER_PAGE.to_string()),
-                        ("page", page.to_string()),
-                        ("sort", "pushed".to_string()),
-                    ],
-                    accept: Some(JSON),
-                    ..Request::default()
-                })
-                .await?;
-            let wire: Vec<AccountRepoWire> = serde_json::from_slice(&reply.body)
-                .map_err(|_| RemoteError::BadResponse("repository list"))?;
-            // A short page is the last one.
-            let next_page = (wire.len() as u32 >= ACCOUNT_REPOS_PER_PAGE).then_some(page + 1);
-            let repos = wire
-                .into_iter()
-                .map(|w| AccountRepo {
-                    full_name: w.full_name,
-                    owner: w.owner.login,
-                    owner_is_org: w.owner.kind == "Organization",
-                    default_branch: w.default_branch,
-                    fork: w.fork,
-                    archived: w.archived,
-                    private: w.private,
-                    can_push: w.permissions.is_some_and(|p| p.push),
-                    pushed_at: w.pushed_at,
-                })
-                .collect();
-            Ok(AccountReposPage { repos, next_page })
+            let reply = self.core.get(account_list_request(page, None)).await?;
+            account_page(&reply.headers, &reply.body, page)
+        })
+    }
+
+    fn poll_account_list<'a>(
+        &'a self,
+        etag: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<Conditional<AccountListHead>>> {
+        Box::pin(async move {
+            let reply = self.core.get(account_list_request(1, etag)).await?;
+            if reply.status == 304 {
+                return Ok(Conditional::NotModified);
+            }
+            let page = account_page(&reply.headers, &reply.body, 1)?;
+            let etag = reply
+                .headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Ok(Conditional::Modified(AccountListHead { page, etag }))
         })
     }
 

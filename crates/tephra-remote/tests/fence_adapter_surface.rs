@@ -140,6 +140,11 @@ fn f2_f3_neither_trait_can_write_delete_move_rename_or_rewrite_history() {
             "list_account_repos",
             "list_tree",
             "list_tree_level",
+            // PR-5: page 1 of the account list with the stored ETag, so the
+            // poller of a whole-account source can ask "has anything moved?"
+            // with one GET. It shares `account_list_request` with
+            // `list_account_repos`, so it reaches the same one route.
+            "poll_account_list",
             "poll_ref",
             "stream_blob",
             // PR-4: the one tarball of a repo at a commit sha the listing
@@ -922,6 +927,35 @@ async fn f12_listing_a_tree_or_a_folder_reaches_no_blob_media_or_export_route() 
         assert!(
             !target.contains("alt=media") && !target.contains("/export"),
             "listing reached a media or export route: {target}"
+        );
+    }
+}
+
+#[test]
+fn pr5_the_conditional_account_read_is_one_get_of_the_one_list_route() {
+    // The whole file: `source()` stops at the small unit-test module that
+    // sits in the middle of `src/github.rs`, and the list calls follow it.
+    let prod = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/github.rs"))
+        .expect("read src/github.rs");
+    // The route is spelled once, in the one request builder both list calls
+    // use; the two calls reach it only through that builder.
+    assert_eq!(prod.matches("\"/user/repos\"").count(), 1);
+    assert_eq!(prod.matches("account_list_request(").count(), 3);
+    assert!(
+        prod.contains("fn poll_account_list"),
+        "the fence reads the real method"
+    );
+    // The builder makes a GET (the transport's only verb) with a plain
+    // query: no write word and no other route comes with it.
+    let builder = prod
+        .split("fn account_list_request")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("the builder");
+    for banned in ["post", "put", "patch", "delete", "/orgs/", "/search/"] {
+        assert!(
+            !builder.to_lowercase().contains(banned),
+            "the builder holds `{banned}`"
         );
     }
 }

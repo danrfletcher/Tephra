@@ -40,7 +40,8 @@
 //!    ([`SourceRegistry::spawn_remote_index`]) starts for it once it is
 //!    stored: one tarball per repo ([`super::account_index`]), after which
 //!    it is `active`. The poller ([`SourceRegistry::spawn_remote_poll`])
-//!    does not start for it (it belongs to later work).
+//!    starts too and keeps it current from the account list
+//!    ([`super::poll`], `poll/account.rs`).
 //!
 //! The add itself reads no file's bytes: no blob, no `contents` route, no
 //! tarball (F1). Its one account-level call is a GET of `/user/repos`.
@@ -205,9 +206,10 @@ impl SourceRegistry {
         );
 
         // The clients are told once it is stored, then its repos are read in
-        // the background, one tarball each. No poller starts for it.
+        // the background, one tarball each, and the poller keeps it current.
         self.announce_sources_changed(vec![SourceChange::new(SourceChangeKind::Added, name)]);
         self.spawn_remote_index(name);
+        self.spawn_remote_poll(name);
         let progress = {
             let cache = self.cache.lock().unwrap();
             cache.remote_index_progress(name, MAX_INDEXED_BYTES)?
