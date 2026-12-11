@@ -574,7 +574,12 @@ impl<'a> Run<'a> {
     ) -> Result<Decision, BlockIdError> {
         let unit = self.unit;
         let drive = &*self.hub.drive;
-        let head = drive.get_file(file_id).await.map_err(drive_failure)?;
+        let head = crate::remote::drive_write::head_for_write(drive, file_id)
+            .await
+            .map_err(drive_failure)?;
+        if let Some(why) = crate::remote::drive_write::view_only_refusal(&head) {
+            return Err(refused(why));
+        }
         if head.trashed {
             return Err(refused(format!("{unit} is in the Drive trash")));
         }
@@ -677,7 +682,12 @@ impl<'a> Run<'a> {
     ) -> Result<DriveOutcome, BlockIdError> {
         let unit = self.unit;
         let drive = &*self.hub.drive;
-        let head = drive.get_file(file_id).await.map_err(drive_failure)?;
+        let head = crate::remote::drive_write::head_for_write(drive, file_id)
+            .await
+            .map_err(drive_failure)?;
+        if let Some(why) = crate::remote::drive_write::view_only_refusal(&head) {
+            return Err(refused(why));
+        }
         if head.trashed {
             return Err(refused(format!("{unit} is in the Drive trash")));
         }
@@ -702,7 +712,9 @@ impl<'a> Run<'a> {
 
         // The check right before the bytes go (E3): Drive's head is still
         // the revision the text was read at.
-        let before_send = drive.get_file(file_id).await.map_err(drive_failure)?;
+        let before_send = crate::remote::drive_write::head_for_write(drive, file_id)
+            .await
+            .map_err(drive_failure)?;
         if before_send.trashed || before_send.revision() != Some(recorded) {
             return Err(refused(STALE));
         }

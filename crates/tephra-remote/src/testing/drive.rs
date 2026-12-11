@@ -97,6 +97,8 @@ struct Entry {
     /// Pretend the file has this size whatever its bytes are (a file past
     /// the index cap, without holding 20 MB in memory).
     claimed_size: Option<u64>,
+    /// The account may only view the file (`capabilities.canEdit` false).
+    view_only: bool,
     /// A native Doc's structure (`FakeDrive::add_google_doc`): what the Docs
     /// routes read and write, and what `content` (its Markdown export) is
     /// rendered from.
@@ -124,6 +126,7 @@ impl Entry {
             "createdTime": self.created,
             "trashed": self.trashed,
             "version": self.revision.to_string(),
+            "capabilities": { "canEdit": !self.view_only },
         });
         if let Some(drive) = &self.drive_id {
             v["driveId"] = json!(drive);
@@ -466,6 +469,7 @@ impl FakeDrive {
                 trashed: false,
                 drive_id,
                 claimed_size: None,
+                view_only: false,
                 doc: None,
             },
         );
@@ -648,9 +652,97 @@ impl FakeDrive {
                 trashed: false,
                 drive_id: Some(id.to_string()),
                 claimed_size: None,
+                view_only: false,
                 doc: None,
             },
         );
+    }
+
+    /// A Shared Drive the user has just become a member of: its created
+    /// time is the fake's CLOCK now, not the next counter value, so a test
+    /// on a fake clock puts it before or after a re-list by moving the clock.
+    pub fn add_shared_drive_now(&self, id: &str, name: &str) {
+        self.add_shared_drive(id, name);
+        let now = self
+            .common
+            .clock
+            .now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.set_shared_drive_created(id, &rfc3339(now));
+        let mut state = self.state();
+        state.files.get_mut(id).expect("just added").created = rfc3339(now);
+    }
+
+    /// The user leaves a Shared Drive (or loses it): the drive and every
+    /// file in it are gone for them, and the feed says each was removed, as
+    /// Drive does when access is lost.
+    pub fn remove_shared_drive(&self, id: &str) {
+        let mut state = self.state();
+        state.shared_drives.retain(|d| d.id != id);
+        let gone: Vec<String> = state
+            .files
+            .values()
+            .filter(|e| e.drive_id.as_deref() == Some(id))
+            .map(|e| e.id.clone())
+            .collect();
+        for file in gone {
+            state.files.remove(&file);
+            state.shared_with_me.retain(|f| *f != file);
+            state.record(&file, true);
+        }
+    }
+
+    /// The share of a file or folder is revoked: it leaves the "shared with
+    /// me" list, it and everything below it are gone for the user, and the
+    /// feed says each was removed (a lost right of access is a `removed`
+    /// change).
+    pub fn revoke_share(&self, id: &str) {
+        let mut state = self.state();
+        state.shared_with_me.retain(|f| f != id);
+        let mut gone = vec![id.to_string()];
+        let mut at = 0;
+        while at < gone.len() {
+            let parent = gone[at].clone();
+            let below: Vec<String> = state
+                .files
+                .values()
+                .filter(|e| e.parents.contains(&parent) && !gone.contains(&e.id))
+                .map(|e| e.id.clone())
+                .collect();
+            gone.extend(below);
+            at += 1;
+        }
+        for file in gone {
+            if state.files.remove(&file).is_some() {
+                state.record(&file, true);
+            }
+        }
+    }
+
+    /// A file with several parents from the start: it lists under each, the
+    /// first parent is its own.
+    pub fn add_file_with_parents(
+        &self,
+        id: &str,
+        name: &str,
+        mime: &str,
+        parents: &[&str],
+        bytes: &[u8],
+    ) {
+        let first = parents.first().copied();
+        self.add_file(id, name, mime, first, bytes);
+        for parent in parents.iter().skip(1) {
+            self.add_parent(id, parent);
+        }
+    }
+
+    /// The account may only view the file: `capabilities.canEdit` is false
+    /// on every read of it, and an upload to it is refused with a 403.
+    pub fn set_view_only(&self, id: &str, view_only: bool) {
+        let mut state = self.state();
+        state.files.get_mut(id).expect("file was added").view_only = view_only;
+        state.record(id, false);
     }
 
     /// Sets the created time (RFC 3339) of a Shared Drive, to order drives
@@ -815,6 +907,28 @@ impl FakeDrive {
 }
 
 /// A created time that rises with `n` (a fixed day, `n` seconds in).
+/// `secs` since the epoch as RFC 3339 (UTC), as Drive writes `createdTime`.
+fn rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rest = secs % 86_400;
+    // Civil date from a day count (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+        rest / 3600,
+        (rest / 60) % 60,
+        rest % 60
+    )
+}
+
 fn created_time(n: u64) -> String {
     format!(
         "2026-01-01T{:02}:{:02}:{:02}.000Z",
@@ -1106,6 +1220,13 @@ async fn upload(
         let Some(e) = state.files.get_mut(&id) else {
             return not_found();
         };
+        if e.view_only {
+            return google_error(
+                403,
+                "insufficientFilePermissions",
+                "The user does not have sufficient permissions for this file.",
+            );
+        }
         if e.native() || e.mime == FOLDER_MIME {
             return google_error(
                 403,

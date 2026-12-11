@@ -11,15 +11,44 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use tephra_cache::{Cache, RemoteFetchRow, RemoteSourceRow};
-use tephra_remote::drive::UploadBody;
+use tephra_remote::drive::{DriveAdapter, DriveFile, UploadBody};
 use tephra_remote::github::GitBlobHasher;
 use tephra_remote::RemoteError;
 
 use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
 use crate::remote::fetch::Layout;
+use crate::remote::reasons::READ_ONLY;
 use crate::remote::safe_path;
 use crate::remote::upload::digest_file;
 use crate::remote_github::RemoteHub;
+
+/// The head of a file about to be written: the plain read, and when Drive
+/// says it is not found, the same read for a file of a Shared Drive or one
+/// shared with the account (a whole-Drive source holds both). A file of My
+/// Drive costs the one request, as before.
+pub(crate) async fn head_for_write(
+    drive: &dyn DriveAdapter,
+    file_id: &str,
+) -> Result<DriveFile, RemoteError> {
+    match drive.get_file(file_id).await {
+        Err(RemoteError::NotFound) => drive.get_file_anywhere(file_id).await,
+        other => other,
+    }
+}
+
+/// The refusal text of a write to a file Drive says the account may only
+/// view, or `None` when the write may go on. It starts with `read_only`, so
+/// the RPC layer gives it as `data.reason` (see `rpc::dispatch`). Asked of
+/// the head read just before a write, so no byte is sent to a file nobody
+/// may change: the one request that precedes it is the read that says so.
+/// Browse, search, fetch and pin never ask.
+pub(crate) fn view_only_refusal(file: &DriveFile) -> Option<String> {
+    file.is_view_only().then(|| {
+        format!(
+            "{READ_ONLY}: this account may only view this file in Google Drive, so Tephra cannot write to it: nothing was written"
+        )
+    })
+}
 
 /// What the new text of a file leaves on its item row.
 #[derive(Clone, Copy)]

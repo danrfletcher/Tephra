@@ -291,14 +291,25 @@ fn the_start_token_is_asked_for_first_and_for_every_drive() {
 #[test]
 fn a_whole_listing_reads_no_content_writes_nothing_and_is_read_only() {
     let rig = DriveDaemon::start(world);
+    // The listing is judged on its own: the background index (PR-8) is held
+    // before its first read, so nothing but the listing has been asked.
+    rig.drive.hold_content_after(0);
     add_all(&rig, "gdrive");
     let log = targets(&rig);
     assert!(log.iter().all(|t| t.starts_with("GET ")), "{log:?}");
-    assert!(log.iter().all(|t| !t.contains("alt=media")), "{log:?}");
-    assert!(log.iter().all(|t| !t.contains("/export")), "{log:?}");
+    // The index's first read (held at the fake, but logged as it arrives) is
+    // the only content request: the listing itself reads none.
+    let content = log
+        .iter()
+        .filter(|t| t.contains("alt=media") || t.contains("/export"))
+        .count();
+    assert!(content <= 1, "{log:?}");
+    let log: Vec<String> = log
+        .into_iter()
+        .filter(|t| !t.contains("alt=media") && !t.contains("/export"))
+        .collect();
     // Nothing treats `@drive` as a folder id.
     assert!(log.iter().all(|t| !t.contains("@drive")), "{log:?}");
-    assert_eq!(rig.media_reads(), 0);
     // 0 bytes cached: nothing under the source's cache directory, and no
     // item holds content.
     let remote_dir = rig.d.data_dir.join("remote").join("gdrive");
@@ -313,15 +324,22 @@ fn a_whole_listing_reads_no_content_writes_nothing_and_is_read_only() {
 }
 
 #[test]
-fn no_index_job_and_no_poller_start_for_a_whole_source_and_a_restart_skips_it() {
+fn the_index_and_the_poller_start_for_a_whole_source_and_a_restart_resumes_it() {
     let rig = DriveDaemon::start(world);
     add_all(&rig, "gdrive");
-    let before = rig.drive.request_log().count();
-    // The poller's interval passes more than once: nothing is asked.
+    rig.d.wait_active("gdrive");
+    // Nothing treats `@drive` as a folder id, and the source only reads.
+    let log = targets(&rig);
+    assert!(log.iter().all(|t| t.starts_with("GET ")), "{log:?}");
+    assert!(log.iter().all(|t| !t.contains("@drive")), "{log:?}");
+    // The poller's interval passes: it asks the one feed, and no folder.
+    rig.drive.request_log().clear();
     rig.clock.advance(std::time::Duration::from_secs(3600));
     std::thread::sleep(QUIET);
-    assert_eq!(rig.drive.request_log().count(), before);
-    // A restart on the same data skips it too, and the listing survives.
+    let after = targets(&rig);
+    assert!(after.iter().any(|t| t.contains("/changes")), "{after:?}");
+    assert!(after.iter().all(|t| !t.contains("@drive")), "{after:?}");
+    // A restart on the same data resumes it, and the listing survives.
     let paths = rig.paths("gdrive");
     let rig = rig.restart();
     std::thread::sleep(QUIET);
@@ -552,8 +570,14 @@ fn no_sign_in_is_auth_required_and_a_taken_name_is_name_taken_before_any_listing
 /// How many requests a clean whole-Drive add makes on the `world`.
 fn clean_request_count() -> usize {
     let rig = DriveDaemon::start(world);
+    // Only the listing: the background index reads after the add returns.
+    rig.drive.hold_content_after(0);
     add_all(&rig, "gdrive");
-    rig.drive.request_log().count()
+    // The first held read is logged as it arrives: it is not the listing.
+    targets(&rig)
+        .iter()
+        .filter(|t| !t.contains("alt=media") && !t.contains("/export"))
+        .count()
 }
 
 #[test]
@@ -563,6 +587,7 @@ fn a_rate_limit_or_a_rejected_token_at_any_step_leaves_no_trace() {
     for step in 0..steps {
         for limited in [true, false] {
             let rig = DriveDaemon::start(world);
+            rig.drive.hold_content_after(0);
             let mut watcher = rig.d.connect();
             if limited {
                 rig.drive

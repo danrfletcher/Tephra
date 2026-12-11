@@ -173,6 +173,9 @@ pub struct RemoteHub {
     pub(crate) drive_watchers: Mutex<HashMap<String, crate::watcher::WatcherHandle>>,
     /// One `resolve` at a time.
     pub(crate) resolve_lock: Mutex<()>,
+    /// What the add of a whole-Drive source learned from its listing, for
+    /// the poller started right after it (taken once, by name).
+    pub(crate) whole_seeds: Mutex<HashMap<String, crate::remote_drive::WholeMemory>>,
     /// The pin downloads running now (PR-12), one per source.
     pub(crate) pin_jobs: crate::remote::pin::PinJobs,
     /// What the removal of a source (PR-13) shares with its workers.
@@ -258,6 +261,7 @@ impl RemoteHub {
             uploaders: Mutex::new(HashMap::new()),
             drive_watchers: Mutex::new(HashMap::new()),
             resolve_lock: Mutex::new(()),
+            whole_seeds: Mutex::new(HashMap::new()),
             pin_jobs: Mutex::new(HashMap::new()),
             removal: crate::remote::remove::Removal::default(),
             registry: std::sync::OnceLock::new(),
@@ -804,14 +808,11 @@ impl SourceRegistry {
     /// the registry has a hub. One run per call: a caller starts it once
     /// per source per start.
     pub fn spawn_remote_index(&self, name: &str) {
-        // A whole-Drive source has no index job until PR-8: the single-root
-        // one would read `@drive` as a folder id.
-        if self.is_whole_drive(name) {
-            return;
-        }
         // A whole-account source is read by the same job: `IndexJob::index`
         // hands it to the account indexer (`remote::account_index`), one
-        // tarball per repo.
+        // tarball per repo. A whole-Drive source's listing is already
+        // stored, so the Drive indexer reads its pending files, across all
+        // three roots, each once.
         let Some(hub) = self.remote.get().cloned() else {
             tracing::warn!(source = %name, "no remote hub: the source is listed but not indexed");
             return;
@@ -824,14 +825,6 @@ impl SourceRegistry {
             hub,
         );
         self.runtime.spawn(job.run());
-    }
-
-    /// Whether `name` is a whole-Drive source (target `@drive`).
-    pub(crate) fn is_whole_drive(&self, name: &str) -> bool {
-        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.remote_source(name).ok().flatten().is_some_and(|row| {
-            row.kind == DRIVE_KIND && row.target == crate::remote_drive::WHOLE_DRIVE_TARGET
-        })
     }
 
     /// Start-up for the remote sources: makes again the rows a schema
@@ -897,20 +890,35 @@ impl SourceRegistry {
                 self.spawn_remote_poll(&row.name);
                 continue;
             }
-            // A whole-Drive source has no index job and no poller until
-            // PR-8: its rows are made again from its items when a rebuild
-            // dropped them, and nothing else is started (its target is not a
-            // folder id, so the single-root recovery below must not see it).
+            // A whole-Drive source is kept current by its own poller
+            // (`remote::poll::drive_whole`). Its rows are made again from
+            // its items when a rebuild dropped them. A first index that did
+            // not finish reads again only the files not read yet. A listing
+            // cut off before it was stored is made again by the poller, at
+            // once (its target is not a folder id, so the single-root
+            // recovery below must not see it).
             if row.kind == DRIVE_KIND && row.target == crate::remote_drive::WHOLE_DRIVE_TARGET {
-                let restored = {
+                let (restored, complete, listing_cut_off) = {
                     let cache = self.cache.lock().unwrap();
-                    retry_cache_on_busy(&self.gate, || {
+                    let restored = retry_cache_on_busy(&self.gate, || {
                         cache.restore_remote_units(&row.name, MAX_INDEXED_BYTES)
-                    })
+                    });
+                    let complete = matches!(
+                        cache.remote_cursor(&row.name),
+                        Ok(Some(c)) if c.index_complete
+                    );
+                    let cut = cache.remote_listing_pending(&row.name).unwrap_or(false);
+                    (restored, complete, cut)
                 };
                 if let Err(e) = restored {
                     tracing::warn!(source = %row.name, error = %e, "could not restore a whole-Drive source");
+                    continue;
                 }
+                if !complete && !listing_cut_off {
+                    tracing::info!(source = %row.name, "the first index did not finish; the files not read yet are read");
+                    self.spawn_remote_index(&row.name);
+                }
+                self.spawn_remote_poll(&row.name);
                 continue;
             }
             // A Drive source cut off while its folder was listed has its

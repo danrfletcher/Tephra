@@ -34,6 +34,7 @@
 
 mod account;
 mod drive;
+mod drive_whole;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -122,11 +123,12 @@ impl SourceRegistry {
         let Some(hub) = self.remote.get().cloned() else {
             return;
         };
-        // A whole-Drive source has no poller until PR-8: the single-root one
-        // would read `@drive` as a folder id.
-        if self.is_whole_drive(name) {
-            return;
-        }
+        // What the add of a whole-Drive source learned, for this poller only.
+        let seed = hub
+            .whole_seeds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name);
         if !hub
             .polling
             .lock()
@@ -172,6 +174,7 @@ impl SourceRegistry {
             events_tx: self.events_tx.clone(),
             hub,
             folders: std::sync::Mutex::new(None),
+            whole: std::sync::Mutex::new(seed.unwrap_or_default()),
             account: account::Memory::default(),
         };
         self.runtime.spawn(job.run());
@@ -286,6 +289,9 @@ struct PollJob {
     /// A Drive source's folders as the last listing saw them (see
     /// `drive.rs`); unused by a GitHub source.
     folders: drive::FolderMap,
+    /// What a whole-Drive source's poller remembers between polls (see
+    /// `drive_whole.rs`); unused by any other source.
+    whole: std::sync::Mutex<crate::remote_drive::WholeMemory>,
     /// What a whole-account GitHub source's poller remembers between polls
     /// (see `account.rs`); unused by any other source.
     account: account::Memory,

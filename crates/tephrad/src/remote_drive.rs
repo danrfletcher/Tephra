@@ -33,7 +33,7 @@
 //! path segment ([`safe_segment`]), so `/`, `..`, control characters and
 //! over-long names never leave the source root (E10).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, UNIX_EPOCH};
 
 use tephra_cache::{
@@ -43,7 +43,7 @@ use tephra_cache::{
     STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_remote::credentials::{credential_state, CredentialState, Provider};
-use tephra_remote::drive::{DriveAdapter, DriveFile, DriveUser, GOOGLE_DOC_MIME};
+use tephra_remote::drive::{DriveAdapter, DriveFile, DriveUser, SharedDrive, GOOGLE_DOC_MIME};
 use tephra_remote::{RemoteError, UnreachableCause};
 
 use crate::file_kind::{kind_from_name, MAX_INDEXED_BYTES};
@@ -938,14 +938,72 @@ pub(crate) struct TopEntry {
 /// Names are compared without regard to case. The later of two that clash
 /// (by created time, then id) gets ` (2)`, then ` (3)`..., skipping every
 /// segment in use (E7): `Shared Drives/Team (2)/`.
+#[cfg(test)]
 pub(crate) fn top_segments(entries: &[TopEntry]) -> Vec<String> {
-    let mut order: Vec<usize> = (0..entries.len()).collect();
+    top_segments_keeping(entries, &HashMap::new())
+}
+
+/// Whether `segment` is a segment `entry` could have had: its plain name or
+/// `name (k)` for a `k` of 2 or more.
+fn names_segment(entry: &TopEntry, segment: &str) -> bool {
+    (1..=99).any(|n| {
+        let name = if entry.folder {
+            if n <= 1 {
+                entry.name.clone()
+            } else {
+                format!("{} ({n})", entry.name)
+            }
+        } else {
+            with_suffix(&entry.name, n)
+        };
+        safe_segment(&name).to_lowercase() == segment.to_lowercase()
+    })
+}
+
+/// Whether `segment` is a segment the folder called `name` could have.
+pub(crate) fn top_segment_names(name: &str, segment: &str, folder: bool) -> bool {
+    names_segment(
+        &TopEntry {
+            id: String::new(),
+            name: name.to_string(),
+            created: String::new(),
+            folder,
+        },
+        segment,
+    )
+}
+
+/// [`top_segments`] where an entry that already had a segment (`keep`, by
+/// id) keeps it while that is still a segment of its name and nobody else
+/// holds it: a `name (2)` stays when the earlier `name` is gone (E7).
+pub(crate) fn top_segments_keeping(
+    entries: &[TopEntry],
+    keep: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = vec![String::new(); entries.len()];
+    // First, the entries that keep what they had.
+    let mut keepers: Vec<usize> = (0..entries.len())
+        .filter(|i| {
+            keep.get(&entries[*i].id)
+                .is_some_and(|s| names_segment(&entries[*i], s))
+        })
+        .collect();
+    keepers.sort_by(|a, b| {
+        let key = |i: &usize| (entries[*i].created.clone(), entries[*i].id.clone());
+        key(a).cmp(&key(b))
+    });
+    for i in keepers {
+        let had = &keep[&entries[i].id];
+        if taken.insert(had.to_lowercase()) {
+            out[i] = had.clone();
+        }
+    }
+    let mut order: Vec<usize> = (0..entries.len()).filter(|i| out[*i].is_empty()).collect();
     order.sort_by(|a, b| {
         let key = |i: &usize| (entries[*i].created.clone(), entries[*i].id.clone());
         key(a).cmp(&key(b))
     });
-    let mut taken: HashSet<String> = HashSet::new();
-    let mut out: Vec<String> = vec![String::new(); entries.len()];
     for i in order {
         let entry = &entries[i];
         let mut n = 1;
@@ -970,6 +1028,19 @@ pub(crate) fn top_segments(entries: &[TopEntry]) -> Vec<String> {
     out
 }
 
+/// One of the roots a whole-Drive source is listed, and re-listed, by.
+/// The order is the order of precedence: a file reachable from two roots is
+/// in the first (E13).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum RootKey {
+    /// `My Drive/`.
+    My,
+    /// `Shared Drives/<drive>/`, by the Shared Drive's id.
+    Drive(String),
+    /// `Shared with me/`: every top item of it is one root.
+    Shared,
+}
+
 /// What the three roots of a whole Drive hold.
 #[derive(Debug, Default)]
 pub(crate) struct WholeListing {
@@ -979,6 +1050,23 @@ pub(crate) struct WholeListing {
     /// The path of a file that is itself an entry of `Shared with me/`: its
     /// name was made unique among that root's entries, not among a folder's.
     pub fixed: HashMap<String, String>,
+    /// Every folder of each root listed, by id: its path from the source's
+    /// root (starting with the root's prefix).
+    pub folders: BTreeMap<RootKey, HashMap<String, String>>,
+    /// The segment of each Shared Drive of `Shared Drives/`, by drive id.
+    pub drives: HashMap<String, String>,
+    /// The segment of each top item of `Shared with me/`, by id.
+    pub tops: HashMap<String, String>,
+}
+
+/// One root, listed.
+#[derive(Debug, Default)]
+pub(crate) struct RootListing {
+    pub files: Vec<Listed>,
+    pub folders: HashMap<String, String>,
+    pub fixed: HashMap<String, String>,
+    /// The segment of each top item (`Shared with me/` only).
+    pub tops: HashMap<String, String>,
 }
 
 /// `created` of a file, as the sort key of its place in a root.
@@ -994,131 +1082,246 @@ fn under(prefix: &str, tree: Tree) -> impl Iterator<Item = Listed> + '_ {
     })
 }
 
+/// A tree's folders with the root's prefix before each path.
+fn prefixed(prefix: &str, folders: &HashMap<String, String>) -> HashMap<String, String> {
+    folders
+        .iter()
+        .map(|(id, dir)| (id.clone(), format!("{prefix}{dir}")))
+        .collect()
+}
+
+impl Seen {
+    /// Files and folders that a root of a higher precedence already holds:
+    /// a walk leaves them to it.
+    pub(crate) fn claim(
+        &mut self,
+        files: impl IntoIterator<Item = String>,
+        folders: impl IntoIterator<Item = String>,
+    ) {
+        self.files.extend(files);
+        self.folders.extend(folders);
+    }
+}
+
+/// The path prefix of the Shared Drive whose segment is `segment`.
+pub(crate) fn shared_drive_prefix(segment: &str) -> String {
+    format!("{SHARED_DRIVES_PREFIX}{segment}/")
+}
+
+/// `My Drive/`, listed: the plain calls, no `supportsAllDrives` (F5).
+pub(crate) async fn list_my_drive(
+    adapter: &dyn DriveAdapter,
+    seen: &mut Seen,
+) -> Result<RootListing, RemoteError> {
+    let tree = walk_tree(adapter, Reach::Plain, "root", seen).await?;
+    let folders = prefixed(MY_DRIVE_PREFIX, &tree.folders);
+    Ok(RootListing {
+        files: under(MY_DRIVE_PREFIX, tree).collect(),
+        folders,
+        ..RootListing::default()
+    })
+}
+
+/// Every Shared Drive of the account, every page, the earlier created first.
+pub(crate) async fn list_shared_drive_list(
+    adapter: &dyn DriveAdapter,
+) -> Result<Vec<SharedDrive>, RemoteError> {
+    let mut drives = Vec::new();
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let page = adapter.list_shared_drives(page_token.as_deref()).await?;
+        drives.extend(page.drives.into_iter().filter(|d| ids.insert(d.id.clone())));
+        match page.next_page_token {
+            Some(next) => page_token = Some(next),
+            None => break,
+        }
+    }
+    drives.sort_by(|a, b| {
+        (a.created_time.clone().unwrap_or_default(), a.id.clone())
+            .cmp(&(b.created_time.clone().unwrap_or_default(), b.id.clone()))
+    });
+    Ok(drives)
+}
+
+/// The segment of each of `drives` under `Shared Drives/`, in order (a
+/// drive that had one in `keep`, by id, keeps it).
+pub(crate) fn shared_drive_segments(
+    drives: &[SharedDrive],
+    keep: &HashMap<String, String>,
+) -> Vec<String> {
+    let entries: Vec<TopEntry> = drives
+        .iter()
+        .map(|d| TopEntry {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            created: d.created_time.clone().unwrap_or_default(),
+            folder: true,
+        })
+        .collect();
+    top_segments_keeping(&entries, keep)
+}
+
+/// One Shared Drive, listed under `Shared Drives/<segment>/`: the wide calls.
+pub(crate) async fn list_one_shared_drive(
+    adapter: &dyn DriveAdapter,
+    drive_id: &str,
+    segment: &str,
+    seen: &mut Seen,
+) -> Result<RootListing, RemoteError> {
+    let prefix = shared_drive_prefix(segment);
+    let tree = walk_tree(adapter, Reach::Anywhere(Some(drive_id)), drive_id, seen).await?;
+    let folders = prefixed(&prefix, &tree.folders);
+    Ok(RootListing {
+        files: under(&prefix, tree).collect(),
+        folders,
+        ..RootListing::default()
+    })
+}
+
+/// `Shared with me/`, listed: every top item of it, every page. Folders are
+/// walked first, each unless another root already has it, so a file shared
+/// both directly and through its folder is under the folder; then the files
+/// no walk reached. A top item that had a segment keeps it: from `keep` (what
+/// this run remembers, by id) or else from `stored` (what the index's rows
+/// say: a file that is itself a top item by its own id, a folder by the
+/// segment most of its files are under).
+pub(crate) async fn list_shared_with_me_root(
+    adapter: &dyn DriveAdapter,
+    seen: &mut Seen,
+    keep: &HashMap<String, String>,
+    stored: &StoredSegments,
+) -> Result<RootListing, RemoteError> {
+    let mut listing = RootListing::default();
+    let mut tops: Vec<DriveFile> = Vec::new();
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let page = adapter.list_shared_with_me(page_token.as_deref()).await?;
+        tops.extend(
+            page.files
+                .into_iter()
+                .filter(|f| !f.trashed && ids.insert(f.id.clone())),
+        );
+        match page.next_page_token {
+            Some(next) => page_token = Some(next),
+            None => break,
+        }
+    }
+    tops.sort_by(|a, b| (created_of(a), &a.id).cmp(&(created_of(b), &b.id)));
+    let mut folders: Vec<(DriveFile, Tree)> = Vec::new();
+    for top in tops.iter().filter(|t| t.is_folder()) {
+        if seen.folders.contains(&top.id) {
+            continue;
+        }
+        let reach = Reach::Anywhere(top.drive_id.as_deref());
+        let tree = walk_tree(adapter, reach, &top.id, seen).await?;
+        folders.push((top.clone(), tree));
+    }
+    let mut single: Vec<DriveFile> = Vec::new();
+    for top in tops.iter().filter(|t| !t.is_folder()) {
+        if seen.files.insert(top.id.clone()) {
+            single.push(top.clone());
+        }
+    }
+    let entries: Vec<TopEntry> = folders
+        .iter()
+        .map(|(f, _)| TopEntry {
+            id: f.id.clone(),
+            name: f.name.clone(),
+            created: created_of(f),
+            folder: true,
+        })
+        .chain(single.iter().map(|f| TopEntry {
+            id: f.id.clone(),
+            name: kind_and_name(f).1,
+            created: created_of(f),
+            folder: false,
+        }))
+        .collect();
+    let mut kept: HashMap<String, String> = HashMap::new();
+    for (top, tree) in &folders {
+        if let Some(segment) = stored.folder_segment(tree.files.iter().map(|l| l.file.id.as_str()))
+        {
+            kept.insert(top.id.clone(), segment);
+        }
+    }
+    for file in &single {
+        if let Some(segment) = stored.single.get(&file.id) {
+            kept.insert(file.id.clone(), segment.clone());
+        }
+    }
+    kept.extend(keep.iter().map(|(id, s)| (id.clone(), s.clone())));
+    let segments = top_segments_keeping(&entries, &kept);
+    let mut segments_iter = segments.into_iter();
+    for (top, tree) in folders {
+        let segment = segments_iter.next().unwrap_or_default();
+        let prefix = format!("{SHARED_WITH_ME_PREFIX}{segment}/");
+        listing.folders.extend(prefixed(&prefix, &tree.folders));
+        listing.tops.insert(top.id.clone(), segment);
+        listing.files.extend(under(&prefix, tree));
+    }
+    for file in single {
+        let segment = segments_iter.next().unwrap_or_default();
+        listing.tops.insert(file.id.clone(), segment.clone());
+        listing
+            .fixed
+            .insert(file.id.clone(), format!("{SHARED_WITH_ME_PREFIX}{segment}"));
+        listing.files.push(Listed {
+            file,
+            dir: SHARED_WITH_ME_PREFIX.to_string(),
+        });
+    }
+    Ok(listing)
+}
+
 /// Lists the whole Drive of the account, metadata only: My Drive, then (if
 /// `scope` has it) every Shared Drive, then (if `scope` has it) what is shared
 /// with the account. A file reachable by several paths is listed once, in the
 /// first root that reaches it, in that order (E13). A request is sent for a
 /// root only when its switch is on.
+///
+/// `remembered` is what an earlier listing of this source decided (the
+/// segment each Shared Drive and each top item of `Shared with me/` has), so
+/// a `name (2)` stays `name (2)` when the earlier `name` is gone (E7, E13):
+/// [`Remembered::none`] for a source listed for the first time.
 pub(crate) async fn list_whole(
     adapter: &dyn DriveAdapter,
     scope: DriveScope,
+    remembered: &Remembered,
 ) -> Result<WholeListing, RemoteError> {
     let mut seen = Seen::default();
     let mut listing = WholeListing::default();
 
     // 1. My Drive.
-    let mine = walk_tree(adapter, Reach::Plain, "root", &mut seen).await?;
-    listing.files.extend(under(MY_DRIVE_PREFIX, mine));
+    let mine = list_my_drive(adapter, &mut seen).await?;
+    listing.files.extend(mine.files);
+    listing.folders.insert(RootKey::My, mine.folders);
 
     // 2. Shared Drives, every page, the earlier created first.
     if scope.include_shared_drives {
-        let mut drives = Vec::new();
-        let mut ids: HashSet<String> = HashSet::new();
-        let mut page_token: Option<String> = None;
-        loop {
-            let page = adapter.list_shared_drives(page_token.as_deref()).await?;
-            drives.extend(page.drives.into_iter().filter(|d| ids.insert(d.id.clone())));
-            match page.next_page_token {
-                Some(next) => page_token = Some(next),
-                None => break,
-            }
-        }
-        drives.sort_by(|a, b| {
-            (a.created_time.clone().unwrap_or_default(), a.id.clone())
-                .cmp(&(b.created_time.clone().unwrap_or_default(), b.id.clone()))
-        });
-        let entries: Vec<TopEntry> = drives
-            .iter()
-            .map(|d| TopEntry {
-                id: d.id.clone(),
-                name: d.name.clone(),
-                created: d.created_time.clone().unwrap_or_default(),
-                folder: true,
-            })
-            .collect();
-        let segments = top_segments(&entries);
+        let drives = list_shared_drive_list(adapter).await?;
+        let keep = remembered_drive_segments(adapter, &drives, remembered).await?;
+        let segments = shared_drive_segments(&drives, &keep);
         for (drive, segment) in drives.iter().zip(segments) {
-            let tree = walk_tree(
-                adapter,
-                Reach::Anywhere(Some(&drive.id)),
-                &drive.id,
-                &mut seen,
-            )
-            .await?;
+            let one = list_one_shared_drive(adapter, &drive.id, &segment, &mut seen).await?;
+            listing.files.extend(one.files);
             listing
-                .files
-                .extend(under(&format!("{SHARED_DRIVES_PREFIX}{segment}/"), tree));
+                .folders
+                .insert(RootKey::Drive(drive.id.clone()), one.folders);
+            listing.drives.insert(drive.id.clone(), segment);
         }
     }
 
     // 3. Shared with me, every page.
     if scope.include_shared_with_me {
-        let mut tops: Vec<DriveFile> = Vec::new();
-        let mut ids: HashSet<String> = HashSet::new();
-        let mut page_token: Option<String> = None;
-        loop {
-            let page = adapter.list_shared_with_me(page_token.as_deref()).await?;
-            tops.extend(
-                page.files
-                    .into_iter()
-                    .filter(|f| !f.trashed && ids.insert(f.id.clone())),
-            );
-            match page.next_page_token {
-                Some(next) => page_token = Some(next),
-                None => break,
-            }
-        }
-        tops.sort_by(|a, b| (created_of(a), &a.id).cmp(&(created_of(b), &b.id)));
-        // Folders first, each walked unless another root already has it, so
-        // a file shared both directly and through its folder is under the
-        // folder; then the files no walk reached.
-        let mut folders: Vec<(DriveFile, Tree)> = Vec::new();
-        for top in tops.iter().filter(|t| t.is_folder()) {
-            if seen.folders.contains(&top.id) {
-                continue;
-            }
-            let reach = Reach::Anywhere(top.drive_id.as_deref());
-            let tree = walk_tree(adapter, reach, &top.id, &mut seen).await?;
-            folders.push((top.clone(), tree));
-        }
-        let mut single: Vec<DriveFile> = Vec::new();
-        for top in tops.iter().filter(|t| !t.is_folder()) {
-            if seen.files.insert(top.id.clone()) {
-                single.push(top.clone());
-            }
-        }
-        let entries: Vec<TopEntry> = folders
-            .iter()
-            .map(|(f, _)| TopEntry {
-                id: f.id.clone(),
-                name: f.name.clone(),
-                created: created_of(f),
-                folder: true,
-            })
-            .chain(single.iter().map(|f| TopEntry {
-                id: f.id.clone(),
-                name: kind_and_name(f).1,
-                created: created_of(f),
-                folder: false,
-            }))
-            .collect();
-        let mut segments = top_segments(&entries).into_iter();
-        for (_, tree) in folders {
-            let segment = segments.next().unwrap_or_default();
-            listing
-                .files
-                .extend(under(&format!("{SHARED_WITH_ME_PREFIX}{segment}/"), tree));
-        }
-        for file in single {
-            let segment = segments.next().unwrap_or_default();
-            listing
-                .fixed
-                .insert(file.id.clone(), format!("{SHARED_WITH_ME_PREFIX}{segment}"));
-            listing.files.push(Listed {
-                file,
-                dir: SHARED_WITH_ME_PREFIX.to_string(),
-            });
-        }
+        let shared =
+            list_shared_with_me_root(adapter, &mut seen, &remembered.tops, &remembered.stored)
+                .await?;
+        listing.files.extend(shared.files);
+        listing.fixed = shared.fixed;
+        listing.tops = shared.tops;
+        listing.folders.insert(RootKey::Shared, shared.folders);
     }
     Ok(listing)
 }
@@ -1146,6 +1349,175 @@ pub(crate) fn assign_whole_paths(listing: &WholeListing) -> Vec<String> {
         .collect()
 }
 
+/// The segments the index's own rows say top items have, for a run that
+/// remembers nothing (after a restart, or a lost cursor in a new run).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StoredSegments {
+    /// Every file under `Shared Drives/<segment>/`: its id, and the segment.
+    pub drives: Vec<(String, String)>,
+    /// A file that is itself a top item of `Shared with me/` (a path of
+    /// that prefix and a name only), by its id.
+    pub single: HashMap<String, String>,
+    /// A file inside a folder of `Shared with me/`, by its id, with the
+    /// segment of that folder.
+    pub nested: HashMap<String, String>,
+}
+
+impl StoredSegments {
+    /// Reads the index's rows (file id and path).
+    pub(crate) fn from_rows<'a>(
+        rows: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+    ) -> Self {
+        let mut out = StoredSegments::default();
+        for (file_id, path) in rows {
+            let Some(id) = file_id else { continue };
+            if let Some(rest) = path.strip_prefix(SHARED_DRIVES_PREFIX) {
+                if let Some((segment, _)) = rest.split_once('/') {
+                    out.drives.push((id.to_string(), segment.to_string()));
+                }
+            } else if let Some(rest) = path.strip_prefix(SHARED_WITH_ME_PREFIX) {
+                match rest.split_once('/') {
+                    Some((segment, _)) => {
+                        out.nested.insert(id.to_string(), segment.to_string());
+                    }
+                    None if !rest.is_empty() => {
+                        out.single.insert(id.to_string(), rest.to_string());
+                    }
+                    None => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// The segment most of `ids` are stored under, when any is stored.
+    fn folder_segment<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Option<String> {
+        let mut votes: BTreeMap<&str, usize> = BTreeMap::new();
+        for id in ids {
+            if let Some(segment) = self.nested.get(id) {
+                *votes.entry(segment.as_str()).or_default() += 1;
+            }
+        }
+        votes
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(segment, _)| segment.to_string())
+    }
+}
+
+/// What a listing of a whole-Drive source is told about the earlier ones.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Remembered {
+    /// The segment of each Shared Drive, by id, as this run last had it;
+    /// `None` when this run has none (the rows are asked then).
+    pub drives: Option<HashMap<String, String>>,
+    /// The segment of each top item of `Shared with me/`, by id, as this run
+    /// last had it.
+    pub tops: HashMap<String, String>,
+    /// What the index's rows say, for what this run does not remember.
+    pub stored: StoredSegments,
+}
+
+impl Remembered {
+    /// A source that was never listed.
+    pub(crate) fn none() -> Self {
+        Remembered::default()
+    }
+
+    /// What the poller's memory and the index's rows say.
+    pub(crate) fn of(mem: &WholeMemory, stored: StoredSegments) -> Self {
+        Remembered {
+            drives: mem.drives.clone(),
+            tops: mem.tops.clone(),
+            stored,
+        }
+    }
+}
+
+/// How many files under one segment are asked about the Shared Drive they
+/// are in, before the segment is taken as belonging to no drive that is still
+/// there.
+const DRIVE_PROBES: usize = 5;
+
+/// The segment each of `drives` already has, by drive id: what this run
+/// remembers or, when it has nothing, what the rows say. A row has no drive
+/// id, so the files under each stored segment are asked which Shared Drive
+/// they are in (plain GETs): the drive that answers keeps that segment, and a
+/// segment whose files no live drive holds is nobody's (E7, E13).
+pub(crate) async fn remembered_drive_segments(
+    adapter: &dyn DriveAdapter,
+    drives: &[SharedDrive],
+    remembered: &Remembered,
+) -> Result<HashMap<String, String>, RemoteError> {
+    if let Some(had) = &remembered.drives {
+        return Ok(had.clone());
+    }
+    let mut by_segment: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for (id, segment) in &remembered.stored.drives {
+        by_segment.entry(segment.clone()).or_default().push(id);
+    }
+    let live: HashSet<&str> = drives.iter().map(|d| d.id.as_str()).collect();
+    let mut keep: HashMap<String, String> = HashMap::new();
+    for (segment, ids) in by_segment {
+        for id in ids.into_iter().take(DRIVE_PROBES) {
+            let file = match adapter.get_file_anywhere(id).await {
+                Ok(file) => file,
+                Err(RemoteError::NotFound | RemoteError::PermissionDenied) => continue,
+                Err(e) => return Err(e),
+            };
+            if let Some(drive) = file.drive_id.filter(|d| live.contains(d.as_str())) {
+                keep.entry(drive).or_insert(segment);
+            }
+            break;
+        }
+    }
+    Ok(keep)
+}
+
+/// How long the list of Shared Drives is trusted before it is read again, by
+/// the hub's clock (E12).
+pub(crate) const SHARED_DRIVES_RELIST: Duration = Duration::from_secs(10 * 60);
+
+/// What the poller of a whole-Drive source remembers between polls. None of
+/// it is stored: a restart starts it empty, and the poller then lists each
+/// root once, the first time a folder change could concern it. The segments
+/// (`drives`, `tops`) are read back from the index's rows when this has none
+/// ([`Remembered`]), so a `name (2)` outlives a restart.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WholeMemory {
+    /// The folders of each root as the last listing in this run saw them
+    /// (id to path from the source root). A root with no entry has not been
+    /// listed since the start.
+    pub folders: BTreeMap<RootKey, HashMap<String, String>>,
+    /// The Shared Drives the last list had, with the segment of each; `None`
+    /// until one has been read in this run.
+    pub drives: Option<HashMap<String, String>>,
+    /// The segment of each top item of `Shared with me/`.
+    pub tops: HashMap<String, String>,
+    /// When the list of Shared Drives was last read, by the hub's clock.
+    pub checked: Option<std::time::SystemTime>,
+}
+
+impl WholeMemory {
+    /// What the listing that just made the source tells the poller.
+    pub(crate) fn from_listing(
+        listing: &WholeListing,
+        scope: DriveScope,
+        now: std::time::SystemTime,
+    ) -> Self {
+        WholeMemory {
+            folders: listing.folders.clone(),
+            drives: Some(if scope.include_shared_drives {
+                listing.drives.clone()
+            } else {
+                HashMap::new()
+            }),
+            tops: listing.tops.clone(),
+            checked: Some(now),
+        }
+    }
+}
+
 impl SourceRegistry {
     /// `source.add_drive` with no `folder`: the whole Drive as ONE source,
     /// target [`WHOLE_DRIVE_TARGET`]. Its roots are `My Drive/`, every Shared
@@ -1161,8 +1533,9 @@ impl SourceRegistry {
     /// that token, and only then the listing. A refusal at any point
     /// leaves no source, no item, no options row and no event.
     ///
-    /// The background index and the poller of a whole Drive come later
-    /// (PR-8): none is started here, and start-up skips such a source.
+    /// Once the listing is stored the background index and the poller of the
+    /// whole Drive are started (`spawn_remote_index`, `spawn_remote_poll`):
+    /// the answer is `indexing`, and the text is read after it.
     fn register_whole_drive(
         &self,
         name: &str,
@@ -1229,7 +1602,7 @@ impl SourceRegistry {
         }
         let listing = match self
             .runtime
-            .block_on(list_whole(&*adapter, scope))
+            .block_on(list_whole(&*adapter, scope, &Remembered::none()))
             .map_err(refuse_drive)
         {
             Ok(listing) => listing,
@@ -1241,6 +1614,7 @@ impl SourceRegistry {
 
         let paths = assign_whole_paths(&listing);
         let listed = build_items(&listing.files, paths);
+        let seed = WholeMemory::from_listing(&listing, scope, hub.clock.now());
         drop(listing);
         let items: Vec<NewRemoteItem<'_>> = listed.iter().map(DriveItem::as_new).collect();
         let files = items.len();
@@ -1263,8 +1637,16 @@ impl SourceRegistry {
             "whole-Drive source added"
         );
 
-        // Told once it is stored. No index job and no poller yet (PR-8).
+        // Told once it is stored. The index reads the text in the background
+        // and the poller keeps the source current; it starts from what this
+        // listing saw, so its first folder change does not list a root again.
+        hub.whole_seeds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_string(), seed);
         self.announce_sources_changed(vec![SourceChange::new(SourceChangeKind::Added, name)]);
+        self.spawn_remote_index(name);
+        self.spawn_remote_poll(name);
         let progress = {
             let cache = self.cache.lock().unwrap();
             cache.remote_index_progress(name, MAX_INDEXED_BYTES)?
@@ -1564,6 +1946,7 @@ mod tests {
             drive_id: None,
             size: Some(1),
             etag: None,
+            capabilities: None,
         }
     }
 
@@ -1744,6 +2127,29 @@ mod tests {
     }
 
     #[test]
+    fn a_name_2_is_kept_when_the_earlier_one_is_gone_and_is_not_taken_by_a_newcomer() {
+        // `Team` (1) and `Team (2)` (2) were listed; `Team` is gone.
+        let left = [top("2", "Team", "2024-02-01", true)];
+        let keep: HashMap<String, String> = [("2".to_string(), "Team (2)".to_string())].into();
+        assert_eq!(top_segments_keeping(&left, &keep), ["Team (2)"]);
+        assert_eq!(top_segments(&left), ["Team"], "a fresh listing renames it");
+        // A newcomer that is called Team and is older than the kept one:
+        // the kept one keeps its name; the newcomer takes the free one.
+        let both = [
+            top("2", "Team", "2024-02-01", true),
+            top("9", "Team", "2024-01-01", true),
+        ];
+        assert_eq!(top_segments_keeping(&both, &keep), ["Team (2)", "Team"]);
+        // A kept name that is no longer a name of the entry is let go.
+        let renamed = [top("2", "Ops", "2024-02-01", true)];
+        assert_eq!(top_segments_keeping(&renamed, &keep), ["Ops"]);
+        // Files keep the suffix before the extension.
+        let files = [top("5", "Report.md", "2024-01-01", false)];
+        let keep: HashMap<String, String> = [("5".to_string(), "Report (2).md".to_string())].into();
+        assert_eq!(top_segments_keeping(&files, &keep), ["Report (2).md"]);
+    }
+
+    #[test]
     fn the_three_roots_are_the_only_prefixes() {
         assert_eq!(MY_DRIVE_PREFIX, "My Drive/");
         assert_eq!(SHARED_DRIVES_PREFIX, "Shared Drives/");
@@ -1822,6 +2228,7 @@ mod tests {
                 .iter()
                 .map(|(id, path)| (id.to_string(), path.to_string()))
                 .collect(),
+            ..WholeListing::default()
         }
     }
 

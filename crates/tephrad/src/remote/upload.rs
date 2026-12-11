@@ -671,10 +671,17 @@ impl UploadJob {
         };
 
         // The check, right before the bytes go.
-        let head = match self.hub.drive.get_file(&file_id).await {
-            Ok(head) => head,
-            Err(e) => return self.on_error(&entry, &e).await,
-        };
+        let head =
+            match crate::remote::drive_write::head_for_write(&*self.hub.drive, &file_id).await {
+                Ok(head) => head,
+                Err(e) => return self.on_error(&entry, &e).await,
+            };
+        // A file the account may only view takes no upload: the edit is
+        // held with the reason, and no byte is sent.
+        if let Some(why) = crate::remote::drive_write::view_only_refusal(&head) {
+            self.refuse(&entry, &why).await;
+            return Attempt::Settled;
+        }
         if head.trashed {
             self.refuse(&entry, "the file is in the Drive trash").await;
             return Attempt::Settled;

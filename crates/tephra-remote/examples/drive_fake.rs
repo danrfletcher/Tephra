@@ -49,6 +49,11 @@
 //! default tree. Every mode also takes these two, for the whole-Drive
 //! listing's request log:
 //!
+//!   add-drive ID NAME  the account joins a new Shared Drive (a daemon lists
+//!                      the Shared Drives again every ten minutes, so the
+//!                      drive shows up under `Shared Drives/` after that)
+//!   add-drive-file DRIVE ID NAME TEXT
+//!                      a new Markdown file at the top of that Shared Drive
 //!   drives-calls       how many requests were made to the Shared Drives route
 //!   shared-calls       how many requests asked for what is shared with the account
 //!
@@ -313,6 +318,21 @@ async fn serve(drive: FakeDrive, log_file: String, add_parent: &str) {
                 "ok release-uploads".to_string()
             }
             "held" => format!("ok {}", drive.uploads_held()),
+            "add-drive" if !a.is_empty() && !b.is_empty() => {
+                let name = format!("{b} {c}");
+                drive.add_shared_drive_now(a, name.trim());
+                format!("ok add-drive {a}")
+            }
+            "add-drive-file" if !a.is_empty() && !b.is_empty() && !c.is_empty() => {
+                // DRIVE ID NAME TEXT: the fourth word is the rest of the line.
+                let rest = line.splitn(5, ' ').collect::<Vec<_>>();
+                let (name, text) = (
+                    rest.get(3).copied().unwrap_or(""),
+                    rest.get(4).copied().unwrap_or(""),
+                );
+                drive.add_file(b, name, MD, Some(a), format!("# {text}\n").as_bytes());
+                format!("ok add-drive-file {b}")
+            }
             "drives-calls" => format!(
                 "ok {}",
                 drive

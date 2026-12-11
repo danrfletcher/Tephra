@@ -534,3 +534,44 @@ fn a_file_with_edits_to_send_is_kept_when_drive_removes_it() {
     );
     rig.d.close();
 }
+
+#[test]
+fn a_folder_source_beside_a_whole_drive_source_still_follows_its_plain_feed() {
+    // PR-8 (F5): the whole-Drive poller asks the account feed, with the
+    // Shared Drives in it; a single-folder source is not moved onto it.
+    let rig = started();
+    rig.d.ok("source.add_drive", json!({ "name": "gdrive" }));
+    rig.d.wait_active("gdrive");
+    rig.drive.request_log().clear();
+    rig.drive
+        .add_file("n", "new.md", "text/markdown", Some("f"), b"# new\n");
+    rig.poll();
+    rig.d.wait_for("the folder source has the new file", || {
+        rig.paths("g").contains(&"new.md".to_string()).then_some(())
+    });
+    rig.d.wait_for("the whole source has the new file", || {
+        rig.paths("gdrive")
+            .contains(&"My Drive/Notes/new.md".to_string())
+            .then_some(())
+    });
+    let feeds: Vec<String> = rig
+        .drive
+        .request_log()
+        .matching("/changes")
+        .iter()
+        .map(|r| r.target())
+        .collect();
+    let wide = feeds
+        .iter()
+        .filter(|t| t.contains("includeItemsFromAllDrives"))
+        .count();
+    assert!(wide >= 1 && wide < feeds.len(), "{feeds:?}");
+    // The folder source's own position is its own.
+    let own = Cache::open_read_only(&rig.d.cache_path)
+        .unwrap()
+        .remote_poll_state("g")
+        .unwrap()
+        .and_then(|s| s.commit);
+    assert!(own.is_some());
+    rig.d.close();
+}

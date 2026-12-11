@@ -100,11 +100,32 @@ pub struct DriveFile {
     /// read only): what an upload sends as `If-Match`. Never in the JSON.
     #[serde(skip)]
     pub etag: Option<String>,
+    /// What the account may do with the file. Only a single-file read
+    /// (`get_file`, `get_file_anywhere`: every field) carries it; a listing
+    /// and the changes feed do not ask for it.
+    #[serde(default)]
+    pub capabilities: Option<FileCapabilities>,
+}
+
+/// The part of Drive's `capabilities` Tephra reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCapabilities {
+    /// `false` for a file the account may only view or comment on.
+    pub can_edit: Option<bool>,
 }
 
 impl DriveFile {
     pub fn is_folder(&self) -> bool {
         self.mime_type == FOLDER_MIME
+    }
+
+    /// Drive says the account may NOT edit the file. A file whose answer
+    /// carried no capabilities is not taken for view-only.
+    pub fn is_view_only(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .is_some_and(|c| c.can_edit == Some(false))
     }
 
     pub fn is_native_doc(&self) -> bool {
