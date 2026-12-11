@@ -555,3 +555,91 @@ fn neither_doc_says_remote_sources_are_unbuilt_read_only_or_credential_free() {
         "README.md Status lists remote sources as unbuilt: {status}"
     );
 }
+
+// ---- tephra-3 PR-1: the whole-account foundation lines -------------------------
+
+/// The `source.unregister` bullet of ARCHITECTURE's method list: from its
+/// start to the end of that line.
+fn unregister_bullet(architecture: &str) -> &str {
+    let start = architecture
+        .find("\n- `source.unregister` (`{name, force?}`)")
+        .expect("ARCHITECTURE has the source.unregister bullet of the remote sources");
+    let rest = &architecture[start + 1..];
+    &rest[..rest.find('\n').unwrap_or(rest.len())]
+}
+
+#[test]
+fn architecture_no_longer_says_no_list_all_repos_call_exists_or_calls_a_source_one() {
+    let architecture = doc("docs/ARCHITECTURE.md");
+    let lower = architecture.to_ascii_lowercase();
+    assert!(
+        !lower.contains("no list-all-repos call exists"),
+        "ARCHITECTURE.md still says no list-all-repos call exists"
+    );
+    for stale in [
+        "register ONE GitHub repository",
+        "register ONE Google Drive folder",
+        "ONE GitHub repository on ONE branch",
+    ] {
+        assert!(
+            !architecture.contains(stale),
+            "ARCHITECTURE.md still says {stale:?}"
+        );
+    }
+    // What is true today stays: the refusal and its reason are still there.
+    assert!(architecture.contains("`pick_one_repo`"));
+}
+
+#[test]
+fn architecture_lists_the_two_new_reasons_and_the_three_new_tables() {
+    let architecture = doc("docs/ARCHITECTURE.md");
+    for reason in ["read_only", "already_covered"] {
+        assert!(
+            architecture.contains(&format!("`{reason}`")),
+            "ARCHITECTURE.md never lists `{reason}`"
+        );
+    }
+    let bullet = unregister_bullet(&architecture);
+    for table in [
+        "remote_sources",
+        "remote_items",
+        "upload_queue",
+        "remote_pins",
+        "remote_cursors",
+        "remote_copy_stamps",
+        "remote_copy_revisions",
+        "remote_clone_state",
+        "remote_clone_fixes",
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_promoted_roots",
+    ] {
+        assert!(
+            bullet.contains(&format!("`{table}`")),
+            "the source.unregister bullet does not list `{table}`"
+        );
+    }
+}
+
+#[test]
+fn what_stays_out_names_the_three_things_not_in_the_first_whole_account_version() {
+    let architecture = doc("docs/ARCHITECTURE.md");
+    let start = architecture
+        .find("\n### What stays out\n")
+        .expect("ARCHITECTURE has `### What stays out`");
+    let rest = &architecture[start + 1..];
+    let section = &rest[..rest[3..].find("\n## ").map_or(rest.len(), |i| i + 3)];
+    for (what, words) in [
+        ("rename or transfer auto-fix", "renamed or transferred repo"),
+        (
+            "a changes feed per Shared Drive",
+            "changes feed for each Shared Drive",
+        ),
+        (
+            "adopting into another account",
+            "a different signed-in account",
+        ),
+    ] {
+        assert!(section.contains(words), "`What stays out` lacks {what}");
+    }
+}

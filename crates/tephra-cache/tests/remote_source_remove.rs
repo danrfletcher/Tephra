@@ -30,7 +30,10 @@ fn seed_remote(cache: &Cache, name: &str, kind: &str) {
              INSERT INTO remote_copy_stamps (source, path, hash) VALUES ('{name}', 'a.md', 'h');
              INSERT INTO remote_copy_revisions (source, path, revision) VALUES ('{name}', 'a.md', 'rev-1');
              INSERT INTO remote_clone_state (source, tip, behind, not_pushed) VALUES ('{name}', 't', 1, 2);
-             INSERT INTO remote_clone_fixes (source, behind_fix) VALUES ('{name}', 1);"
+             INSERT INTO remote_clone_fixes (source, behind_fix) VALUES ('{name}', 1);
+             INSERT INTO remote_source_options (source, account, include_orgs) VALUES ('{name}', 'a-login', 0);
+             INSERT INTO remote_account_repos (source, owner, repo, default_branch, can_push) VALUES ('{name}', 'a-login', 'atlas', 'main', 1);
+             INSERT INTO remote_promoted_roots (source, parent_source, prefix, drive_folder_id) VALUES ('{name}', 'parent-of-{name}', 'a-login/atlas', NULL);"
         ))
         .expect("seed a remote source");
 }
@@ -93,6 +96,14 @@ fn the_list_of_tables_is_every_remote_table_the_schema_has() {
     );
     for table in REMOTE_TABLES {
         assert!(listed.contains(table), "{table} is one of the PR-1 tables");
+    }
+    assert_eq!(REMOTE_SOURCE_TABLES.len(), 12);
+    for table in [
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_promoted_roots",
+    ] {
+        assert!(listed.contains(table), "{table} is a whole-account table");
     }
     for (table, column) in REMOTE_SOURCE_TABLES {
         let found: i64 = cache
@@ -184,41 +195,52 @@ fn delete_remote_source_is_idempotent_and_removes_rows_a_crash_left_without_a_so
 
 #[test]
 fn delete_remote_source_is_all_or_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = common::open_temp_cache(&dir);
-    seed_remote(&cache, "g", "drive");
-    // A table the delete reaches last cannot be written: nothing before it
-    // stays deleted.
-    cache
-        .connection()
-        .execute_batch(
-            "CREATE TRIGGER refuse_clone_fixes_delete BEFORE DELETE ON remote_clone_fixes \
-             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
-        )
-        .unwrap();
-    assert!(cache.delete_remote_source("g").is_err());
-    for (table, column) in REMOTE_SOURCE_TABLES {
+    // Whichever table the delete cannot write (the one it reaches last, one
+    // in the middle, or any of the three whole-account tables), nothing
+    // before it stays deleted.
+    for refused in [
+        "remote_clone_fixes",
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_promoted_roots",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = common::open_temp_cache(&dir);
+        seed_remote(&cache, "g", "drive");
+        cache
+            .connection()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_delete BEFORE DELETE ON {refused} \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+            ))
+            .unwrap();
         assert!(
-            count(&cache, table, column, "g") > 0,
-            "{table} keeps its rows"
+            cache.delete_remote_source("g").is_err(),
+            "{refused} refuses the delete"
         );
-    }
-    assert!(
-        cache.get_source("g").unwrap().is_some(),
-        "the source row stays"
-    );
+        for (table, column) in REMOTE_SOURCE_TABLES {
+            assert!(
+                count(&cache, table, column, "g") > 0,
+                "{table} keeps its rows when {refused} refuses"
+            );
+        }
+        assert!(
+            cache.get_source("g").unwrap().is_some(),
+            "the source row stays"
+        );
 
-    cache
-        .connection()
-        .execute("DROP TRIGGER refuse_clone_fixes_delete", [])
-        .unwrap();
-    cache.delete_remote_source("g").unwrap();
-    for (table, column) in REMOTE_SOURCE_TABLES {
-        assert_eq!(
-            count(&cache, table, column, "g"),
-            0,
-            "{table} after the retry"
-        );
+        cache
+            .connection()
+            .execute("DROP TRIGGER refuse_delete", [])
+            .unwrap();
+        cache.delete_remote_source("g").unwrap();
+        for (table, column) in REMOTE_SOURCE_TABLES {
+            assert_eq!(
+                count(&cache, table, column, "g"),
+                0,
+                "{table} after the retry"
+            );
+        }
     }
 }
 

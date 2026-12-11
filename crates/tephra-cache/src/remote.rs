@@ -23,13 +23,15 @@ pub const REMOTE_TABLES: [&str; 5] = [
 ];
 
 /// Every table that holds rows of one remote source, with the column that
-/// names the source: the five of [`REMOTE_TABLES`] and the four
+/// names the source: the five of [`REMOTE_TABLES`], the four
 /// bookkeeping tables beside them (`remote_copy_stamps`,
-/// `remote_copy_revisions`, `remote_clone_state`, `remote_clone_fixes`). [`crate::Cache::delete_remote_source`]
+/// `remote_copy_revisions`, `remote_clone_state`, `remote_clone_fixes`)
+/// and the three whole-account tables (`remote_source_options`,
+/// `remote_account_repos`, `remote_promoted_roots`). [`crate::Cache::delete_remote_source`]
 /// deletes a source's rows from every one of them; `tests/remote_source_remove.rs`
 /// finds the tables itself (every table with a `source` column, and
 /// `remote_sources`) and fails when one is missing here.
-pub const REMOTE_SOURCE_TABLES: [(&str, &str); 9] = [
+pub const REMOTE_SOURCE_TABLES: [(&str, &str); 12] = [
     ("remote_sources", "name"),
     ("remote_items", "source"),
     ("upload_queue", "source"),
@@ -39,6 +41,9 @@ pub const REMOTE_SOURCE_TABLES: [(&str, &str); 9] = [
     ("remote_copy_revisions", "source"),
     ("remote_clone_state", "source"),
     ("remote_clone_fixes", "source"),
+    ("remote_source_options", "source"),
+    ("remote_account_repos", "source"),
+    ("remote_promoted_roots", "source"),
 ];
 
 /// The values `remote_sources.kind` accepts.

@@ -38,7 +38,14 @@ fn main() {
     println!("synchronous = {}", cache.synchronous_mode().unwrap());
     println!("foreign_keys = {}", cache.foreign_keys_enabled().unwrap());
 
-    if seed_offline {
+    println!("rebuilt_from_version = {:?}", cache.rebuilt_from_version());
+    // A second run on the same file finds the demo source and seeds nothing
+    // more, so it reports the same rows.
+    let already_seeded = matches!(cache.get_source("demo"), Ok(Some(_)));
+    if seed_offline && already_seeded {
+        println!("source \"demo\" is already seeded; nothing more is written");
+    }
+    if seed_offline && !already_seeded {
         let source_id = match cache.get_source("demo") {
             Ok(Some(row)) => row.id,
             _ => cache
@@ -104,4 +111,15 @@ fn main() {
     }
 
     println!("sources row count = {}", cache.source_row_count().unwrap());
+    for table in [
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_promoted_roots",
+    ] {
+        let rows: i64 = cache
+            .connection()
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count whole-account table");
+        println!("{table} row count = {rows}");
+    }
 }

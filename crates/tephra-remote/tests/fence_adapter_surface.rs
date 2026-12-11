@@ -506,54 +506,211 @@ fn pr16_the_only_docs_write_is_a_range_edit_of_one_paragraph_at_a_known_revision
     }
 }
 
+// ---- F4 (G11): the named allow-lists ------------------------------------------
+//
+// The two routes that list an account (`/user/repos`, the Shared Drives)
+// and the two method names that call them are the only list-everything
+// surface; every other route and every other list-everything name stays
+// banned. The rules are plain functions over text so the negative tests
+// below can run them against strings that hold each banned thing.
+
+/// The four adapter files whose text F4 reads.
+const ADAPTER_FILES: [&str; 4] = [
+    "src/github.rs",
+    "src/drive.rs",
+    "src/transport.rs",
+    "src/upload.rs",
+];
+
+/// Routes and query words banned in all four adapter files.
+const BANNED_EVERYWHERE: &[&str] = &[
+    "/user/orgs",
+    "/orgs/",
+    "/installation/repositories",
+    "/search/",
+    "allDrives",
+];
+
+/// `(route or query word, the one file that may hold it)`.
+const ALLOWED_ONLY_IN: &[(&str, &str)] = &[
+    ("/user/repos", "src/github.rs"),
+    ("/drives", "src/drive.rs"),
+    ("driveId", "src/drive.rs"),
+    ("supportsAllDrives", "src/drive.rs"),
+    ("includeItemsFromAllDrives", "src/drive.rs"),
+    ("corpora", "src/drive.rs"),
+];
+
+/// The one list-everything method each trait may have, by exact name.
+const ALLOWED_LIST_EVERYTHING: &[(&str, &str)] = &[
+    ("GithubAdapter", "list_account_repos"),
+    ("DriveAdapter", "list_shared_drives"),
+];
+
+/// What in `text` (the production text of the adapter file `rel`) breaks
+/// the route rules: a banned route anywhere, or an allowed route in a file
+/// that is not its own.
+fn route_violations(rel: &str, text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for route in BANNED_EVERYWHERE {
+        if text.contains(route) {
+            out.push(format!("{rel} must not use `{route}` (F4)"));
+        }
+    }
+    for (route, only_in) in ALLOWED_ONLY_IN {
+        if rel != *only_in && text.contains(route) {
+            out.push(format!(
+                "{rel} must not use `{route}`: only {only_in} may (F4)"
+            ));
+        }
+    }
+    out
+}
+
+/// The methods of `trait_name` that look like a list-everything call and
+/// are not the one exact name the trait may have.
+fn list_everything_violations(trait_name: &str, names: &[String]) -> Vec<String> {
+    let allowed = ALLOWED_LIST_EVERYTHING
+        .iter()
+        .find(|(t, _)| *t == trait_name)
+        .map(|(_, name)| *name);
+    let mut out = Vec::new();
+    for name in names {
+        if Some(name.as_str()) == allowed {
+            continue;
+        }
+        for part in name.to_lowercase().split('_') {
+            if LIST_EVERYTHING_WORDS.contains(&part) {
+                out.push(format!(
+                    "{trait_name}::{name} looks like a list-everything call (`{part}`)"
+                ));
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn f4_neither_trait_can_list_every_repo_or_every_drive_of_an_account() {
     let gh_trait = trait_body(&source("src/github.rs"), "GithubAdapter");
     let dr_trait = trait_body(&source("src/drive.rs"), "DriveAdapter");
-    assert_no_word(
-        "GithubAdapter",
-        &fn_names(&gh_trait),
-        LIST_EVERYTHING_WORDS,
-        "a list-everything call",
-    );
-    assert_no_word(
-        "DriveAdapter",
-        &fn_names(&dr_trait),
-        LIST_EVERYTHING_WORDS,
-        "a list-everything call",
-    );
+    for (trait_name, trait_text) in [("GithubAdapter", &gh_trait), ("DriveAdapter", &dr_trait)] {
+        let found = list_everything_violations(trait_name, &fn_names(trait_text));
+        assert!(found.is_empty(), "{found:?}");
+    }
 
     // Every call that lists takes the one repo or the one folder it lists.
-    let gh_src = source("src/github.rs");
     assert!(gh_trait.contains("list_tree<'a>"));
     assert!(gh_trait.contains("repo: &'a RepoRef"));
     assert!(dr_trait.contains("list_children<'a>"));
     assert!(dr_trait.contains("folder_id") || dr_trait.contains("file_id"));
 
-    // No route that names the account's repos or drives is built anywhere.
-    for rel in [
-        "src/github.rs",
-        "src/drive.rs",
-        "src/transport.rs",
-        "src/upload.rs",
-    ] {
-        let text = source(rel);
-        for route in [
-            "\"/user/repos\"",
-            "/user/repos",
-            "/user/orgs",
-            "/orgs/",
-            "/installation/repositories",
-            "/drives",
-            "corpora",
-            "allDrives",
-            "includeItemsFromAllDrives",
-            "supportsAllDrives",
-        ] {
-            assert!(!text.contains(route), "{rel} must not use `{route}` (F4)");
+    // No other route that names the account's repos, orgs, drives or search
+    // is built anywhere, and the two allowed ones only in their own file.
+    for rel in ADAPTER_FILES {
+        let found = route_violations(rel, &source(rel));
+        assert!(found.is_empty(), "{found:?}");
+    }
+}
+
+#[test]
+fn f4_each_banned_route_is_found_in_each_adapter_file() {
+    for rel in ADAPTER_FILES {
+        for route in BANNED_EVERYWHERE {
+            let text = format!("fn f() {{ let _ = format!(\"https://x{route}y\"); }}");
+            assert_eq!(
+                route_violations(rel, &text).len(),
+                1,
+                "{route} in {rel} is not found"
+            );
         }
     }
-    assert!(!gh_src.contains("/search/"));
+}
+
+#[test]
+fn f4_each_allowed_route_is_found_outside_its_own_file_and_passes_in_it() {
+    for (route, only_in) in ALLOWED_ONLY_IN {
+        let text = format!("fn f() {{ let _ = format!(\"https://x{route}y\"); }}");
+        for rel in ADAPTER_FILES {
+            let found = route_violations(rel, &text);
+            if rel == *only_in {
+                assert!(found.is_empty(), "{route} is allowed in {rel}: {found:?}");
+            } else {
+                assert_eq!(found.len(), 1, "{route} in {rel} is not found");
+            }
+        }
+    }
+    // The three files outside `src/github.rs` and `src/drive.rs`, named
+    // out, as the acceptance line has them.
+    for rel in ["src/drive.rs", "src/transport.rs", "src/upload.rs"] {
+        assert_eq!(route_violations(rel, "\"/user/repos\"").len(), 1, "{rel}");
+    }
+    for rel in ["src/github.rs", "src/transport.rs", "src/upload.rs"] {
+        for route in [
+            "/drives",
+            "driveId",
+            "supportsAllDrives",
+            "includeItemsFromAllDrives",
+            "corpora",
+        ] {
+            assert_eq!(route_violations(rel, route).len(), 1, "{route} in {rel}");
+        }
+    }
+}
+
+#[test]
+fn f4_a_route_that_only_looks_like_an_allowed_one_is_not_a_hit() {
+    // Plain text with none of the routes: no violation in any file.
+    for rel in ADAPTER_FILES {
+        assert!(route_violations(rel, "GET /repos/o/r/git/trees/main").is_empty());
+        assert!(route_violations(rel, "/files/abc?fields=id,name").is_empty());
+    }
+}
+
+#[test]
+fn f4_only_the_two_exact_names_may_list_everything() {
+    // Allowed: exactly one name per trait.
+    assert!(
+        list_everything_violations("GithubAdapter", &["list_account_repos".to_string()]).is_empty()
+    );
+    assert!(
+        list_everything_violations("DriveAdapter", &["list_shared_drives".to_string()]).is_empty()
+    );
+    // The other trait's name is not allowed on this one.
+    assert!(
+        !list_everything_violations("DriveAdapter", &["list_account_repos".to_string()]).is_empty()
+    );
+    assert!(
+        !list_everything_violations("GithubAdapter", &["list_shared_drives".to_string()])
+            .is_empty()
+    );
+    // Near misses and every list-everything word: refused.
+    for name in [
+        "list_repos",
+        "list_all_repos",
+        "list_account_repos_all",
+        "list_all",
+        "list_orgs",
+        "list_organizations",
+        "list_drives",
+        "list_shared_drives_all",
+        "list_repositories",
+        "list_installations",
+        "search_files",
+        "list_starred",
+        "list_account_repos_2",
+    ] {
+        for trait_name in ["GithubAdapter", "DriveAdapter"] {
+            assert!(
+                !list_everything_violations(trait_name, &[name.to_string()]).is_empty(),
+                "{trait_name}::{name} should be refused"
+            );
+        }
+    }
+    // Names with no such word pass.
+    for name in ["list_tree", "list_children", "list_changes", "get_file"] {
+        assert!(list_everything_violations("GithubAdapter", &[name.to_string()]).is_empty());
+    }
 }
 
 #[test]

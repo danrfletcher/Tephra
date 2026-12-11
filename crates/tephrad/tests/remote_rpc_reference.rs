@@ -200,3 +200,70 @@ fn two_runs_at_once_do_not_touch_each_other() {
     a.close();
     b.close();
 }
+
+/// The "Adding a source" refusal paragraph of the reference: from the line
+/// that starts `A call is refused, with nothing registered` to the blank
+/// line after it.
+fn adding_a_source_refusal_paragraph() -> String {
+    let start = ARCHITECTURE
+        .find("\nA call is refused, with nothing registered")
+        .expect("ARCHITECTURE has the \"Adding a source\" refusal paragraph");
+    let rest = &ARCHITECTURE[start + 1..];
+    let end = rest.find("\n\n").unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
+/// Every reason of `tephrad::remote::reasons::ALL` is named, in backticks,
+/// in that paragraph, so the list in the code and the one in the reference
+/// cannot drift.
+#[test]
+fn every_reason_of_the_code_is_named_in_backticks_in_the_refusal_paragraph() {
+    let paragraph = adding_a_source_refusal_paragraph();
+    assert!(
+        ARCHITECTURE[..ARCHITECTURE.find(&paragraph).unwrap()]
+            .rfind("### Adding a source")
+            .is_some(),
+        "the paragraph sits under `### Adding a source`"
+    );
+    for reason in tephrad::remote::reasons::ALL {
+        assert!(
+            paragraph.contains(&format!("`{reason}`")),
+            "the refusal paragraph does not name `{reason}`"
+        );
+    }
+}
+
+/// The dropped reason word for a taken name is nowhere in `crates/` or
+/// `docs/`. Matched as a whole word, so a test whose name merely contains
+/// the letters (`..._to_an_already_registered_root`) is not a use of it.
+#[test]
+fn the_dropped_reason_word_appears_nowhere_in_crates_or_docs() {
+    let word = ["already", "registered"].join("_");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut files_read = 0;
+    for dir in ["crates", "docs"] {
+        for rel in remote_support::files_under(&root.join(dir)) {
+            let path = root.join(dir).join(&rel);
+            if rel.components().any(|c| c.as_os_str() == "target") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue; // a binary fixture
+            };
+            files_read += 1;
+            for (at, _) in text.match_indices(&word) {
+                let before = text[..at].chars().next_back();
+                let after = text[at + word.len()..].chars().next();
+                let standalone =
+                    !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char);
+                assert!(
+                    !standalone,
+                    "{} uses the dropped reason word `{word}`",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(files_read > 100, "the scan read {files_read} files only");
+}
