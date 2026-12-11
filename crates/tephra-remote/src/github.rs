@@ -236,6 +236,19 @@ pub trait GithubAdapter: Send + Sync {
         git_ref: &'a str,
     ) -> BoxFut<'a, RemoteResult<Vec<u8>>>;
 
+    /// The repo's whole tree at the commit `sha`, as one gzip-compressed tar
+    /// body read piece by piece (`GET /repos/{owner}/{repo}/tarball/{sha}`).
+    /// `sha` is a commit sha, never a branch name or `HEAD`: the bytes are
+    /// the commit that was listed, whatever the branch has become. The
+    /// request follows ONE redirect, to the download host and without the
+    /// token (see [`crate::tarball`] for the reader). The only method that
+    /// reads a whole repo in one call.
+    fn stream_tarball<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        sha: &'a str,
+    ) -> BoxFut<'a, RemoteResult<BodyStream>>;
+
     /// The commit `git_ref` points at, as a conditional request: with the
     /// `etag` of an earlier answer, an unchanged ref is `NotModified`.
     fn poll_ref<'a>(
@@ -283,8 +296,9 @@ impl GitBlobHasher {
     }
 }
 
-/// The real GitHub adapter. Never sleeps, never follows a redirect, never
-/// opens a listener.
+/// The real GitHub adapter. Never sleeps, never opens a listener, and
+/// follows a redirect in one place only: the tarball of a repo, once, to
+/// the download host and without the token.
 pub struct GithubClient {
     core: Core,
 }
@@ -696,6 +710,27 @@ impl GithubAdapter for GithubClient {
                 })
                 .await?;
             Ok(reply.body)
+        })
+    }
+
+    fn stream_tarball<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        sha: &'a str,
+    ) -> BoxFut<'a, RemoteResult<BodyStream>> {
+        Box::pin(async move {
+            // A full commit sha only: a branch name or `HEAD` would let the
+            // bytes be another commit than the one listed.
+            if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(RemoteError::InvalidInput("commit sha"));
+            }
+            self.core
+                .stream_via_redirect(Request {
+                    path: format!("{}/tarball/{sha}", repo.path()),
+                    accept: Some(JSON),
+                    ..Request::default()
+                })
+                .await
         })
     }
 

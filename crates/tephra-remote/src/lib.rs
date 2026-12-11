@@ -32,6 +32,7 @@ pub mod github;
 pub mod github_commit;
 pub mod health;
 pub mod rate_limit;
+pub mod tarball;
 mod transport;
 mod upload;
 

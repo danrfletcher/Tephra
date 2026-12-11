@@ -804,11 +804,9 @@ impl SourceRegistry {
     /// the registry has a hub. One run per call: a caller starts it once
     /// per source per start.
     pub fn spawn_remote_index(&self, name: &str) {
-        if self.is_whole_account_github(name) {
-            // Its repos are read by later work, not by the one-repo indexer
-            // (which would read `@account` as a repository).
-            return;
-        }
+        // A whole-account source is read by the same job: `IndexJob::index`
+        // hands it to the account indexer (`remote::account_index`), one
+        // tarball per repo.
         let Some(hub) = self.remote.get().cloned() else {
             tracing::warn!(source = %name, "no remote hub: the source is listed but not indexed");
             return;
@@ -867,14 +865,32 @@ impl SourceRegistry {
             }
         };
         for row in rows {
-            // A whole-account GitHub source has no indexer and no poller to
-            // start: only its rows are made again, with no remote call.
+            // A whole-account GitHub source has no poller to start (later
+            // work). Its rows are made again from its items when a rebuild
+            // dropped them, and a first index that did not finish goes on:
+            // the account indexer reads again, from scratch, every repo
+            // whose pass did not finish and sends no request for a repo
+            // that did. Nothing is reset here, so a finished repo keeps
+            // its rows.
             if row.kind == GITHUB_KIND && row.target == WHOLE_ACCOUNT_TARGET {
-                let cache = self.cache.lock().unwrap();
-                if let Err(e) = retry_cache_on_busy(&self.gate, || {
-                    cache.restore_remote_units(&row.name, MAX_INDEXED_BYTES)
-                }) {
+                let (restored, complete) = {
+                    let cache = self.cache.lock().unwrap();
+                    let restored = retry_cache_on_busy(&self.gate, || {
+                        cache.restore_remote_units(&row.name, MAX_INDEXED_BYTES)
+                    });
+                    let complete = matches!(
+                        cache.remote_cursor(&row.name),
+                        Ok(Some(c)) if c.index_complete
+                    );
+                    (restored, complete)
+                };
+                if let Err(e) = restored {
                     tracing::warn!(source = %row.name, error = %e, "could not restore a whole-account source");
+                    continue;
+                }
+                if !complete {
+                    tracing::info!(source = %row.name, "the first index did not finish; each repo it did not finish is read again from scratch");
+                    self.spawn_remote_index(&row.name);
                 }
                 continue;
             }
@@ -1051,8 +1067,34 @@ pub(crate) struct IndexJob {
     pub(crate) hub: Arc<RemoteHub>,
 }
 
+/// The job's one cache connection and what it needs to use it, cheap to
+/// clone into a blocking task.
+#[derive(Clone)]
+pub(crate) struct DbHandle {
+    path: PathBuf,
+    gate: Arc<WriterGate>,
+    name: String,
+    conn: Arc<std::sync::Mutex<Option<Cache>>>,
+}
+
+impl DbHandle {
+    /// Runs `f` on the job's connection (opened on first use), under the
+    /// writer gate, retried while the database is busy. Blocking.
+    pub(crate) fn run<T>(
+        &self,
+        f: impl Fn(&Cache, &str) -> Result<T, tephra_cache::CacheError>,
+    ) -> Result<T, String> {
+        let mut slot = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(Cache::open(&self.path).map_err(|e| e.to_string())?);
+        }
+        let cache = slot.as_ref().expect("opened above");
+        retry_cache_on_busy(&self.gate, || f(cache, &self.name)).map_err(|e| e.to_string())
+    }
+}
+
 /// How a pass over the pending files ended.
-enum PassEnd {
+pub(crate) enum PassEnd {
     Done,
     /// Stopped (the failure is recorded on the source). Another run, from
     /// the source's poller or the next start, reads what is left.
@@ -1148,20 +1190,22 @@ impl IndexJob {
         &self,
         f: impl Fn(&Cache, &str) -> Result<T, tephra_cache::CacheError> + Send + 'static,
     ) -> Result<T, String> {
-        let path = self.cache_path.clone();
-        let gate = self.gate.clone();
-        let name = self.name.clone();
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut slot = conn.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.is_none() {
-                *slot = Some(Cache::open(&path).map_err(|e| e.to_string())?);
-            }
-            let cache = slot.as_ref().expect("opened above");
-            retry_cache_on_busy(&gate, || f(cache, &name)).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        let handle = self.db_handle();
+        tokio::task::spawn_blocking(move || handle.run(f))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    /// The job's connection, for code that is already on the blocking pool
+    /// (the account indexer writes a file from inside the tarball reader's
+    /// sink, so it cannot await [`IndexJob::db`]).
+    pub(crate) fn db_handle(&self) -> DbHandle {
+        DbHandle {
+            path: self.cache_path.clone(),
+            gate: self.gate.clone(),
+            name: self.name.clone(),
+            conn: self.conn.clone(),
+        }
     }
 
     pub(crate) fn announce(&self) {
@@ -1183,6 +1227,9 @@ impl IndexJob {
             } else {
                 PassEnd::Stopped
             });
+        }
+        if source.kind == GITHUB_KIND && source.target == WHOLE_ACCOUNT_TARGET {
+            return self.index_account(&source).await;
         }
         let repo = RepoRef::parse(&source.target).map_err(|e| e.to_string())?;
         // A run after a stop starts on a source that says `offline` or
@@ -1277,20 +1324,8 @@ impl IndexJob {
     async fn write_one(&self, path: String, bytes: Vec<u8>) -> Result<(), String> {
         // The bytes move into the blocking task, are parsed there and
         // dropped there.
-        self.db(move |cache, name| {
-            if is_lfs_pointer(&bytes) {
-                return cache.set_remote_item_reason(name, &path, Some(REASON_LFS_POINTER));
-            }
-            let Some(row) = cache.get_source(name)? else {
-                return Ok(());
-            };
-            let tx = cache.connection().unchecked_transaction()?;
-            crate::scan::write_remote_unit(cache, row.id, &path, &bytes)
-                .map_err(crate::scan::cache_error_of)?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
+        self.db(move |cache, name| write_file(cache, name, &path, &bytes))
+            .await
     }
 
     /// One blob, with the waits a rate limit asks for and a few tries for a
@@ -1330,7 +1365,7 @@ impl IndexJob {
 
     /// Sleeps until `retry_at`, noting it on the source (status stays
     /// `indexing`).
-    async fn wait_out(&self, retry_at: SystemTime) -> Result<(), ReadStop> {
+    pub(crate) async fn wait_out(&self, retry_at: SystemTime) -> Result<(), ReadStop> {
         let secs = retry_at
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -1362,7 +1397,7 @@ impl IndexJob {
     }
 }
 
-enum ReadStop {
+pub(crate) enum ReadStop {
     /// The blob is no longer there.
     Gone,
     AuthRejected,
@@ -1371,6 +1406,30 @@ enum ReadStop {
     Offline(String),
     Failed(String),
     Shutdown,
+}
+
+/// Writes the rows of one file from its bytes, or notes it is an LFS
+/// pointer and keeps it by name. The file's rows go in ONE transaction: a
+/// reader sees the file as it was or whole, and a kill leaves no unit with
+/// a content hash and part of its rows. Shared by the one-repo indexer and
+/// the account indexer.
+pub(crate) fn write_file(
+    cache: &Cache,
+    name: &str,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(), tephra_cache::CacheError> {
+    if is_lfs_pointer(bytes) {
+        return cache.set_remote_item_reason(name, path, Some(REASON_LFS_POINTER));
+    }
+    let Some(row) = cache.get_source(name)? else {
+        return Ok(());
+    };
+    let tx = cache.connection().unchecked_transaction()?;
+    crate::scan::write_remote_unit(cache, row.id, path, bytes)
+        .map_err(crate::scan::cache_error_of)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) fn is_lfs_pointer(bytes: &[u8]) -> bool {

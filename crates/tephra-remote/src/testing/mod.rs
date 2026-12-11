@@ -47,12 +47,14 @@ mod drive;
 mod github;
 mod google_oauth;
 mod link_gate;
+mod tar;
 
 pub use docs::{FakeBlock, FakeDoc, FakeParagraph, RunStyle};
 pub use drive::{DriveLimit, FakeDrive, UploadHold};
-pub use github::{FakeCommit, FakeGithub, GithubLimit, Protection};
+pub use github::{FakeCommit, FakeGithub, GithubLimit, Protection, CODELOAD_MARKER};
 pub use google_oauth::{AuthorizeRequest, FakeGoogleOAuth, TokenRequest};
 pub use link_gate::LinkGate;
+pub use tar::{gzip, gzip_unfinished, TarBuilder};
 
 /// One request the fake saw.
 #[derive(Debug, Clone, PartialEq, Eq)]

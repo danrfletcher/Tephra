@@ -14,7 +14,7 @@ mod remote_support;
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use remote_support::{files_under, Daemon, Fake, REPO, TOKEN};
+use remote_support::{archives_under, files_under, Daemon, Fake, REPO, TOKEN};
 use serde_json::{json, Value};
 
 // ---- log capture ---------------------------------------------------------
@@ -81,7 +81,10 @@ fn assert_only_allowed_requests(fake: &Fake) {
     for r in fake.gh.request_log().all() {
         assert_eq!(r.method, "GET", "F3: only reads: {} {}", r.method, r.path);
         let p = r.path.to_ascii_lowercase();
-        // F13/F3: no git transport, no LFS, no archive download.
+        // F13/F3: no git transport, no LFS, no archive download. (A
+        // one-repo source never asks for an archive; the one archive a
+        // whole-account source asks for is fenced in
+        // `pr4_the_only_archive_is_one_tarball_per_repo_at_its_listed_commit`.)
         for banned in [
             "git-upload-pack",
             "git-receive-pack",
@@ -382,5 +385,61 @@ fn f9_the_token_is_in_no_file_even_when_everything_works() {
         .all()
         .iter()
         .all(|r| r.header("authorization").is_some()));
+    d.close();
+}
+
+// ---- PR-4: the one archive a whole-account source asks for ---------------------
+
+#[test]
+fn pr4_the_only_archive_is_one_tarball_per_repo_at_its_listed_commit() {
+    let fake = Fake::start();
+    fake.gh.set_login("danrfletcher");
+    for full in ["danrfletcher/alpha", "danrfletcher/beta"] {
+        fake.gh.add_repo(full, "main");
+        fake.gh.put_file(full, "main", "README.md", b"# hello\n");
+    }
+    let d = Daemon::start(&fake);
+    d.ok("source.add_github", json!({"name": "gh"}));
+    d.wait_active("gh");
+
+    let heads: Vec<String> = ["danrfletcher/alpha", "danrfletcher/beta"]
+        .iter()
+        .map(|r| format!("/repos/{}/tarball/{}", r, fake.gh.head_sha(r, "main")))
+        .collect();
+    let mut seen = Vec::new();
+    for r in fake.gh.request_log().all() {
+        assert_eq!(r.method, "GET", "F3: only reads: {} {}", r.method, r.path);
+        let p = r.path.to_ascii_lowercase();
+        for banned in [
+            "git-upload-pack",
+            "git-receive-pack",
+            ".git/",
+            "/info/lfs",
+            "/lfs/",
+            "/zipball",
+            "/archive/",
+            "/git/blobs/",
+            "/contents/",
+        ] {
+            assert!(!p.contains(banned), "{banned} in {}", r.path);
+        }
+        if p.contains("/tarball") {
+            seen.push(r.path.clone());
+        }
+    }
+    seen.sort();
+    assert_eq!(seen, heads, "one tarball per repo, at its listed head sha");
+    // The download host is only ever asked with the signed URL, no token.
+    for r in fake.gh.codeload_log().all() {
+        assert_eq!(r.method, "GET");
+        assert!(r.header("authorization").is_none());
+    }
+    assert!(files_under(&d.data_dir.join("remote")).is_empty());
+    assert!(
+        archives_under(&d.data_dir).is_empty(),
+        "{:?}",
+        archives_under(&d.data_dir)
+    );
+    assert!(!d.source_row("gh").unwrap().to_string().contains(TOKEN));
     d.close();
 }

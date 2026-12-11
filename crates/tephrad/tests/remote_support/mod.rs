@@ -781,6 +781,21 @@ pub fn files_under(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Every regular file below `dir` that is an archive by name (`.tar`, `.gz`
+/// or `.tgz`, in any case), relative. The fence says a whole-account pass
+/// leaves none in the data dir or the temp dir.
+pub fn archives_under(dir: &Path) -> Vec<PathBuf> {
+    files_under(dir)
+        .into_iter()
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|e| matches!(e.as_str(), "tar" | "gz" | "tgz"))
+        })
+        .collect()
+}
+
 /// How long the tests wait to see that NOTHING happens: a bounded quiet
 /// window. A poller looks at its clock every 10 ms in these tests, so this
 /// is many looks.

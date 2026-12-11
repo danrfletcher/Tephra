@@ -36,14 +36,14 @@
 //! 6. Stored: the `sources`, `remote_sources`, `remote_cursors`,
 //!    `remote_items` and `units` rows, the `remote_source_options` row
 //!    (login, both switches, no subpath) and one `remote_account_repos` row
-//!    per listed repo. The source is `indexing`. The blob indexer
-//!    ([`SourceRegistry::spawn_remote_index`]) and the poller
-//!    ([`SourceRegistry::spawn_remote_poll`]) do not start for it (they
-//!    belong to later work), so it stays `indexing` and no restart calls
-//!    GitHub for it.
+//!    per listed repo. The source is `indexing`. The background first index
+//!    ([`SourceRegistry::spawn_remote_index`]) starts for it once it is
+//!    stored: one tarball per repo ([`super::account_index`]), after which
+//!    it is `active`. The poller ([`SourceRegistry::spawn_remote_poll`])
+//!    does not start for it (it belongs to later work).
 //!
-//! Nothing here reads a file's bytes: no blob, no `contents` route (F1).
-//! The one account-level call is a GET of `/user/repos`.
+//! The add itself reads no file's bytes: no blob, no `contents` route, no
+//! tarball (F1). Its one account-level call is a GET of `/user/repos`.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -204,9 +204,10 @@ impl SourceRegistry {
             "whole-account GitHub source added"
         );
 
-        // The clients are told once it is stored; no indexer and no poller
-        // starts for it.
+        // The clients are told once it is stored, then its repos are read in
+        // the background, one tarball each. No poller starts for it.
         self.announce_sources_changed(vec![SourceChange::new(SourceChangeKind::Added, name)]);
+        self.spawn_remote_index(name);
         let progress = {
             let cache = self.cache.lock().unwrap();
             cache.remote_index_progress(name, MAX_INDEXED_BYTES)?
@@ -499,7 +500,7 @@ async fn list_repo(
 /// What a failure of one repo's own reads means: `Ok(reason)` for a repo
 /// that is skipped as `needs_attention`, `Err` for a failure that ends the
 /// whole add.
-fn per_repo_failure(e: RemoteError) -> Result<String, RemoteError> {
+pub(crate) fn per_repo_failure(e: RemoteError) -> Result<String, RemoteError> {
     Ok(match e {
         RemoteError::PermissionDenied => "GitHub answered 403: the token may not read this \
             repository (an organisation's SAML enforcement does this: authorise the token for \

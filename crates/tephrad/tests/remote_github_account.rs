@@ -86,6 +86,9 @@ fn nothing_stored(d: &Daemon) {
 #[test]
 fn g1_every_repo_of_the_account_is_listed_under_owner_repo_path_and_the_add_is_indexing() {
     let fake = account();
+    // The first index (PR-4) reads the repos in the background; a download
+    // that is slow keeps the source `indexing` while the listing is looked at.
+    fake.gh.set_tarball_delay(Duration::from_secs(60));
     let d = Daemon::start(&fake);
     let started = Instant::now();
     let reply = d.ok("source.add_github", json!({"name": "gh"}));
@@ -121,7 +124,11 @@ fn g1_every_repo_of_the_account_is_listed_under_owner_repo_path_and_the_add_is_i
     assert_eq!(row["head_sha"], Value::Null, "{row}");
     assert_eq!(row["repo_count"], json!(209), "{row}");
     assert_eq!(row["scope"], json!("all repos"), "{row}");
-    assert_eq!(row["status"], json!("indexing"), "no indexer starts yet");
+    assert_eq!(
+        row["status"],
+        json!("indexing"),
+        "the first index is reading"
+    );
     d.close();
 }
 
@@ -602,6 +609,8 @@ fn e5_a_name_that_is_taken_is_refused_for_its_name_before_the_account_is_looked_
     let fake = account();
     let d = Daemon::start(&fake);
     d.ok("source.add_github", json!({"name": "gh"}));
+    // The first index makes requests of its own until it is done.
+    d.wait_active("gh");
     let before = fake.requests();
     let reply = d.rpc("source.add_github", json!({"name": "GH"}));
     assert_eq!(reason(&reply), Some("name_taken"), "{reply}");
@@ -665,10 +674,13 @@ fn removal_of_a_whole_account_source_leaves_other_sources_alone() {
 // ---- restart -----------------------------------------------------------------
 
 #[test]
-fn a_restart_keeps_the_whole_account_source_listed_and_calls_no_one() {
+fn a_restart_keeps_a_finished_whole_account_source_listed_and_calls_no_one() {
     let fake = account();
     let d = Daemon::start(&fake);
     d.ok("source.add_github", json!({"name": "gh"}));
+    // Once its first index is done a restart has nothing to read (an
+    // index cut short is `remote_account_index.rs`'s restart rule).
+    d.wait_active("gh");
     let listed = paths(&d, "gh");
     let kept = d.close_keeping_data();
 
@@ -677,7 +689,7 @@ fn a_restart_keeps_the_whole_account_source_listed_and_calls_no_one() {
     // Let a background start (there is none) show itself.
     std::thread::sleep(QUIET);
     let row = d2.source_row("gh").expect("still registered");
-    assert_eq!(row["status"], json!("indexing"), "{row}");
+    assert_eq!(row["status"], json!("active"), "{row}");
     assert_eq!(row["repo_count"], json!(209));
     assert_eq!(paths(&d2, "gh"), listed);
     assert_eq!(

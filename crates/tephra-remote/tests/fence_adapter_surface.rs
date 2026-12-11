@@ -142,6 +142,10 @@ fn f2_f3_neither_trait_can_write_delete_move_rename_or_rewrite_history() {
             "list_tree_level",
             "poll_ref",
             "stream_blob",
+            // PR-4: the one tarball of a repo at a commit sha the listing
+            // named. A read: GET only, one redirect hop to the download host
+            // without the token (`github_tarball.rs`, `transport.rs`).
+            "stream_tarball",
             "whoami"
         ]
     );
@@ -187,10 +191,18 @@ fn f2_f3_the_transport_only_ever_sends_get() {
             "transport.rs must not use `{forbidden}`"
         );
     }
+    // Two send paths, both GET: the API request, and (PR-4) the one hop
+    // to the download host after a tarball's redirect, which carries no
+    // token and is never followed on.
     assert_eq!(
-        transport.matches(".get(self.url(&request))").count(),
+        transport.matches(".get(self.url(request))").count(),
         1,
-        "one send path, and it is a GET"
+        "one API send path, and it is a GET"
+    );
+    assert_eq!(
+        transport.matches(".get(target)").count(),
+        1,
+        "one download hop, and it is a GET"
     );
     for rel in ["src/github.rs", "src/drive.rs"] {
         let text = source(rel);
@@ -208,6 +220,33 @@ fn f2_f3_the_transport_only_ever_sends_get() {
             );
         }
     }
+}
+
+/// PR-4: the hop to the download host is built without any credential
+/// header, and the tarball path the client builds ends in a validated sha.
+#[test]
+fn pr4_the_download_hop_sends_no_credential_and_the_tarball_path_ends_in_a_sha() {
+    let transport = source("src/transport.rs");
+    let from = transport.find(".get(target)").expect("the download hop");
+    let to = from + transport[from..].find(".send()").expect("its send");
+    let hop = &transport[from..to];
+    for forbidden in ["AUTHORIZATION", "bearer", "COOKIE", "pre.", "token"] {
+        assert!(
+            !hop.contains(forbidden),
+            "the download hop mentions `{forbidden}`: {hop}"
+        );
+    }
+    // The whole file: the client sits after the unit tests in github.rs.
+    let github = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/github.rs"))
+        .expect("read github.rs");
+    assert!(
+        github.contains("format!(\"{}/tarball/{sha}\", repo.path())"),
+        "the path ends at the sha"
+    );
+    assert!(
+        github.contains("is_ascii_hexdigit"),
+        "a sha is checked before any request is made"
+    );
 }
 
 /// PR-11: the spec has Dan's saved edits of a Drive file go to Drive as a
