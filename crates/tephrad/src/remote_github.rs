@@ -371,6 +371,33 @@ impl RemoteHub {
     }
 }
 
+/// The two switches of a whole-account `source.add_github`, on unless the
+/// caller turned them off. `include_orgs: false` leaves out the repos of
+/// organisations and the ones the account only collaborates on;
+/// `include_forks: false` leaves out forks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GithubScope {
+    pub include_orgs: bool,
+    pub include_forks: bool,
+}
+
+impl Default for GithubScope {
+    fn default() -> Self {
+        GithubScope {
+            include_orgs: true,
+            include_forks: true,
+        }
+    }
+}
+
+/// What a whole-account `source.add_github` that passed its checks answers
+/// until the listing exists: a plain refusal, with no `data.reason`.
+pub(crate) const WHOLE_ACCOUNT_REFUSAL: &str = "adding a whole GitHub account is not available yet: nothing was added and GitHub was not called (to add one repository, give owner/repo)";
+
+/// The target of a whole-account GitHub source in `remote_sources.target`
+/// (no `owner/repo` can look like it).
+pub const WHOLE_ACCOUNT_TARGET: &str = "@account";
+
 /// What `source.add_github` answers.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RemoteAddWire {
@@ -411,6 +438,20 @@ pub struct RemoteListing {
     pub fix_behind: u64,
     /// A Drive source's unsent work (PR-11, G14); empty for any other.
     pub holds: DriveHolds,
+    /// What a whole-account GitHub source or a whole-Drive source adds to
+    /// its row: its scope and its count. `None` for a single repo or
+    /// folder.
+    pub whole: Option<WholeListing>,
+}
+
+/// The scope and the count of a whole-account source's `source.list` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeListing {
+    /// The scope as words, without the kind: `all repos · forks off`,
+    /// `all of Drive · shared with me off`.
+    pub scope: String,
+    /// Repos (GitHub) or folders (Drive).
+    pub count: u64,
 }
 
 pub(crate) fn now_secs(clock: &dyn Clock) -> i64 {
@@ -442,8 +483,8 @@ fn parse_one_repo(text: &str) -> Result<RepoRef, RegistryError> {
         refused(
             "pick_one_repo",
             format!(
-                "\"{}\" is not one repository: give owner/repo (pick one repo; a whole account or \
-                 a list of repos cannot be added)",
+                "\"{}\" is not one repository: give owner/repo (pick one repo: an owner alone, a \
+                 wildcard, a URL or a path inside a repo is not one)",
                 printable(text)
             ),
         )
@@ -598,16 +639,45 @@ impl SourceRegistry {
         }
     }
 
+    /// `name_taken` when a source (local or remote) already has this name,
+    /// compared without regard to case. The one check every add call makes
+    /// before it stores anything.
+    pub(crate) fn ensure_name_free(&self, name: &str) -> Result<(), RegistryError> {
+        let lowered = name.to_lowercase();
+        let cache = self.cache.lock().unwrap();
+        if cache
+            .list_sources()?
+            .iter()
+            .any(|r| r.name.to_lowercase() == lowered)
+        {
+            return Err(refused(
+                "name_taken",
+                format!("a source named \"{name}\" (or differing only in case) already exists"),
+            ));
+        }
+        Ok(())
+    }
+
     /// `source.add_github`: registers ONE repository on ONE branch and takes
     /// its listing at one commit (see the module doc). Blocking: call it
     /// from a blocking thread.
     ///
     /// `branch` is the repository's default branch when `None`.
+    ///
+    /// With `repo_text` left out (`None`) the call is the whole-account
+    /// form (`scope` holds its two switches). This version only checks the
+    /// name (`invalid_name`, then `name_taken`) and then refuses plainly,
+    /// with no `reason`: nothing is stored and GitHub is not called, not
+    /// even for the credential. `branch` and a switch turned off belong to
+    /// the two forms respectively; [`crate::rpc::dispatch`] refuses the
+    /// other combinations before this is reached, so this does not look at
+    /// them.
     pub fn register_github(
         &self,
         name: &str,
-        repo_text: &str,
+        repo_text: Option<&str>,
         branch: Option<&str>,
+        scope: GithubScope,
     ) -> Result<RemoteAddWire, RegistryError> {
         // 1. What needs no network.
         check_source_name(name).map_err(|why| {
@@ -616,6 +686,18 @@ impl SourceRegistry {
                 format!("\"{}\" is not a usable source name: {why}", printable(name)),
             )
         })?;
+        let Some(repo_text) = repo_text else {
+            self.ensure_name_free(name)?;
+            tracing::info!(
+                source = %name,
+                include_orgs = scope.include_orgs,
+                include_forks = scope.include_forks,
+                "whole-account GitHub add refused: not available yet"
+            );
+            return Err(RegistryError::Remote(RemoteAddError::Failed(
+                WHOLE_ACCOUNT_REFUSAL.to_string(),
+            )));
+        };
         let repo = parse_one_repo(repo_text)?;
         if let Some(b) = branch {
             if b.is_empty() || b.chars().any(|c| c.is_control()) {
@@ -625,20 +707,7 @@ impl SourceRegistry {
                 ));
             }
         }
-        let lowered = name.to_lowercase();
-        {
-            let cache = self.cache.lock().unwrap();
-            if cache
-                .list_sources()?
-                .iter()
-                .any(|r| r.name.to_lowercase() == lowered)
-            {
-                return Err(refused(
-                    "name_taken",
-                    format!("a source named \"{name}\" (or differing only in case) already exists"),
-                ));
-            }
-        }
+        self.ensure_name_free(name)?;
         let Some(hub) = self.remote.get().cloned() else {
             return Err(refused(
                 "auth_required",
@@ -866,6 +935,7 @@ impl SourceRegistry {
             .remote_index_progress(&source.name, MAX_INDEXED_BYTES)
             .ok()?;
         let clone = cache.remote_clone_state(&source.name).ok().flatten();
+        let whole = whole_listing(cache, source);
         Some(RemoteListing {
             kind: source.kind.clone(),
             repo: source.target.clone(),
@@ -889,7 +959,49 @@ impl SourceRegistry {
             } else {
                 DriveHolds::default()
             },
+            whole,
         })
+    }
+}
+
+/// The scope and count of `source` when it is a whole-account GitHub source
+/// (`target` `@account`) or a whole-Drive source (`@drive`), else `None`.
+/// The switches come from the source's `remote_source_options` row (all on
+/// when it has none); the count is the repos of its last listing (GitHub)
+/// or the folders its items sit in (Drive).
+fn whole_listing(cache: &Cache, source: &RemoteSourceRow) -> Option<WholeListing> {
+    const SEP: &str = " · ";
+    let options = cache.remote_source_options(&source.name).ok().flatten();
+    let on =
+        |pick: fn(&tephra_cache::RemoteSourceOptions) -> bool| options.as_ref().is_none_or(pick);
+    match (source.kind.as_str(), source.target.as_str()) {
+        (GITHUB_KIND, WHOLE_ACCOUNT_TARGET) => {
+            let mut parts = vec!["all repos"];
+            if !on(|o| o.include_forks) {
+                parts.push("forks off");
+            }
+            if !on(|o| o.include_orgs) {
+                parts.push("orgs off");
+            }
+            Some(WholeListing {
+                scope: parts.join(SEP),
+                count: cache.remote_account_repo_count(&source.name).unwrap_or(0),
+            })
+        }
+        (DRIVE_KIND, crate::remote_drive::WHOLE_DRIVE_TARGET) => {
+            let mut parts = vec!["all of Drive"];
+            if !on(|o| o.include_shared_drives) {
+                parts.push("shared drives off");
+            }
+            if !on(|o| o.include_shared_with_me) {
+                parts.push("shared with me off");
+            }
+            Some(WholeListing {
+                scope: parts.join(SEP),
+                count: cache.remote_folder_count(&source.name).unwrap_or(0),
+            })
+        }
+        _ => None,
     }
 }
 

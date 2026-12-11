@@ -81,6 +81,20 @@ pub struct RemoteSourceRow {
     pub last_sync_at: Option<i64>,
 }
 
+/// A `remote_source_options` row: what a whole-account source was added
+/// with. The four switches are on unless the person turned them off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSourceOptions {
+    /// The signed-in GitHub login or Google user id (never a credential).
+    pub account: Option<String>,
+    pub include_orgs: bool,
+    pub include_forks: bool,
+    pub include_shared_drives: bool,
+    pub include_shared_with_me: bool,
+    /// The folder inside a repo a subfolder-scoped source is limited to.
+    pub subpath: Option<String>,
+}
+
 /// A `remote_sources` row to add.
 #[derive(Debug, Clone, Copy)]
 pub struct NewRemoteSource<'a> {
@@ -405,6 +419,66 @@ impl Cache {
                 source_from_row,
             )
             .optional()?)
+    }
+
+    /// The `remote_source_options` row of `name`, if it has one: what a
+    /// whole-account GitHub source or a whole-Drive source was added with.
+    /// Read-only; nothing in this crate writes the row.
+    pub fn remote_source_options(
+        &self,
+        name: &str,
+    ) -> Result<Option<RemoteSourceOptions>, CacheError> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT account, include_orgs, include_forks, include_shared_drives, \
+                 include_shared_with_me, subpath FROM remote_source_options WHERE source = ?1",
+                [name],
+                |r| {
+                    Ok(RemoteSourceOptions {
+                        account: r.get(0)?,
+                        include_orgs: r.get::<_, i64>(1)? != 0,
+                        include_forks: r.get::<_, i64>(2)? != 0,
+                        include_shared_drives: r.get::<_, i64>(3)? != 0,
+                        include_shared_with_me: r.get::<_, i64>(4)? != 0,
+                        subpath: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// How many repos the last listing of the whole-account source `name`
+    /// saw (its `remote_account_repos` rows). Read-only.
+    pub fn remote_account_repo_count(&self, name: &str) -> Result<u64, CacheError> {
+        let count: i64 = self.connection().query_row(
+            "SELECT count(*) FROM remote_account_repos WHERE source = ?1",
+            [name],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// How many folders the items of the remote source `name` sit in,
+    /// counting every folder on the way down (`a/b/c.md` is two: `a` and
+    /// `a/b`). The listing keeps no folder rows of its own, so this is read
+    /// off the item paths. Read-only.
+    pub fn remote_folder_count(&self, name: &str) -> Result<u64, CacheError> {
+        let mut stmt = self
+            .connection()
+            .prepare("SELECT path FROM remote_items WHERE source = ?1")?;
+        let mut rows = stmt.query([name])?;
+        let mut folders = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            // Deepest folder first: once one is known, so are its parents.
+            for (at, _) in path.rmatch_indices('/') {
+                if !folders.insert(path[..at].to_string()) {
+                    break;
+                }
+            }
+        }
+        Ok(folders.len() as u64)
     }
 
     /// Every remote source, oldest first.

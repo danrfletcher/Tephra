@@ -586,7 +586,10 @@ pub fn behind_line(name: &str, behind: u64, fixes: u64) -> String {
 ///
 /// A list of local sources only is the table above, byte for byte. A source
 /// with a `kind` (GitHub) shows `indexing done/total` as its status, its
-/// `github:owner/repo` as the path and one detail line under it, then (when
+/// `github:owner/repo` as the path and one detail line under it (a whole
+/// account or whole Drive source, which carries a `scope`, shows
+/// `github (all repos)` as the path and its count, cache and last sync on
+/// the detail line, with no branch and no `.git`), then (when
 /// the source has a git clone) `<name>: N changes not pushed` and
 /// `<name>: behind by N` (`behind by N (Tephra fix)` when every one of the
 /// N commits is a link fix Tephra made, `behind by N (F Tephra fix)` when F
@@ -663,6 +666,18 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
             continue;
         }
         let status = remote_status(row);
+        // A whole-account source row (it carries `scope`) shows its scope
+        // where a single source shows `<kind>:<target>`, and has no branch
+        // and no clone to describe.
+        let scope = row.get("scope").and_then(Value::as_str);
+        let path = match scope {
+            Some(scope) => format!(
+                "{} ({})",
+                printable(str_field(row, "kind")),
+                printable(scope)
+            ),
+            None => path,
+        };
         out.push_str(&format!("{name:<20} {status:<status_width$} {path}\n"));
         let drive = str_field(row, "kind") == "drive";
         let branch = row
@@ -679,7 +694,21 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
             .get("last_scanned_at")
             .and_then(Value::as_i64)
             .map_or_else(|| "never".to_string(), format_time);
-        if drive {
+        if scope.is_some() {
+            // A whole source has its count (repos or folders), and no branch
+            // and no `.git`: it has no clone.
+            let (count, noun) = if drive {
+                (bytes("folder_count"), "folder")
+            } else {
+                (bytes("repo_count"), "repo")
+            };
+            let plural = if count == 1 { "" } else { "s" };
+            out.push_str(&format!(
+                "{:<20} {count} {noun}{plural}, cache {cache}, cached {} bytes, last sync {synced}\n",
+                "",
+                bytes("cache_bytes"),
+            ));
+        } else if drive {
             // A Drive folder has no branch and no clone.
             out.push_str(&format!(
                 "{:<20} cache {cache}, cached {} bytes, last sync {synced}\n",

@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -32011,
+    "message": "adding a whole GitHub account is not available yet: nothing was added and GitHub was not called (to add one repository, give owner/repo)"
+  }
+}

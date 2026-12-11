@@ -1,0 +1,20 @@
+NAME                 STATUS    PATH
+notes                active    /home/dan/Notes
+atlas                active    github:danrfletcher/atlas
+                     branch main, cache on, cached 2048 bytes, .git 4096 bytes, last sync T1700000000
+gh-all               active    github (all repos)
+                     42 repos, cache on, cached 0 bytes, last sync T1700000000
+gh-narrow            active    github (all repos · forks off · orgs off)
+                     1 repo, cache on, cached 1536 bytes, last sync T1700000000
+gh-forks             active    github (all repos · forks off)
+                     7 repos, cache on, cached 0 bytes, last sync T1700000000
+gh-orgs              active    github (all repos · orgs off)
+                     0 repos, cache on, cached 0 bytes, last sync T1700000000
+dr-all               active    drive (all of Drive)
+                     310 folders, cache on, cached 0 bytes, last sync T1700000000
+dr-narrow            active    drive (all of Drive · shared drives off · shared with me off)
+                     1 folder, cache on, cached 900 bytes, last sync T1700000000
+dr-nosd              active    drive (all of Drive · shared drives off)
+                     12 folders, cache on, cached 0 bytes, last sync T1700000000
+dr-nosw              active    drive (all of Drive · shared with me off)
+                     5 folders, cache on, cached 0 bytes, last sync T1700000000

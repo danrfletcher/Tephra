@@ -49,7 +49,9 @@ use crate::registry::{
     SourceRegistry,
 };
 use crate::remote::safe_path::safe_segment;
-use crate::remote_github::{hhmm_utc, now_secs, printable, refused, IndexJob, DRIVE_KIND};
+use crate::remote_github::{
+    hhmm_utc, now_secs, printable, refused, IndexJob, RemoteAddError, DRIVE_KIND,
+};
 
 const SHEET_MIME: &str = "application/vnd.google-apps.spreadsheet";
 const SLIDES_MIME: &str = "application/vnd.google-apps.presentation";
@@ -456,6 +458,33 @@ pub(crate) fn parse_folder(text: &str) -> Result<FolderSpec, RegistryError> {
     Ok(FolderSpec::Bare(trimmed.to_string()))
 }
 
+/// The two switches of a whole-Drive `source.add_drive`, on unless the
+/// caller turned them off. `include_shared_drives: false` leaves out the
+/// Shared Drives; `include_shared_with_me: false` leaves out what is shared
+/// with the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriveScope {
+    pub include_shared_drives: bool,
+    pub include_shared_with_me: bool,
+}
+
+impl Default for DriveScope {
+    fn default() -> Self {
+        DriveScope {
+            include_shared_drives: true,
+            include_shared_with_me: true,
+        }
+    }
+}
+
+/// What a whole-Drive `source.add_drive` that passed its checks answers
+/// until the listing exists: a plain refusal, with no `data.reason`.
+pub(crate) const WHOLE_DRIVE_REFUSAL: &str = "adding the whole Google Drive is not available yet: nothing was added and Google was not called (to add one folder, give the folder)";
+
+/// The target of a whole-Drive source in `remote_sources.target` (no folder
+/// id can look like it).
+pub const WHOLE_DRIVE_TARGET: &str = "@drive";
+
 /// What `source.add_drive` answers.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DriveAddWire {
@@ -638,10 +667,19 @@ impl SourceRegistry {
 
     /// `source.add_drive`: registers ONE picked folder and takes its listing
     /// (see the module doc). Blocking: call it from a blocking thread.
+    ///
+    /// With `folder_text` left out (`None`) the call is the whole-Drive form
+    /// (`scope` holds its two switches). This version only checks the name
+    /// (`invalid_name`, then `name_taken`) and then refuses plainly, with no
+    /// `reason`: nothing is stored and Google is not called, not even for
+    /// the credential. A switch turned off belongs to the whole-Drive form
+    /// only; [`crate::rpc::dispatch`] refuses it with a folder before this
+    /// is reached.
     pub fn register_drive(
         &self,
         name: &str,
-        folder_text: &str,
+        folder_text: Option<&str>,
+        scope: DriveScope,
     ) -> Result<DriveAddWire, RegistryError> {
         // 1. What needs no network.
         check_source_name(name).map_err(|why| {
@@ -650,21 +688,20 @@ impl SourceRegistry {
                 format!("\"{}\" is not a usable source name: {why}", printable(name)),
             )
         })?;
+        let Some(folder_text) = folder_text else {
+            self.ensure_name_free(name)?;
+            tracing::info!(
+                source = %name,
+                include_shared_drives = scope.include_shared_drives,
+                include_shared_with_me = scope.include_shared_with_me,
+                "whole-Drive add refused: not available yet"
+            );
+            return Err(RegistryError::Remote(RemoteAddError::Failed(
+                WHOLE_DRIVE_REFUSAL.to_string(),
+            )));
+        };
         let spec = parse_folder(folder_text)?;
-        let lowered = name.to_lowercase();
-        {
-            let cache = self.cache.lock().unwrap();
-            if cache
-                .list_sources()?
-                .iter()
-                .any(|r| r.name.to_lowercase() == lowered)
-            {
-                return Err(refused(
-                    "name_taken",
-                    format!("a source named \"{name}\" (or differing only in case) already exists"),
-                ));
-            }
-        }
+        self.ensure_name_free(name)?;
         let Some(hub) = self.remote.get().cloned() else {
             return Err(refused(
                 "auth_required",

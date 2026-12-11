@@ -185,8 +185,10 @@ mod remove_contract {
         let added = run(
             Command::SourceAddGithub {
                 name: "g".to_string(),
-                repo: REPO.to_string(),
+                repo: Some(REPO.to_string()),
                 branch: None,
+                include_orgs: true,
+                include_forks: true,
             },
             true,
         );

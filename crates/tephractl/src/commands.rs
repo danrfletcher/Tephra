@@ -115,10 +115,32 @@ pub fn execute_with_terminal<R: BufRead, W: Write>(
 ) -> CommandOutcome {
     match command {
         Command::SourceAdd { name, path } => source_add(name, path, json, client),
-        Command::SourceAddDrive { name, folder } => source_add_drive(name, folder, json, client),
-        Command::SourceAddGithub { name, repo, branch } => {
-            source_add_github(name, repo, branch.as_deref(), json, client)
-        }
+        Command::SourceAddDrive {
+            name,
+            folder,
+            include_shared_drives,
+            include_shared_with_me,
+        } => source_add_drive(
+            name,
+            folder.as_deref(),
+            (*include_shared_drives, *include_shared_with_me),
+            json,
+            client,
+        ),
+        Command::SourceAddGithub {
+            name,
+            repo,
+            branch,
+            include_orgs,
+            include_forks,
+        } => source_add_github(
+            name,
+            repo.as_deref(),
+            branch.as_deref(),
+            (*include_orgs, *include_forks),
+            json,
+            client,
+        ),
         Command::SourcePromote { name, path } => source_promote(name, path, json, client),
         Command::SourceUnpromote { name } => source_unpromote(name, json, client),
         Command::SourceRename { old, new } => source_rename(old, new, json, client),
@@ -223,21 +245,37 @@ fn source_add(name: &str, path: &str, json: bool, client: &RpcClient) -> Command
     }
 }
 
-/// `source add github <name> <owner/repo> [--branch <b>]`: one
-/// `source.add_github` call. The daemon lists the repo's whole tree at one
-/// commit before it answers; the text index then runs in the background, so
-/// a refusal prints the daemon's plain reason and exits 1 with nothing
+/// `source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs]
+/// [--no-forks]`: one `source.add_github` call. With a repo the daemon lists
+/// the repo's whole tree at one commit before it answers; the text index
+/// then runs in the background. With no repo it is the whole account. A
+/// refusal prints the daemon's plain reason and exits 1 with nothing
 /// registered.
+///
+/// The params hold `name`, then only what the person gave: `repo` and
+/// `branch` when there are some, and a switch key (`include_orgs`,
+/// `include_forks`) only when the switch was turned off (`false`), so a
+/// single-repo call is exactly what it was before the switches existed.
 fn source_add_github(
     name: &str,
-    repo: &str,
+    repo: Option<&str>,
     branch: Option<&str>,
+    (include_orgs, include_forks): (bool, bool),
     json: bool,
     client: &RpcClient,
 ) -> CommandOutcome {
-    let mut params = json!({"name": name, "repo": repo});
+    let mut params = json!({"name": name});
+    if let Some(repo) = repo {
+        params["repo"] = json!(repo);
+    }
     if let Some(branch) = branch {
         params["branch"] = json!(branch);
+    }
+    if !include_orgs {
+        params["include_orgs"] = json!(false);
+    }
+    if !include_forks {
+        params["include_forks"] = json!(false);
     }
     match client.call("source.add_github", params) {
         Ok(result) => CommandOutcome::ok(json_or(
@@ -249,12 +287,32 @@ fn source_add_github(
     }
 }
 
-/// `source add drive <name> <folder>`: one `source.add_drive` call. The
+/// `source add drive <name> [<folder>] [--no-shared-drives]
+/// [--no-shared-with-me]`: one `source.add_drive` call. With a folder the
 /// daemon checks the credential and the folder and lists the whole folder
-/// before it answers; the text index then runs in the background. A refusal
-/// prints the daemon's plain reason and exits 1 with nothing registered.
-fn source_add_drive(name: &str, folder: &str, json: bool, client: &RpcClient) -> CommandOutcome {
-    match client.call("source.add_drive", json!({"name": name, "folder": folder})) {
+/// before it answers; the text index then runs in the background. With no
+/// folder it is the whole Drive. A refusal prints the daemon's plain reason
+/// and exits 1 with nothing registered. Like the GitHub call, the params
+/// hold `name`, the `folder` when there is one, and a switch key only when
+/// the switch was turned off.
+fn source_add_drive(
+    name: &str,
+    folder: Option<&str>,
+    (include_shared_drives, include_shared_with_me): (bool, bool),
+    json: bool,
+    client: &RpcClient,
+) -> CommandOutcome {
+    let mut params = json!({"name": name});
+    if let Some(folder) = folder {
+        params["folder"] = json!(folder);
+    }
+    if !include_shared_drives {
+        params["include_shared_drives"] = json!(false);
+    }
+    if !include_shared_with_me {
+        params["include_shared_with_me"] = json!(false);
+    }
+    match client.call("source.add_drive", params) {
         Ok(result) => CommandOutcome::ok(json_or(
             &result,
             || render::render_drive_source_added(&result),

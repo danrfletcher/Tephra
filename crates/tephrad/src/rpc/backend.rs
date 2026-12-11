@@ -23,6 +23,8 @@ use tephra_cache::{Cache, SourceRow, SourceStatus};
 use tephra_graph::{Edge, ResolveError, ResolveResult, UnitGraph};
 
 use crate::registry::{RegistryError, SourceListing, SourceRegistry};
+use crate::remote_drive::DriveScope;
+use crate::remote_github::GithubScope;
 use crate::scan::ScanStats;
 pub use crate::search::all_blocks::AllBlocksHitWire;
 pub use crate::search::in_file::InFileSearchWire;
@@ -293,6 +295,28 @@ pub struct RemoteRowWire {
     pub attention: Vec<HeldItemWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_reason: Option<String>,
+    /// The keys only a whole-account source (a whole GitHub account or a
+    /// whole Drive) adds to its row; left out for any other, so a local row,
+    /// a single-repo row and a single-folder row keep their wire shape.
+    #[serde(flatten)]
+    pub whole: Option<WholeRowWire>,
+}
+
+/// What a whole-account source's `source.list` row has besides the keys of
+/// a remote row: `branch` is `null` there (it has no one branch) and so is
+/// `head_sha` (it has no one commit); `scope` says what the source covers
+/// and the count is `repo_count` (GitHub) or `folder_count` (Drive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WholeRowWire {
+    /// Always `null`: a whole-account source is not at one commit.
+    pub head_sha: Option<String>,
+    /// The scope as words, without the kind: `all repos · forks off`,
+    /// `all of Drive`.
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_count: Option<u64>,
 }
 
 /// One item of a Drive source that needs attention, in a `source.list` row.
@@ -327,12 +351,18 @@ impl From<SourceListing> for SourceRowWire {
         wire.status = status;
         if let Some(remote) = l.remote {
             wire.path = format!("{}:{}", remote.kind, remote.repo);
+            let kind_is_drive = remote.kind == crate::remote_github::DRIVE_KIND;
             wire.status = remote.status;
             wire.last_scanned_at = remote.last_sync_at;
             wire.remote = Some(RemoteRowWire {
                 kind: remote.kind,
                 repo: remote.repo,
-                branch: remote.branch,
+                // A whole-account source is on no one branch.
+                branch: if remote.whole.is_some() {
+                    None
+                } else {
+                    remote.branch
+                },
                 cache: remote.cache,
                 cache_bytes: remote.cache_bytes,
                 git_bytes: remote.git_bytes,
@@ -350,6 +380,12 @@ impl From<SourceListing> for SourceRowWire {
                     .map(|(path, reason)| HeldItemWire { path, reason })
                     .collect(),
                 status_reason: remote.status_reason,
+                whole: remote.whole.map(|w| WholeRowWire {
+                    head_sha: None,
+                    scope: w.scope,
+                    repo_count: (!kind_is_drive).then_some(w.count),
+                    folder_count: kind_is_drive.then_some(w.count),
+                }),
             });
         }
         wire
@@ -393,24 +429,28 @@ pub trait SourceBackend: Send + Sync {
     }
     fn list(&self) -> Result<Vec<SourceRowWire>, String>;
     fn rescan(&self, name: &str) -> Result<ScanStatsWire, String>;
-    /// `source.add_github` (PR-5): one repository on one branch. The
+    /// `source.add_github` (PR-5): one repository on one branch, or with
+    /// `repo` left out the whole account (`scope` holds its switches). The
     /// default refuses, so a test double needn't implement it.
     fn register_github(
         &self,
         _name: &str,
-        _repo: &str,
+        _repo: Option<&str>,
         _branch: Option<&str>,
+        _scope: GithubScope,
     ) -> Result<serde_json::Value, PromoteRpcError> {
         Err(PromoteRpcError::Failed(
             "source.add_github is not supported by this source backend".to_string(),
         ))
     }
-    /// `source.add_drive` (PR-10): one picked Drive folder. The default
+    /// `source.add_drive` (PR-10): one picked Drive folder, or with `folder`
+    /// left out the whole Drive (`scope` holds its switches). The default
     /// refuses, so a test double needn't implement it.
     fn register_drive(
         &self,
         _name: &str,
-        _folder: &str,
+        _folder: Option<&str>,
+        _scope: DriveScope,
     ) -> Result<serde_json::Value, PromoteRpcError> {
         Err(PromoteRpcError::Failed(
             "source.add_drive is not supported by this source backend".to_string(),
@@ -591,10 +631,11 @@ impl SourceBackend for SourceRegistry {
     fn register_github(
         &self,
         name: &str,
-        repo: &str,
+        repo: Option<&str>,
         branch: Option<&str>,
+        scope: GithubScope,
     ) -> Result<serde_json::Value, PromoteRpcError> {
-        SourceRegistry::register_github(self, name, repo, branch)
+        SourceRegistry::register_github(self, name, repo, branch, scope)
             .map(|added| serde_json::to_value(added).expect("RemoteAddWire always serializes"))
             .map_err(|e| match e {
                 RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
@@ -611,9 +652,10 @@ impl SourceBackend for SourceRegistry {
     fn register_drive(
         &self,
         name: &str,
-        folder: &str,
+        folder: Option<&str>,
+        scope: DriveScope,
     ) -> Result<serde_json::Value, PromoteRpcError> {
-        SourceRegistry::register_drive(self, name, folder)
+        SourceRegistry::register_drive(self, name, folder, scope)
             .map(|added| serde_json::to_value(added).expect("DriveAddWire always serializes"))
             .map_err(|e| match e {
                 RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {

@@ -22,8 +22,10 @@ fn run(args: &[&str]) -> Result<ParsedArgs, ArgsError> {
 fn github(name: &str, repo: &str, branch: Option<&str>) -> Command {
     Command::SourceAddGithub {
         name: name.to_string(),
-        repo: repo.to_string(),
+        repo: Some(repo.to_string()),
         branch: branch.map(str::to_string),
+        include_orgs: true,
+        include_forks: true,
     }
 }
 
@@ -185,8 +187,8 @@ fn more_than_two_positionals_or_stray_flags_are_errors() {
 // ---- a local source literally named `github` -------------------------------
 
 #[test]
-fn one_argument_after_github_adds_a_local_source_named_github() {
-    let parsed = run(&["source", "add", "github", "/home/dan/gh-notes"]).unwrap();
+fn a_local_source_named_github_takes_local() {
+    let parsed = run(&["source", "add", "--local", "github", "/home/dan/gh-notes"]).unwrap();
     assert_eq!(
         parsed.command,
         Command::SourceAdd {
@@ -195,17 +197,26 @@ fn one_argument_after_github_adds_a_local_source_named_github() {
         }
     );
     // Flags still follow, as for any local add.
-    let parsed = run(&["source", "add", "github", "/home/dan/gh-notes", "--json"]).unwrap();
+    let parsed = run(&[
+        "source",
+        "add",
+        "--local",
+        "github",
+        "/home/dan/gh-notes",
+        "--json",
+    ])
+    .unwrap();
     assert!(parsed.json);
-    // A relative path, even one that looks like a repo name, is still the
-    // single-argument form.
-    let parsed = run(&["source", "add", "github", "atlas"]).unwrap();
-    assert_eq!(
-        parsed.command,
-        Command::SourceAdd {
-            name: "github".to_string(),
-            path: "atlas".to_string(),
-        }
+}
+
+#[test]
+fn the_old_one_argument_habit_fails_on_the_name_rule_and_points_at_local() {
+    // `source add github /path` is the GitHub form now: `/path` is its name.
+    let err = run(&["source", "add", "github", "/home/dan/gh-notes"]).unwrap_err();
+    assert!(err.0.contains("invalid source name"), "{err}");
+    assert!(
+        err.0.contains("tephractl source add --local <name> <path>"),
+        "{err}"
     );
 }
 
@@ -222,12 +233,21 @@ fn two_arguments_after_github_are_always_the_github_form() {
 
 #[test]
 fn branch_is_not_a_local_flag_and_a_bare_add_github_is_an_error() {
-    let err = run(&["source", "add", "github", "/home/dan/x", "--branch", "b"]).unwrap_err();
+    let err = run(&[
+        "source",
+        "add",
+        "--local",
+        "github",
+        "/home/dan/x",
+        "--branch",
+        "b",
+    ])
+    .unwrap_err();
     assert!(err.0.contains("unrecognized argument: --branch"), "{err}");
     let err = run(&["source", "add", "github"]).unwrap_err();
-    assert!(err.0.contains("source add requires"), "{err}");
+    assert!(err.0.contains("source add github requires <name>"), "{err}");
     let err = run(&["source", "add", "github", "--json"]).unwrap_err();
-    assert!(err.0.contains("source add requires"), "{err}");
+    assert!(err.0.contains("source add github requires <name>"), "{err}");
 }
 
 #[test]
@@ -333,7 +353,7 @@ fn daemon_refusals_print_the_plain_reason_exit_1_and_nothing_on_stdout() {
         ),
         (
             "source_add_github_refused_pick_one_repo",
-            "\"danrfletcher\" is not one repository: give owner/repo (pick one repo; a whole account or a list of repos cannot be added)",
+            "\"danrfletcher\" is not one repository: give owner/repo (pick one repo: an owner alone, a wildcard, a URL or a path inside a repo is not one)",
         ),
     ] {
         let server = respond(fixture);
@@ -446,7 +466,11 @@ fn a_local_listing_keeps_its_layout() {
 }
 
 #[test]
-fn usage_documents_the_github_form_and_the_local_github_rule() {
-    assert!(cli::USAGE.contains("tephractl source add github <name> <owner/repo> [--branch <b>]"));
-    assert!(cli::USAGE.contains("source add github <path>"));
+fn usage_documents_the_github_form_the_switches_and_local() {
+    assert!(cli::USAGE.contains(
+        "tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks]"
+    ));
+    assert!(cli::USAGE.contains("tephractl source add --local <name> <path>"));
+    assert!(cli::USAGE.contains("--no-orgs"));
+    assert!(cli::USAGE.contains("--no-forks"));
 }

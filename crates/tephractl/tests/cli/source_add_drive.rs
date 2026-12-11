@@ -22,7 +22,9 @@ fn run(args: &[&str]) -> Result<ParsedArgs, ArgsError> {
 fn drive(name: &str, folder: &str) -> Command {
     Command::SourceAddDrive {
         name: name.to_string(),
-        folder: folder.to_string(),
+        folder: Some(folder.to_string()),
+        include_shared_drives: true,
+        include_shared_with_me: true,
     }
 }
 
@@ -103,8 +105,17 @@ fn stray_flags_and_a_third_positional_are_errors() {
 }
 
 #[test]
-fn one_argument_after_drive_adds_a_local_source_named_drive() {
-    let parsed = run(&["source", "add", "drive", "/home/dan/drive-notes"]).unwrap();
+fn a_local_source_named_drive_takes_local_and_nothing_else_does() {
+    // `source add drive <x>` is always the Drive form now: the one-argument
+    // habit names a Drive called `<x>` (a path is no name), with the hint.
+    let err = run(&["source", "add", "drive", "/home/dan/drive-notes"]).unwrap_err();
+    assert!(err.0.contains("source name"), "{err}");
+    assert!(
+        err.0.contains("tephractl source add --local <name> <path>"),
+        "{err}"
+    );
+    let local = |args: &[&str]| run(args).unwrap();
+    let parsed = local(&["source", "add", "--local", "drive", "/home/dan/drive-notes"]);
     assert_eq!(
         parsed.command,
         Command::SourceAdd {
@@ -112,12 +123,8 @@ fn one_argument_after_drive_adds_a_local_source_named_drive() {
             path: "/home/dan/drive-notes".to_string(),
         }
     );
-    assert!(
-        run(&["source", "add", "drive", "/p", "--json"])
-            .unwrap()
-            .json
-    );
-    // Two arguments are always the Drive form, even when the name is `drive`.
+    assert!(local(&["source", "add", "--local", "drive", "/p", "--json"]).json);
+    // Two arguments are the Drive form, even when the name is `drive`.
     assert_eq!(
         run(&["source", "add", "drive", "drive", "Notes"])
             .unwrap()
@@ -125,7 +132,7 @@ fn one_argument_after_drive_adds_a_local_source_named_drive() {
         drive("drive", "Notes")
     );
     let err = run(&["source", "add", "drive"]).unwrap_err();
-    assert!(err.0.contains("source add requires"), "{err}");
+    assert!(err.0.contains("source add drive requires <name>"), "{err}");
 }
 
 #[test]
@@ -222,6 +229,8 @@ fn source_list_shows_indexing_progress_then_the_rate_limit_note_and_no_git_or_br
 
 #[test]
 fn the_usage_text_documents_the_drive_form() {
-    assert!(cli::USAGE.contains("tephractl source add drive <name> <folder>"));
+    assert!(cli::USAGE.contains(
+        "tephractl source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me]"
+    ));
     assert!(cli::USAGE.contains("DRIVE SOURCES:"));
 }

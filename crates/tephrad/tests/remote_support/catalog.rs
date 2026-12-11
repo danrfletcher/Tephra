@@ -16,6 +16,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tephra_cache::{Cache, NewRemoteItem, NewRemoteSource};
 use tephra_remote::testing::GithubLimit;
 
 use super::world::{World, DRIVE_FOLDER, DRIVE_SOURCE, GITHUB_SOURCE};
@@ -62,6 +63,10 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "refusals at add",
             run: refusals_at_add,
+        },
+        Scenario {
+            name: "whole sources",
+            run: whole_sources,
         },
         Scenario {
             name: "signed out",
@@ -372,6 +377,110 @@ fn refusals_at_add() -> Run {
         samples: out,
         world: w,
     }
+}
+
+/// The call shapes of a whole-account source (tephra-3 PR-2): the plain
+/// refusal, the two shape refusals, and the `source.list` row of a whole
+/// GitHub account and of a whole Drive. The rows are seeded the way the
+/// listing of a later change will write them (no call makes one yet).
+fn whole_sources() -> Run {
+    let w = World::start();
+    let mut out = Vec::new();
+    out.push(call(
+        "source.add_github refused: whole account",
+        w.call(
+            "source.add_github",
+            json!({ "name": "everything", "include_forks": false }),
+        ),
+    ));
+    out.push(call(
+        "source.add_github refused: branch without repo",
+        w.call(
+            "source.add_github",
+            json!({ "name": "everything", "branch": "main" }),
+        ),
+    ));
+    out.push(call(
+        "source.add_drive refused: whole drive",
+        w.call(
+            "source.add_drive",
+            json!({ "name": "all-drive", "include_shared_with_me": false }),
+        ),
+    ));
+    out.push(call(
+        "source.add_drive refused: switch with folder",
+        w.call(
+            "source.add_drive",
+            json!({ "name": "all-drive", "folder": DRIVE_FOLDER, "include_shared_drives": false }),
+        ),
+    ));
+    seed_whole(
+        &w,
+        ("everything", "github", "@account"),
+        &[],
+        "INSERT INTO remote_source_options (source, account, include_orgs, include_forks) \
+         VALUES ('everything', 'danrfletcher', 0, 0); \
+         INSERT INTO remote_account_repos (source, owner, repo) VALUES \
+         ('everything', 'danrfletcher', 'atlas'), ('everything', 'danrfletcher', 'tephra'), \
+         ('everything', 'danrfletcher', 'notes');",
+    );
+    seed_whole(
+        &w,
+        ("all-drive", "drive", "@drive"),
+        &["Notes/Plan.md", "Notes/2026/Roadmap.md", "Inbox/todo.md"],
+        "INSERT INTO remote_source_options (source, account, include_shared_with_me) \
+         VALUES ('all-drive', 'dan@example.com', 0);",
+    );
+    out.push(row(
+        &w,
+        "source.list row: github, whole account",
+        "everything",
+    ));
+    out.push(row(&w, "source.list row: drive, whole Drive", "all-drive"));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A whole-account source as the listing of a later change will store it:
+/// its `remote_sources` row (with `items` as its files) and `sql` for its
+/// options and the repos it saw.
+fn seed_whole(w: &World, (name, kind, target): (&str, &str, &str), items: &[&str], sql: &str) {
+    let items: Vec<NewRemoteItem<'_>> = items
+        .iter()
+        .map(|path| NewRemoteItem {
+            path,
+            kind: "prose",
+            sha: "",
+            size: Some(1),
+            file_id: Some(path),
+            revision: Some("1"),
+        })
+        .collect();
+    let cache = Cache::open(&w.d.cache_path).expect("open the cache");
+    cache
+        .add_remote_source(
+            &NewRemoteSource {
+                name,
+                kind,
+                target,
+                branch: None,
+                cursor: "",
+                now: 1_700_000_000,
+            },
+            &items,
+            1 << 20,
+        )
+        .expect("a whole source");
+    cache
+        .set_remote_index_complete(name, true, 1_700_000_000)
+        .expect("index complete");
+    drop(cache);
+    exec_sql(
+        &w.d.cache_path,
+        &format!("UPDATE remote_sources SET status = 'active' WHERE name = '{name}'; {sql}"),
+    );
 }
 
 fn signed_out() -> Run {

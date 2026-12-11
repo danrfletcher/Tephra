@@ -1,0 +1,8 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "error": {
+    "code": -32011,
+    "message": "adding the whole Google Drive is not available yet: nothing was added and Google was not called (to add one folder, give the folder)"
+  }
+}
