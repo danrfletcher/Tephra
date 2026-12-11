@@ -19,9 +19,9 @@ pub const USAGE: &str = "\
 tephractl - command-line client for the tephrad daemon
 
 USAGE:
-    tephractl source add <name> <path> [--json]
-    tephractl source add github <name> <owner/repo> [--branch <b>] [--json]
-    tephractl source add drive <name> <folder> [--json]
+    tephractl source add <name> <path> [--no-wait] [--json]
+    tephractl source add github <name> <owner/repo> [--branch <b>] [--no-wait] [--json]
+    tephractl source add drive <name> <folder> [--no-wait] [--json]
     tephractl source promote <name> <path> [--json]
     tephractl source unpromote <name> [--json]
     tephractl source rename <old> <new> [--json]
@@ -53,6 +53,23 @@ USAGE:
     tephractl auth status [--json]
     tephractl auth logout github|google
     tephractl -h | --help
+
+ADD PROGRESS:
+    source add (all three forms) returns as soon as the daemon has registered the source;
+                          indexing carries on in the daemon. On an interactive terminal the
+                          command then follows it: a spinner (Counting files...) while the
+                          files are counted, then a progress bar with a percentage and
+                          done/total, polling `source list` about every 250 ms, until the
+                          source is indexed. Ctrl-C stops watching and exits 0: the daemon keeps
+                          indexing. Exit 1 if tephrad becomes unreachable (the source stays
+                          registered: run `tephractl status`), the source goes offline or
+                          permission_denied, or another client removes it.
+    --no-wait             Do not follow the index: print one line and return at once. --json (the
+                          daemon's answer, unchanged) and a stdout that is not a terminal do the
+                          same. Only the three `source add` forms take it, in any position
+                          among their trailing flags.
+    `source list` and `status` show `indexing done/total` for a local source that is still being
+    indexed (its wire status stays `active`), then `active`.
 
 GITHUB SOURCES:
     source add github <name> <owner/repo> [--branch <b>]
@@ -288,6 +305,9 @@ pub enum Command {
     SourceAdd {
         name: String,
         path: String,
+        /// `--no-wait`: return right after the add call, never watch the
+        /// index.
+        no_wait: bool,
     },
     /// `source add github <name> <owner/repo> [--branch <b>]`: one repo, one
     /// branch (`None`: the repo's default branch).
@@ -295,12 +315,16 @@ pub enum Command {
         name: String,
         repo: String,
         branch: Option<String>,
+        /// `--no-wait`, as for [`Command::SourceAdd`].
+        no_wait: bool,
     },
     /// `source add drive <name> <folder>`: one Drive folder (a path from My
     /// Drive, an id or a URL).
     SourceAddDrive {
         name: String,
         folder: String,
+        /// `--no-wait`, as for [`Command::SourceAdd`].
+        no_wait: bool,
     },
     /// `source remove <name> [--force]`. A GitHub or Drive source that
     /// holds work the remote does not have is refused unless `force`,
@@ -610,6 +634,26 @@ fn parse_trailing_flags<'a>(
     Ok((json, addr))
 }
 
+/// [`parse_trailing_flags`] for the three `source add` forms, which also take
+/// `--no-wait` (in any position among the trailing flags). No other command
+/// accepts it: everywhere else it is an unrecognized argument.
+fn parse_add_trailing_flags<'a>(
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> Result<(bool, Option<String>, bool), ArgsError> {
+    let mut json = false;
+    let mut addr = None;
+    let mut no_wait = false;
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--json" => json = true,
+            "--addr" => addr = Some(take_value(iter, "--addr")?),
+            "--no-wait" => no_wait = true,
+            other => return Err(ArgsError(format!("unrecognized argument: {other}"))),
+        }
+    }
+    Ok((json, addr, no_wait))
+}
+
 fn parse_source<'a>(
     iter: &mut impl Iterator<Item = &'a str>,
 ) -> Result<(Command, bool, Option<String>), ArgsError> {
@@ -637,8 +681,16 @@ fn parse_source<'a>(
                 .next()
                 .ok_or_else(|| ArgsError("source add requires <name> <path>".to_string()))?
                 .to_string();
-            let (json, addr) = parse_trailing_flags(iter)?;
-            Ok((Command::SourceAdd { name, path }, json, addr))
+            let (json, addr, no_wait) = parse_add_trailing_flags(iter)?;
+            Ok((
+                Command::SourceAdd {
+                    name,
+                    path,
+                    no_wait,
+                },
+                json,
+                addr,
+            ))
         }
         "promote" => {
             let name = iter
@@ -723,11 +775,12 @@ fn parse_source_add_github<'a>(
         1 => {
             // A local source named "github".
             let mut tail = rest[1..].iter().copied();
-            let (json, addr) = parse_trailing_flags(&mut tail)?;
+            let (json, addr, no_wait) = parse_add_trailing_flags(&mut tail)?;
             Ok((
                 Command::SourceAdd {
                     name: "github".to_string(),
                     path: rest[0].to_string(),
+                    no_wait,
                 },
                 json,
                 addr,
@@ -741,10 +794,12 @@ fn parse_source_add_github<'a>(
             let mut json = false;
             let mut addr = None;
             let mut branch = None;
+            let mut no_wait = false;
             let mut tail = rest[2..].iter().copied();
             while let Some(arg) = tail.next() {
                 match arg {
                     "--json" => json = true,
+                    "--no-wait" => no_wait = true,
                     "--addr" => addr = Some(take_value(&mut tail, "--addr")?),
                     "--branch" => {
                         if branch.is_some() {
@@ -761,7 +816,16 @@ fn parse_source_add_github<'a>(
                     }
                 }
             }
-            Ok((Command::SourceAddGithub { name, repo, branch }, json, addr))
+            Ok((
+                Command::SourceAddGithub {
+                    name,
+                    repo,
+                    branch,
+                    no_wait,
+                },
+                json,
+                addr,
+            ))
         }
         _ => Err(ArgsError(
             "source add github takes <name> <owner/repo>: pick one repo".to_string(),
@@ -784,11 +848,12 @@ fn parse_source_add_drive<'a>(
         )),
         1 => {
             let mut tail = rest[1..].iter().copied();
-            let (json, addr) = parse_trailing_flags(&mut tail)?;
+            let (json, addr, no_wait) = parse_add_trailing_flags(&mut tail)?;
             Ok((
                 Command::SourceAdd {
                     name: "drive".to_string(),
                     path: rest[0].to_string(),
+                    no_wait,
                 },
                 json,
                 addr,
@@ -805,8 +870,16 @@ fn parse_source_add_drive<'a>(
                 ));
             }
             let mut tail = rest[2..].iter().copied();
-            let (json, addr) = parse_trailing_flags(&mut tail)?;
-            Ok((Command::SourceAddDrive { name, folder }, json, addr))
+            let (json, addr, no_wait) = parse_add_trailing_flags(&mut tail)?;
+            Ok((
+                Command::SourceAddDrive {
+                    name,
+                    folder,
+                    no_wait,
+                },
+                json,
+                addr,
+            ))
         }
         _ => Err(ArgsError(
             "source add drive takes <name> <folder>: quote a folder that has spaces".to_string(),
@@ -1676,6 +1749,7 @@ mod tests {
             Command::SourceAdd {
                 name: "notes".to_string(),
                 path: "/home/dan/Notes".to_string(),
+                no_wait: false,
             }
         );
         assert!(!parsed.json);
@@ -1732,6 +1806,7 @@ mod tests {
             Command::SourceAdd {
                 name: "notes".to_string(),
                 path: "/home/dan/Notes".to_string(),
+                no_wait: false,
             }
         );
         assert!(parsed.json);

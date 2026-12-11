@@ -23,6 +23,7 @@ fn source_add_happy_path() {
         Command::SourceAdd {
             name: "notes".to_string(),
             path: "/home/dan/Notes".to_string(),
+            no_wait: false,
         }
     );
 }
@@ -350,4 +351,166 @@ fn the_usage_text_names_force_for_source_remove() {
         .find(|l| l.contains("source remove"))
         .expect("a usage line for source remove");
     assert!(line.contains("--force"), "{line}");
+}
+
+// ---- PR-4 G2: `--no-wait` ------------------------------------------------------
+
+/// The three `source add` forms, as argv without the trailing flags.
+fn add_forms() -> Vec<(Vec<&'static str>, Command)> {
+    vec![
+        (
+            vec!["source", "add", "notes", "/home/dan/Notes"],
+            Command::SourceAdd {
+                name: "notes".to_string(),
+                path: "/home/dan/Notes".to_string(),
+                no_wait: true,
+            },
+        ),
+        (
+            vec!["source", "add", "github", "g", "o/r"],
+            Command::SourceAddGithub {
+                name: "g".to_string(),
+                repo: "o/r".to_string(),
+                branch: None,
+                no_wait: true,
+            },
+        ),
+        (
+            vec!["source", "add", "drive", "d", "Notes/2026"],
+            Command::SourceAddDrive {
+                name: "d".to_string(),
+                folder: "Notes/2026".to_string(),
+                no_wait: true,
+            },
+        ),
+    ]
+}
+
+#[test]
+fn no_wait_is_parsed_by_all_three_forms_in_either_order_with_json_and_addr() {
+    for (base, expected) in add_forms() {
+        let with = |tail: &[&str]| {
+            let mut argv = base.clone();
+            argv.extend_from_slice(tail);
+            run(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"))
+        };
+
+        let alone = with(&["--no-wait"]);
+        assert_eq!(alone.command, expected, "{base:?}");
+        assert!(!alone.json);
+        assert_eq!(alone.addr, None);
+
+        let before_json = with(&["--no-wait", "--json"]);
+        assert_eq!(before_json.command, expected);
+        assert!(before_json.json);
+
+        let after_json = with(&["--json", "--no-wait"]);
+        assert_eq!(after_json.command, expected);
+        assert!(after_json.json);
+
+        let with_addr = with(&["--addr", "127.0.0.1:9", "--no-wait", "--json"]);
+        assert_eq!(with_addr.command, expected);
+        assert_eq!(with_addr.addr.as_deref(), Some("127.0.0.1:9"));
+        assert!(with_addr.json);
+
+        let addr_last = with(&["--json", "--no-wait", "--addr", "127.0.0.1:9"]);
+        assert_eq!(addr_last.command, expected);
+        assert_eq!(addr_last.addr.as_deref(), Some("127.0.0.1:9"));
+    }
+}
+
+#[test]
+fn no_wait_sits_among_the_github_branch_flag_in_any_position() {
+    let parsed = run(&[
+        "source",
+        "add",
+        "github",
+        "g",
+        "o/r",
+        "--no-wait",
+        "--branch",
+        "dev",
+    ])
+    .unwrap();
+    assert_eq!(
+        parsed.command,
+        Command::SourceAddGithub {
+            name: "g".to_string(),
+            repo: "o/r".to_string(),
+            branch: Some("dev".to_string()),
+            no_wait: true,
+        }
+    );
+    let parsed = run(&[
+        "source",
+        "add",
+        "github",
+        "g",
+        "o/r",
+        "--branch",
+        "dev",
+        "--no-wait",
+    ])
+    .unwrap();
+    assert!(matches!(
+        parsed.command,
+        Command::SourceAddGithub { no_wait: true, .. }
+    ));
+}
+
+#[test]
+fn a_local_source_named_github_or_drive_takes_no_wait_too() {
+    for name in ["github", "drive"] {
+        let parsed = run(&["source", "add", name, "/p", "--no-wait"]).unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::SourceAdd {
+                name: name.to_string(),
+                path: "/p".to_string(),
+                no_wait: true,
+            }
+        );
+    }
+}
+
+#[test]
+fn without_the_flag_no_wait_is_false_in_every_form() {
+    for (base, _) in add_forms() {
+        let parsed = run(&base).unwrap();
+        match parsed.command {
+            Command::SourceAdd { no_wait, .. }
+            | Command::SourceAddGithub { no_wait, .. }
+            | Command::SourceAddDrive { no_wait, .. } => assert!(!no_wait, "{base:?}"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn no_wait_is_a_usage_error_on_every_other_command() {
+    let others: Vec<Vec<&str>> = vec![
+        vec!["source", "list", "--no-wait"],
+        vec!["source", "remove", "notes", "--no-wait"],
+        vec!["source", "promote", "p", "/x", "--no-wait"],
+        vec!["source", "unpromote", "p", "--no-wait"],
+        vec!["source", "rename", "a", "b", "--no-wait"],
+        vec!["status", "--no-wait"],
+        vec!["ls", "notes", "--no-wait"],
+        vec!["search", "q", "--no-wait"],
+        vec!["backlinks", "@n:a.md", "--no-wait"],
+        vec!["fixes", "--no-wait"],
+        vec!["cache", "status", "--no-wait"],
+        vec!["daemon", "status", "--no-wait"],
+        vec!["link", "resolve", "[[A]]", "--no-wait"],
+        // Not a trailing flag of `source add`: before the command it is
+        // not a command at all.
+        vec!["--no-wait", "source", "add", "notes", "/p"],
+    ];
+    for argv in others {
+        let err = run(&argv).expect_err(&format!("{argv:?} should not parse"));
+        assert!(
+            err.0.contains("--no-wait"),
+            "{argv:?}: the error should name the flag: {err}"
+        );
+    }
 }

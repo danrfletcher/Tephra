@@ -217,6 +217,7 @@ fn link_refactor_preview_then_apply_then_staleness_against_a_real_daemon() {
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: source.path().to_string_lossy().to_string(),
+            no_wait: false,
         },
         true,
         &client,
@@ -380,6 +381,7 @@ fn link_refactor_preview_renders_a_human_readable_diff_against_a_real_daemon() {
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: source.path().to_string_lossy().to_string(),
+            no_wait: false,
         },
         true,
         &client,
@@ -450,6 +452,7 @@ fn link_refactor_apply_renders_a_human_readable_summary_against_a_real_daemon() 
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: source.path().to_string_lossy().to_string(),
+            no_wait: false,
         },
         true,
         &client,

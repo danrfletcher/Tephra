@@ -187,6 +187,7 @@ mod remove_contract {
                 name: "g".to_string(),
                 repo: REPO.to_string(),
                 branch: None,
+                no_wait: false,
             },
             true,
         );

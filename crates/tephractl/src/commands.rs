@@ -1,6 +1,8 @@
 //! Wires `cli::Command` to `transport::RpcClient` calls and
 //! `render::*` output (G8). This is the only module that decides
-//! *which* JSON-RPC method a command calls and with what params; it
+//! *which* JSON-RPC method a command calls and with what params (the
+//! one exception: the three `source add` forms, whose add call and live
+//! progress view live in [`crate::progress`]); it
 //! owns no resolution/refactor/registry logic of its own — every
 //! verb here is a thin, typed wrapper over `RpcClient::call`
 //! (PR-7's fence: "no RPC methods or server-side logic"). Most
@@ -19,6 +21,7 @@ use std::io::{BufRead, IsTerminal, Write};
 use serde_json::{json, Value};
 
 use crate::cli::{BlockTarget, Command, InFileSearchScope};
+use crate::progress;
 use crate::render;
 use crate::since::Since;
 use crate::transport::{RpcCallError, RpcClient};
@@ -51,12 +54,17 @@ impl CommandOutcome {
     }
 }
 
+/// The daemon's answer as `--json` prints it: pretty-printed, one newline.
+pub(crate) fn json_text(value: &Value) -> String {
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+    )
+}
+
 fn json_or(value: &Value, rendered: impl FnOnce() -> String, json: bool) -> String {
     if json {
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-        )
+        json_text(value)
     } else {
         rendered()
     }
@@ -114,11 +122,12 @@ pub fn execute_with_terminal<R: BufRead, W: Write>(
     stdin_is_terminal: bool,
 ) -> CommandOutcome {
     match command {
-        Command::SourceAdd { name, path } => source_add(name, path, json, client),
-        Command::SourceAddDrive { name, folder } => source_add_drive(name, folder, json, client),
-        Command::SourceAddGithub { name, repo, branch } => {
-            source_add_github(name, repo, branch.as_deref(), json, client)
-        }
+        // Plain: this entry never watches the index and never looks at the
+        // terminal. `main.rs` runs `source add` through
+        // `progress::run_source_add` with the real process environment.
+        Command::SourceAdd { .. }
+        | Command::SourceAddDrive { .. }
+        | Command::SourceAddGithub { .. } => source_add(command, json, client),
         Command::SourcePromote { name, path } => source_promote(name, path, json, client),
         Command::SourceUnpromote { name } => source_unpromote(name, json, client),
         Command::SourceRename { old, new } => source_rename(old, new, json, client),
@@ -209,58 +218,22 @@ pub fn execute_with_terminal<R: BufRead, W: Write>(
     }
 }
 
-fn source_add(name: &str, path: &str, json: bool, client: &RpcClient) -> CommandOutcome {
-    // Wire param is "root" (`tephrad::rpc::dispatch::source_register`),
-    // not "path" — the CLI's own flag/display vocabulary ("path") is
-    // deliberately kept distinct from the wire field name here.
-    match client.call("source.register", json!({"name": name, "root": path})) {
-        Ok(stats) => CommandOutcome::ok(json_or(
-            &stats,
-            || render::render_source_added(name, path, &stats),
-            json,
-        )),
-        Err(e) => CommandOutcome::err(describe_error(&e)),
-    }
-}
-
-/// `source add github <name> <owner/repo> [--branch <b>]`: one
-/// `source.add_github` call. The daemon lists the repo's whole tree at one
-/// commit before it answers; the text index then runs in the background, so
-/// a refusal prints the daemon's plain reason and exits 1 with nothing
-/// registered.
-fn source_add_github(
-    name: &str,
-    repo: &str,
-    branch: Option<&str>,
-    json: bool,
-    client: &RpcClient,
-) -> CommandOutcome {
-    let mut params = json!({"name": name, "repo": repo});
-    if let Some(branch) = branch {
-        params["branch"] = json!(branch);
-    }
-    match client.call("source.add_github", params) {
-        Ok(result) => CommandOutcome::ok(json_or(
-            &result,
-            || render::render_github_source_added(&result),
-            json,
-        )),
-        Err(e) => CommandOutcome::err(describe_error(&e)),
-    }
-}
-
-/// `source add drive <name> <folder>`: one `source.add_drive` call. The
-/// daemon checks the credential and the folder and lists the whole folder
-/// before it answers; the text index then runs in the background. A refusal
-/// prints the daemon's plain reason and exits 1 with nothing registered.
-fn source_add_drive(name: &str, folder: &str, json: bool, client: &RpcClient) -> CommandOutcome {
-    match client.call("source.add_drive", json!({"name": name, "folder": folder})) {
-        Ok(result) => CommandOutcome::ok(json_or(
-            &result,
-            || render::render_drive_source_added(&result),
-            json,
-        )),
-        Err(e) => CommandOutcome::err(describe_error(&e)),
+/// `source add` in all three forms through [`progress::run_source_add`] with
+/// the plain environment: the add call and its rendering, no watching.
+fn source_add(command: &Command, json: bool, client: &RpcClient) -> CommandOutcome {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let exit_code = progress::run_source_add(
+        command,
+        json,
+        client,
+        progress::WatchEnv::plain(),
+        &mut out,
+        &mut err,
+    );
+    CommandOutcome {
+        exit_code,
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
     }
 }
 
@@ -892,7 +865,7 @@ fn print_prompt<W: Write>(
     let _ = out.flush();
 }
 
-fn describe_error(e: &RpcCallError) -> String {
+pub(crate) fn describe_error(e: &RpcCallError) -> String {
     e.to_string()
 }
 

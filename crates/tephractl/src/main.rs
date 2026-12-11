@@ -11,6 +11,7 @@ use tephractl::auth;
 use tephractl::cli::{self, Action};
 use tephractl::commands;
 use tephractl::daemon;
+use tephractl::progress;
 use tephractl::token;
 use tephractl::transport::{RpcClient, DEFAULT_ADDR};
 
@@ -86,6 +87,26 @@ fn main() -> ExitCode {
         .clone()
         .unwrap_or_else(|| DEFAULT_ADDR.to_string());
     let client = RpcClient::new(addr, bearer_token);
+
+    // `source add` follows the index on a terminal, so it writes as it goes
+    // (the header before the bar) instead of returning an outcome to print.
+    if progress::is_source_add(&parsed.command) {
+        let code = progress::run_source_add(
+            &parsed.command,
+            parsed.json,
+            &client,
+            progress::WatchEnv::process(),
+            &mut io::stdout(),
+            &mut io::stderr(),
+        );
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        return if code == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
 
     let mut stdin = BufReader::new(io::stdin());
     let outcome = commands::execute(&parsed.command, parsed.json, &client, &mut stdin);

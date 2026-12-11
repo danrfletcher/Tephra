@@ -1,0 +1,1 @@
+Registered source "notes" at /home/dan/Notes — indexing in background (run tephractl source list)

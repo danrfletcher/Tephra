@@ -1,0 +1,15 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "files_seen": 0,
+    "files_ignored": 0,
+    "units_written": 0,
+    "links_written": 0,
+    "tags_written": 0,
+    "blocks_written": 0,
+    "status": "active",
+    "index_done": 0,
+    "index_total": 0
+  }
+}
