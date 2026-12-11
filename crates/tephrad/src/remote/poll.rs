@@ -122,6 +122,11 @@ impl SourceRegistry {
         let Some(hub) = self.remote.get().cloned() else {
             return;
         };
+        // A whole-Drive source has no poller until PR-8: the single-root one
+        // would read `@drive` as a folder id.
+        if self.is_whole_drive(name) {
+            return;
+        }
         if !hub
             .polling
             .lock()

@@ -73,6 +73,9 @@ pub struct RemoteSourceRow {
     pub kind: String,
     /// `owner/repo` for GitHub.
     pub target: String,
+    /// The tracked branch of a GitHub source. For a Drive source, the id of
+    /// the Shared Drive its folder is in (`None` for a folder of My Drive,
+    /// one shared from somebody's My Drive, and a whole-Drive source).
     pub branch: Option<String>,
     pub cache: bool,
     pub status: String,
@@ -118,6 +121,8 @@ pub struct NewRemoteSource<'a> {
     pub name: &'a str,
     pub kind: &'a str,
     pub target: &'a str,
+    /// As [`RemoteSourceRow::branch`]: a GitHub source's branch, or the
+    /// Shared Drive a Drive folder is in.
     pub branch: Option<&'a str>,
     /// The commit sha the listing was taken at: the source's first cursor.
     pub cursor: &'a str,
@@ -478,6 +483,14 @@ impl Cache {
     /// [`CacheError::DuplicateSource`].
     pub fn begin_remote_source(&self, new: &NewRemoteSource<'_>) -> Result<i64, CacheError> {
         let tx = self.connection().unchecked_transaction()?;
+        let source_id = self.begin_remote_source_rows(new)?;
+        tx.commit()?;
+        Ok(source_id)
+    }
+
+    /// The rows of [`Cache::begin_remote_source`], inside the caller's
+    /// transaction.
+    fn begin_remote_source_rows(&self, new: &NewRemoteSource<'_>) -> Result<i64, CacheError> {
         let source_id = self.register_source(
             new.name,
             &remote_root(new.kind, new.name),
@@ -504,6 +517,34 @@ impl Cache {
                 new.name,
                 encode_cursor(new.cursor, Some(LISTING_MARK)),
                 new.now
+            ],
+        )?;
+        Ok(source_id)
+    }
+
+    /// [`Cache::begin_remote_source`] for a whole-Drive source: the same
+    /// rows and the `remote_source_options` row `options`, in the one
+    /// transaction. [`Cache::abandon_remote_source`] takes the options row
+    /// away with the rest.
+    pub fn begin_whole_drive_source(
+        &self,
+        new: &NewRemoteSource<'_>,
+        options: &RemoteSourceOptions,
+    ) -> Result<i64, CacheError> {
+        let tx = self.connection().unchecked_transaction()?;
+        let source_id = self.begin_remote_source_rows(new)?;
+        self.connection().execute(
+            "INSERT INTO remote_source_options \
+             (source, account, include_orgs, include_forks, include_shared_drives, \
+              include_shared_with_me, subpath) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new.name,
+                options.account,
+                options.include_orgs,
+                options.include_forks,
+                options.include_shared_drives,
+                options.include_shared_with_me,
+                options.subpath
             ],
         )?;
         tx.commit()?;
@@ -553,14 +594,19 @@ impl Cache {
     }
 
     /// Undoes [`Cache::begin_remote_source`] for a listing that failed:
-    /// the `sources`, `remote_sources`, `remote_cursors` and `remote_items`
-    /// rows of `name` are deleted, in one transaction. Idempotent.
+    /// the `sources`, `remote_sources`, `remote_cursors`, `remote_items` and
+    /// `remote_source_options` rows of `name` are deleted, in one
+    /// transaction. Idempotent.
     pub fn abandon_remote_source(&self, name: &str) -> Result<(), CacheError> {
         let tx = self.connection().unchecked_transaction()?;
         self.connection()
             .execute("DELETE FROM remote_items WHERE source = ?1", [name])?;
         self.connection()
             .execute("DELETE FROM remote_cursors WHERE source = ?1", [name])?;
+        self.connection().execute(
+            "DELETE FROM remote_source_options WHERE source = ?1",
+            [name],
+        )?;
         self.connection()
             .execute("DELETE FROM remote_sources WHERE name = ?1", [name])?;
         self.delete_source(name)?;

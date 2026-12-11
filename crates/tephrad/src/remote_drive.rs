@@ -2,9 +2,11 @@
 //! and the pure rules the changes-feed poller shares with them
 //! (`remote/poll/drive.rs`).
 //!
-//! A Drive source is ONE picked folder: a path below My Drive, a folder id
-//! or a folder URL. Never the whole Drive (F4), never a folder of a Shared
-//! Drive (F7). The add runs in two steps, like a GitHub source:
+//! A Drive source is ONE picked folder (a path below My Drive, a folder id
+//! or a folder URL, in My Drive, in a Shared Drive or shared with the
+//! account), or the WHOLE Drive when no folder is given (see
+//! [`SourceRegistry::register_whole_drive`]). The add of a folder runs in two
+//! steps, like a GitHub source:
 //!
 //! 1. Inside the call: the checks that touch no network (name, folder
 //!    text), the credential, who the token is, the folder, the changes-feed
@@ -35,9 +37,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, UNIX_EPOCH};
 
 use tephra_cache::{
-    encode_cursor, NewRemoteItem, NewRemoteSource, RemoteItemRow, RemoteSourceRow, ITEM_KIND_GDOC,
-    ITEM_KIND_GDRAWING, ITEM_KIND_GFORM, ITEM_KIND_GSHEET, ITEM_KIND_GSHORTCUT, ITEM_KIND_GSLIDES,
-    STATUS_ACTIVE, STATUS_AUTH_REQUIRED, STATUS_INDEXING, STATUS_OFFLINE, STATUS_SYNCING,
+    encode_cursor, NewRemoteItem, NewRemoteSource, RemoteItemRow, RemoteSourceOptions,
+    RemoteSourceRow, ITEM_KIND_GDOC, ITEM_KIND_GDRAWING, ITEM_KIND_GFORM, ITEM_KIND_GSHEET,
+    ITEM_KIND_GSHORTCUT, ITEM_KIND_GSLIDES, STATUS_ACTIVE, STATUS_AUTH_REQUIRED, STATUS_INDEXING,
+    STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_remote::credentials::{credential_state, CredentialState, Provider};
 use tephra_remote::drive::{DriveAdapter, DriveFile, DriveUser, GOOGLE_DOC_MIME};
@@ -49,9 +52,7 @@ use crate::registry::{
     SourceRegistry,
 };
 use crate::remote::safe_path::safe_segment;
-use crate::remote_github::{
-    hhmm_utc, now_secs, printable, refused, IndexJob, RemoteAddError, DRIVE_KIND,
-};
+use crate::remote_github::{hhmm_utc, now_secs, printable, refused, IndexJob, DRIVE_KIND};
 
 const SHEET_MIME: &str = "application/vnd.google-apps.spreadsheet";
 const SLIDES_MIME: &str = "application/vnd.google-apps.presentation";
@@ -286,35 +287,103 @@ pub(crate) fn paths_by_file_id(rows: &[RemoteItemRow]) -> HashMap<String, String
 /// with several parents is listed once, in the first of its `parents` that
 /// is inside the tree (so the changes feed, which reads `parents` the same
 /// way, agrees with it). Folders are not items.
-pub(crate) async fn list_tree(adapter: &dyn DriveAdapter, root: &str) -> Result<Tree, RemoteError> {
+///
+/// `drive` is the Shared Drive `root` is in, `None` for a folder that is not
+/// in one (see [`shared_drive_of`]). A My Drive folder is walked with the
+/// plain listing calls, with no `supportsAllDrives` and no `driveId` (F5); a
+/// folder of a Shared Drive with the wide ones, as it was listed when it was
+/// added (Drive lists nothing of a Shared Drive to the plain call).
+pub(crate) async fn list_tree(
+    adapter: &dyn DriveAdapter,
+    drive: Option<&str>,
+    root: &str,
+) -> Result<Tree, RemoteError> {
+    let reach = match drive {
+        Some(_) => Reach::Anywhere(drive),
+        None => Reach::Plain,
+    };
+    walk_tree(adapter, reach, root, &mut Seen::default()).await
+}
+
+/// The Shared Drive the folder of a Drive source is in: the drive id kept
+/// in its `branch` (a Drive source has no branch otherwise), `None` for a
+/// folder of My Drive or one shared with the account from somebody's My
+/// Drive, and for a whole-Drive source. Such a source is followed with the
+/// wide calls (`supportsAllDrives`, `includeItemsFromAllDrives`, `driveId`).
+pub(crate) fn shared_drive_of(source: &RemoteSourceRow) -> Option<&str> {
+    if source.kind == DRIVE_KIND {
+        source.branch.as_deref()
+    } else {
+        None
+    }
+}
+
+/// Which listing calls a walk makes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Reach<'a> {
+    /// My Drive, or a folder somebody shared from their My Drive: the plain
+    /// `files.list` call.
+    Plain,
+    /// A folder that may be in a Shared Drive (`drive_id` is that drive) or
+    /// shared with the account: `driveId` and `supportsAllDrives`.
+    Anywhere(Option<&'a str>),
+}
+
+/// The folders and files the walks of one listing have met, so a folder or
+/// file reachable from two roots is listed once, by the first walk that
+/// reaches it.
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+    folders: HashSet<String>,
+    files: HashSet<String>,
+}
+
+/// [`list_tree`] with the calls `reach` says and the folders and files
+/// already in `seen` left to the walk that found them. Paths are below
+/// `root`.
+pub(crate) async fn walk_tree(
+    adapter: &dyn DriveAdapter,
+    reach: Reach<'_>,
+    root: &str,
+    seen: &mut Seen,
+) -> Result<Tree, RemoteError> {
     // Folder id -> its path below the root (safe segments, each ending `/`).
     let mut dirs: HashMap<String, String> = HashMap::new();
     dirs.insert(root.to_string(), String::new());
+    seen.folders.insert(root.to_string());
     let mut queue: VecDeque<String> = VecDeque::new();
     queue.push_back(root.to_string());
     // Every file seen, in the order met, with the folder it was met in.
     let mut seen_files: Vec<(DriveFile, String)> = Vec::new();
-    let mut file_ids: HashSet<String> = HashSet::new();
     while let Some(folder) = queue.pop_front() {
         let dir = dirs.get(&folder).cloned().unwrap_or_default();
         let mut page_token: Option<String> = None;
         loop {
-            let page = adapter
-                .list_children(&folder, page_token.as_deref())
-                .await?;
+            let page = match reach {
+                Reach::Plain => {
+                    adapter
+                        .list_children(&folder, page_token.as_deref())
+                        .await?
+                }
+                Reach::Anywhere(drive) => {
+                    adapter
+                        .list_children_anywhere(&folder, drive, page_token.as_deref())
+                        .await?
+                }
+            };
             for child in page.files {
                 if child.trashed {
                     continue;
                 }
                 if child.is_folder() {
-                    if !dirs.contains_key(&child.id) {
+                    if seen.folders.insert(child.id.clone()) {
                         dirs.insert(
                             child.id.clone(),
                             format!("{dir}{}/", safe_segment(&child.name)),
                         );
                         queue.push_back(child.id);
                     }
-                } else if file_ids.insert(child.id.clone()) {
+                } else if seen.files.insert(child.id.clone()) {
                     seen_files.push((child, folder.clone()));
                 }
             }
@@ -407,11 +476,11 @@ fn id_from_url(url: &str) -> Option<String> {
 /// The folder spec of `text`, or why it is refused. Touches no network.
 pub(crate) fn parse_folder(text: &str) -> Result<FolderSpec, RegistryError> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.chars().all(|c| c == '/') {
+    // `root` is Drive's own name for the root of My Drive.
+    if trimmed.is_empty() || trimmed == "root" || trimmed.chars().all(|c| c == '/') {
         return Err(refused(
             "whole_drive",
-            "a Drive source is one folder: name a folder (a path, an id or a URL); the whole \
-             Drive cannot be added",
+            "that names the whole Drive: to add it, omit the folder",
         ));
     }
     if trimmed.chars().any(|c| c.is_control()) {
@@ -477,12 +546,9 @@ impl Default for DriveScope {
     }
 }
 
-/// What a whole-Drive `source.add_drive` that passed its checks answers
-/// until the listing exists: a plain refusal, with no `data.reason`.
-pub(crate) const WHOLE_DRIVE_REFUSAL: &str = "adding the whole Google Drive is not available yet: nothing was added and Google was not called (to add one folder, give the folder)";
-
 /// The target of a whole-Drive source in `remote_sources.target` (no folder
-/// id can look like it).
+/// id can look like it). Nothing may treat it as a folder id: no request
+/// carries it.
 pub const WHOLE_DRIVE_TARGET: &str = "@drive";
 
 /// What `source.add_drive` answers.
@@ -515,8 +581,7 @@ fn refuse_drive(e: RemoteError) -> RegistryError {
         ),
         RemoteError::NotFound => refused(
             "not_found",
-            "no such folder in your Drive (a folder in a Shared Drive, or one shared with you \
-             and not added to My Drive, cannot be added)",
+            "no such folder in your Drive, in a Shared Drive you are in, or shared with you",
         ),
         RemoteError::InvalidInput(_) => refused("invalid_folder", "that is not a Drive folder id"),
         RemoteError::RateLimited { retry_at } => {
@@ -537,15 +602,31 @@ fn refuse_drive(e: RemoteError) -> RegistryError {
     }
 }
 
-/// The folder `spec` names, checked: a folder (not a file) in My Drive that
-/// is not in the trash and is not the Drive's own root.
+/// A file by id. A file of a Shared Drive is not found without
+/// `supportsAllDrives`, so a not-found answer to the plain read is asked
+/// again the wide way: a My Drive folder costs the one plain request, as it
+/// always did (F5).
+async fn get_folder(adapter: &dyn DriveAdapter, id: &str) -> Result<DriveFile, RemoteError> {
+    match adapter.get_file(id).await {
+        Err(RemoteError::NotFound) => adapter.get_file_anywhere(id).await,
+        other => other,
+    }
+}
+
+/// The folder `spec` names, checked: a folder (not a file) in My Drive, in a
+/// Shared Drive or shared with the account, that is not in the trash and is
+/// not My Drive's own root.
 async fn resolve_folder(
     adapter: &dyn DriveAdapter,
     spec: &FolderSpec,
 ) -> Result<DriveFile, RegistryError> {
     let file = match spec {
-        FolderSpec::Id(id) => adapter.get_file(id).await.map_err(refuse_drive)?,
+        FolderSpec::Id(id) => get_folder(adapter, id).await.map_err(refuse_drive)?,
         FolderSpec::Bare(word) => {
+            // As before: the word as a My Drive id (the plain request), then
+            // as a folder name. Only a word that is neither is asked once
+            // more the wide way, for a folder of a Shared Drive: a My Drive
+            // folder never costs that request (F5).
             let by_id = if is_id_text(word) {
                 match adapter.get_file(word).await {
                     Ok(file) => Some(file),
@@ -557,7 +638,20 @@ async fn resolve_folder(
             };
             match by_id {
                 Some(file) => file,
-                None => walk_path(adapter, std::slice::from_ref(word)).await?,
+                None => match walk_path(adapter, std::slice::from_ref(word)).await {
+                    Ok(file) => file,
+                    Err(RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                        reason: "not_found",
+                        message,
+                    })) if is_id_text(word) => match adapter.get_file_anywhere(word).await {
+                        Ok(file) => file,
+                        Err(RemoteError::NotFound | RemoteError::InvalidInput(_)) => {
+                            return Err(refused("not_found", message))
+                        }
+                        Err(e) => return Err(refuse_drive(e)),
+                    },
+                    Err(e) => return Err(e),
+                },
             }
         }
         FolderSpec::Path(segments) => walk_path(adapter, segments).await?,
@@ -574,21 +668,19 @@ async fn resolve_folder(
             format!("the folder \"{}\" is in the trash", printable(&file.name)),
         ));
     }
-    if file.drive_id.is_some() {
-        return Err(refused(
-            "shared_drive",
-            format!(
-                "\"{}\" is in a Shared Drive: Shared Drives are not supported, pick a folder in \
-                 My Drive",
-                printable(&file.name)
-            ),
-        ));
-    }
-    if file.parents.is_empty() {
-        return Err(refused(
-            "whole_drive",
-            "that is the root of the Drive: a Drive source is one folder, not the whole Drive",
-        ));
+    // Drive tells a person only the parents they can see, so a folder that
+    // has none is the root of My Drive OR a folder somebody shared from their
+    // own My Drive. The root of a Shared Drive has none either (it has a
+    // `driveId`) and is a folder that can be added. Only the root of My
+    // Drive is the whole Drive, and it is told apart by its id.
+    if file.parents.is_empty() && file.drive_id.is_none() {
+        let root = adapter.get_file("root").await.map_err(refuse_drive)?;
+        if root.id == file.id {
+            return Err(refused(
+                "whole_drive",
+                "that is the root of My Drive: to add the whole Drive, omit the folder",
+            ));
+        }
     }
     Ok(file)
 }
@@ -650,7 +742,12 @@ async fn walk_path(
             }
         }
     }
-    found.ok_or_else(|| refused("whole_drive", "a Drive source is one folder"))
+    found.ok_or_else(|| {
+        refused(
+            "whole_drive",
+            "that names the whole Drive: to add it, omit the folder",
+        )
+    })
 }
 
 impl SourceRegistry {
@@ -666,15 +763,11 @@ impl SourceRegistry {
     }
 
     /// `source.add_drive`: registers ONE picked folder and takes its listing
-    /// (see the module doc). Blocking: call it from a blocking thread.
-    ///
-    /// With `folder_text` left out (`None`) the call is the whole-Drive form
-    /// (`scope` holds its two switches). This version only checks the name
-    /// (`invalid_name`, then `name_taken`) and then refuses plainly, with no
-    /// `reason`: nothing is stored and Google is not called, not even for
-    /// the credential. A switch turned off belongs to the whole-Drive form
-    /// only; [`crate::rpc::dispatch`] refuses it with a folder before this
-    /// is reached.
+    /// (see the module doc), or with `folder_text` left out (`None`) the whole
+    /// Drive ([`SourceRegistry::register_whole_drive`]; `scope` holds its two
+    /// switches). A switch turned off belongs to the whole-Drive form only;
+    /// [`crate::rpc::dispatch`] refuses it with a folder before this is
+    /// reached. Blocking: call it from a blocking thread.
     pub fn register_drive(
         &self,
         name: &str,
@@ -689,16 +782,7 @@ impl SourceRegistry {
             )
         })?;
         let Some(folder_text) = folder_text else {
-            self.ensure_name_free(name)?;
-            tracing::info!(
-                source = %name,
-                include_shared_drives = scope.include_shared_drives,
-                include_shared_with_me = scope.include_shared_with_me,
-                "whole-Drive add refused: not available yet"
-            );
-            return Err(RegistryError::Remote(RemoteAddError::Failed(
-                WHOLE_DRIVE_REFUSAL.to_string(),
-            )));
+            return self.register_whole_drive(name, scope);
         };
         let spec = parse_folder(folder_text)?;
         self.ensure_name_free(name)?;
@@ -733,7 +817,14 @@ impl SourceRegistry {
                 .map(|_: DriveUser| ())
                 .map_err(refuse_drive)?;
             let folder = resolve_folder(&*adapter, &spec).await?;
-            let token = adapter.start_page_token().await.map_err(refuse_drive)?;
+            // A folder of a Shared Drive is followed in the feed that
+            // covers the Shared Drives; any other folder in the plain one.
+            let token = if folder.drive_id.is_some() {
+                adapter.start_page_token_anywhere().await
+            } else {
+                adapter.start_page_token().await
+            }
+            .map_err(refuse_drive)?;
             Ok::<_, RegistryError>((folder, token))
         })?;
 
@@ -751,15 +842,25 @@ impl SourceRegistry {
                 name,
                 kind: DRIVE_KIND,
                 target: &folder.id,
-                branch: None,
+                // The Shared Drive the folder is in (see `shared_drive_of`).
+                branch: folder.drive_id.as_deref(),
                 cursor: &cursor,
                 now,
             };
             retry_cache_on_busy(&self.gate, || cache.begin_remote_source(&new))?;
         }
+        let reach = match folder.drive_id.as_deref() {
+            Some(drive) => Reach::Anywhere(Some(drive)),
+            None => Reach::Plain,
+        };
         let listed = self
             .runtime
-            .block_on(list_tree(&*adapter, &folder.id))
+            .block_on(walk_tree(
+                &*adapter,
+                reach,
+                &folder.id,
+                &mut Seen::default(),
+            ))
             .map_err(refuse_drive);
         let tree = match listed {
             Ok(tree) => tree.files,
@@ -807,6 +908,390 @@ impl SourceRegistry {
             index_total: progress.total,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// The whole Drive.
+// ---------------------------------------------------------------------------
+
+/// The paths of the three roots of a whole-Drive source. Every item is under
+/// exactly one of them, whatever the switches.
+pub(crate) const MY_DRIVE_PREFIX: &str = "My Drive/";
+pub(crate) const SHARED_DRIVES_PREFIX: &str = "Shared Drives/";
+pub(crate) const SHARED_WITH_ME_PREFIX: &str = "Shared with me/";
+
+/// One entry of a root whose names must not clash: a Shared Drive of
+/// `Shared Drives/`, or a folder or file of `Shared with me/`.
+#[derive(Debug, Clone)]
+pub(crate) struct TopEntry {
+    pub id: String,
+    /// The name its path is made from (for a file, [`kind_and_name`]).
+    pub name: String,
+    /// RFC 3339; empty when unknown.
+    pub created: String,
+    /// A folder or a Shared Drive: a `(2)` goes after the whole name. A file
+    /// takes it before its extension, like `Plan (2).md`.
+    pub folder: bool,
+}
+
+/// The one safe path segment of each of `entries`, in the order given.
+/// Names are compared without regard to case. The later of two that clash
+/// (by created time, then id) gets ` (2)`, then ` (3)`..., skipping every
+/// segment in use (E7): `Shared Drives/Team (2)/`.
+pub(crate) fn top_segments(entries: &[TopEntry]) -> Vec<String> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|a, b| {
+        let key = |i: &usize| (entries[*i].created.clone(), entries[*i].id.clone());
+        key(a).cmp(&key(b))
+    });
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = vec![String::new(); entries.len()];
+    for i in order {
+        let entry = &entries[i];
+        let mut n = 1;
+        loop {
+            let name = if entry.folder {
+                if n <= 1 {
+                    entry.name.clone()
+                } else {
+                    format!("{} ({n})", entry.name)
+                }
+            } else {
+                with_suffix(&entry.name, n)
+            };
+            let segment = safe_segment(&name);
+            if taken.insert(segment.to_lowercase()) {
+                out[i] = segment;
+                break;
+            }
+            n += 1;
+        }
+    }
+    out
+}
+
+/// What the three roots of a whole Drive hold.
+#[derive(Debug, Default)]
+pub(crate) struct WholeListing {
+    /// Every file, once, with the folder it is in (`dir` starts with one of
+    /// the three prefixes).
+    pub files: Vec<Listed>,
+    /// The path of a file that is itself an entry of `Shared with me/`: its
+    /// name was made unique among that root's entries, not among a folder's.
+    pub fixed: HashMap<String, String>,
+}
+
+/// `created` of a file, as the sort key of its place in a root.
+fn created_of(file: &DriveFile) -> String {
+    file.created_time.clone().unwrap_or_default()
+}
+
+/// Puts `prefix` before the folder path of each file of `tree`.
+fn under(prefix: &str, tree: Tree) -> impl Iterator<Item = Listed> + '_ {
+    tree.files.into_iter().map(move |l| Listed {
+        dir: format!("{prefix}{}", l.dir),
+        file: l.file,
+    })
+}
+
+/// Lists the whole Drive of the account, metadata only: My Drive, then (if
+/// `scope` has it) every Shared Drive, then (if `scope` has it) what is shared
+/// with the account. A file reachable by several paths is listed once, in the
+/// first root that reaches it, in that order (E13). A request is sent for a
+/// root only when its switch is on.
+pub(crate) async fn list_whole(
+    adapter: &dyn DriveAdapter,
+    scope: DriveScope,
+) -> Result<WholeListing, RemoteError> {
+    let mut seen = Seen::default();
+    let mut listing = WholeListing::default();
+
+    // 1. My Drive.
+    let mine = walk_tree(adapter, Reach::Plain, "root", &mut seen).await?;
+    listing.files.extend(under(MY_DRIVE_PREFIX, mine));
+
+    // 2. Shared Drives, every page, the earlier created first.
+    if scope.include_shared_drives {
+        let mut drives = Vec::new();
+        let mut ids: HashSet<String> = HashSet::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let page = adapter.list_shared_drives(page_token.as_deref()).await?;
+            drives.extend(page.drives.into_iter().filter(|d| ids.insert(d.id.clone())));
+            match page.next_page_token {
+                Some(next) => page_token = Some(next),
+                None => break,
+            }
+        }
+        drives.sort_by(|a, b| {
+            (a.created_time.clone().unwrap_or_default(), a.id.clone())
+                .cmp(&(b.created_time.clone().unwrap_or_default(), b.id.clone()))
+        });
+        let entries: Vec<TopEntry> = drives
+            .iter()
+            .map(|d| TopEntry {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                created: d.created_time.clone().unwrap_or_default(),
+                folder: true,
+            })
+            .collect();
+        let segments = top_segments(&entries);
+        for (drive, segment) in drives.iter().zip(segments) {
+            let tree = walk_tree(
+                adapter,
+                Reach::Anywhere(Some(&drive.id)),
+                &drive.id,
+                &mut seen,
+            )
+            .await?;
+            listing
+                .files
+                .extend(under(&format!("{SHARED_DRIVES_PREFIX}{segment}/"), tree));
+        }
+    }
+
+    // 3. Shared with me, every page.
+    if scope.include_shared_with_me {
+        let mut tops: Vec<DriveFile> = Vec::new();
+        let mut ids: HashSet<String> = HashSet::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let page = adapter.list_shared_with_me(page_token.as_deref()).await?;
+            tops.extend(
+                page.files
+                    .into_iter()
+                    .filter(|f| !f.trashed && ids.insert(f.id.clone())),
+            );
+            match page.next_page_token {
+                Some(next) => page_token = Some(next),
+                None => break,
+            }
+        }
+        tops.sort_by(|a, b| (created_of(a), &a.id).cmp(&(created_of(b), &b.id)));
+        // Folders first, each walked unless another root already has it, so
+        // a file shared both directly and through its folder is under the
+        // folder; then the files no walk reached.
+        let mut folders: Vec<(DriveFile, Tree)> = Vec::new();
+        for top in tops.iter().filter(|t| t.is_folder()) {
+            if seen.folders.contains(&top.id) {
+                continue;
+            }
+            let reach = Reach::Anywhere(top.drive_id.as_deref());
+            let tree = walk_tree(adapter, reach, &top.id, &mut seen).await?;
+            folders.push((top.clone(), tree));
+        }
+        let mut single: Vec<DriveFile> = Vec::new();
+        for top in tops.iter().filter(|t| !t.is_folder()) {
+            if seen.files.insert(top.id.clone()) {
+                single.push(top.clone());
+            }
+        }
+        let entries: Vec<TopEntry> = folders
+            .iter()
+            .map(|(f, _)| TopEntry {
+                id: f.id.clone(),
+                name: f.name.clone(),
+                created: created_of(f),
+                folder: true,
+            })
+            .chain(single.iter().map(|f| TopEntry {
+                id: f.id.clone(),
+                name: kind_and_name(f).1,
+                created: created_of(f),
+                folder: false,
+            }))
+            .collect();
+        let mut segments = top_segments(&entries).into_iter();
+        for (_, tree) in folders {
+            let segment = segments.next().unwrap_or_default();
+            listing
+                .files
+                .extend(under(&format!("{SHARED_WITH_ME_PREFIX}{segment}/"), tree));
+        }
+        for file in single {
+            let segment = segments.next().unwrap_or_default();
+            listing
+                .fixed
+                .insert(file.id.clone(), format!("{SHARED_WITH_ME_PREFIX}{segment}"));
+            listing.files.push(Listed {
+                file,
+                dir: SHARED_WITH_ME_PREFIX.to_string(),
+            });
+        }
+    }
+    Ok(listing)
+}
+
+/// The path of each file of `listing`, in order: a file that is an entry of
+/// `Shared with me/` has the path its root gave it; every other file gets
+/// [`assign_paths`]'s (the same rule as a folder of My Drive: the later of two
+/// names that clash in one folder gets `(2)`).
+pub(crate) fn assign_whole_paths(listing: &WholeListing) -> Vec<String> {
+    let occupied: HashSet<String> = listing.fixed.values().map(|p| p.to_lowercase()).collect();
+    let rest: Vec<Listed> = listing
+        .files
+        .iter()
+        .filter(|l| !listing.fixed.contains_key(&l.file.id))
+        .cloned()
+        .collect();
+    let mut assigned = assign_paths(&rest, &HashMap::new(), &occupied).into_iter();
+    listing
+        .files
+        .iter()
+        .map(|l| match listing.fixed.get(&l.file.id) {
+            Some(path) => path.clone(),
+            None => assigned.next().unwrap_or_default(),
+        })
+        .collect()
+}
+
+impl SourceRegistry {
+    /// `source.add_drive` with no `folder`: the whole Drive as ONE source,
+    /// target [`WHOLE_DRIVE_TARGET`]. Its roots are `My Drive/`, every Shared
+    /// Drive under `Shared Drives/<drive>/` (unless `scope` turns them off)
+    /// and everything shared with the account under `Shared with me/`
+    /// (likewise). Metadata only: no content is read and nothing is written
+    /// under `remote/<name>/`.
+    ///
+    /// The order is the folder add's: the name checks, then the credential
+    /// (nothing is sent before these pass), who the token is, the changes
+    /// start token (for a feed that covers the Shared Drives), the source
+    /// with its options row (the two switches and the Google user id) and
+    /// that token, and only then the listing. A refusal at any point
+    /// leaves no source, no item, no options row and no event.
+    ///
+    /// The background index and the poller of a whole Drive come later
+    /// (PR-8): none is started here, and start-up skips such a source.
+    fn register_whole_drive(
+        &self,
+        name: &str,
+        scope: DriveScope,
+    ) -> Result<DriveAddWire, RegistryError> {
+        self.ensure_name_free(name)?;
+        let Some(hub) = self.remote.get().cloned() else {
+            return Err(refused(
+                "auth_required",
+                "this daemon has no credential store, so no Drive source can be added",
+            ));
+        };
+        match credential_state(&*hub.store, Provider::Google) {
+            CredentialState::SignedIn => {}
+            CredentialState::SignedOut => {
+                return Err(refused(
+                    "auth_required",
+                    "no Google sign-in is stored: run `tephractl auth google` first",
+                ))
+            }
+            CredentialState::AuthRequired(reason) => {
+                return Err(refused(
+                    "auth_required",
+                    format!("the Google sign-in cannot be read: {reason}"),
+                ))
+            }
+        }
+
+        let adapter = hub.drive.clone();
+        let (user, token) = self.runtime.block_on(async {
+            let user = adapter.whoami().await.map_err(refuse_drive)?;
+            let token = adapter
+                .start_page_token_anywhere()
+                .await
+                .map_err(refuse_drive)?;
+            Ok::<_, RegistryError>((user, token))
+        })?;
+
+        // The start token and the options are STORED before the first
+        // listing page is asked for, as for a folder.
+        let now = now_secs(&*hub.clock);
+        let cursor = encode_cursor(&token, None);
+        let options = RemoteSourceOptions {
+            account: user.permission_id.or(user.email_address),
+            include_orgs: true,
+            include_forks: true,
+            include_shared_drives: scope.include_shared_drives,
+            include_shared_with_me: scope.include_shared_with_me,
+            subpath: None,
+        };
+        {
+            let cache = self.cache.lock().unwrap();
+            let new = NewRemoteSource {
+                name,
+                kind: DRIVE_KIND,
+                target: WHOLE_DRIVE_TARGET,
+                branch: None,
+                cursor: &cursor,
+                now,
+            };
+            retry_cache_on_busy(&self.gate, || {
+                cache.begin_whole_drive_source(&new, &options)
+            })?;
+        }
+        let listing = match self
+            .runtime
+            .block_on(list_whole(&*adapter, scope))
+            .map_err(refuse_drive)
+        {
+            Ok(listing) => listing,
+            Err(refusal) => {
+                self.abandon_drive_source(name);
+                return Err(refusal);
+            }
+        };
+
+        let paths = assign_whole_paths(&listing);
+        let listed = build_items(&listing.files, paths);
+        drop(listing);
+        let items: Vec<NewRemoteItem<'_>> = listed.iter().map(DriveItem::as_new).collect();
+        let files = items.len();
+        {
+            let cache = self.cache.lock().unwrap();
+            let filled = retry_cache_on_busy(&self.gate, || {
+                cache.fill_remote_source(name, &items, MAX_INDEXED_BYTES)
+            });
+            if let Err(e) = filled {
+                drop(cache);
+                self.abandon_drive_source(name);
+                return Err(e.into());
+            }
+        }
+        tracing::info!(
+            source = %name,
+            files,
+            include_shared_drives = scope.include_shared_drives,
+            include_shared_with_me = scope.include_shared_with_me,
+            "whole-Drive source added"
+        );
+
+        // Told once it is stored. No index job and no poller yet (PR-8).
+        self.announce_sources_changed(vec![SourceChange::new(SourceChangeKind::Added, name)]);
+        let progress = {
+            let cache = self.cache.lock().unwrap();
+            cache.remote_index_progress(name, MAX_INDEXED_BYTES)?
+        };
+        Ok(DriveAddWire {
+            name: name.to_string(),
+            kind: DRIVE_KIND,
+            folder: WHOLE_DRIVE_TARGET.to_string(),
+            folder_name: whole_drive_label(scope),
+            files,
+            status: STATUS_INDEXING.to_string(),
+            index_done: progress.done,
+            index_total: progress.total,
+        })
+    }
+}
+
+/// What a whole-Drive source says it holds, for the add's answer.
+fn whole_drive_label(scope: DriveScope) -> String {
+    let mut parts = vec!["My Drive"];
+    if scope.include_shared_drives {
+        parts.push("Shared Drives");
+    }
+    if scope.include_shared_with_me {
+        parts.push("Shared with me");
+    }
+    format!("the whole Drive ({})", parts.join(", "))
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,5 +1731,191 @@ mod tests {
         let mut folder = f.file.clone();
         folder.mime_type = tephra_remote::drive::FOLDER_MIME.to_string();
         assert!(folder.is_folder());
+    }
+    // ---- the whole Drive: pure functions, no network ----------------------
+
+    fn top(id: &str, name: &str, created: &str, folder: bool) -> TopEntry {
+        TopEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            created: created.to_string(),
+            folder,
+        }
+    }
+
+    #[test]
+    fn the_three_roots_are_the_only_prefixes() {
+        assert_eq!(MY_DRIVE_PREFIX, "My Drive/");
+        assert_eq!(SHARED_DRIVES_PREFIX, "Shared Drives/");
+        assert_eq!(SHARED_WITH_ME_PREFIX, "Shared with me/");
+    }
+
+    #[test]
+    fn the_later_of_two_same_named_drives_is_two_by_created_time_then_id() {
+        let drives = [
+            top("z", "Team", "2024-01-01", true),
+            top("a", "Team", "2024-02-01", true),
+            top("m", "Ops", "2024-03-01", true),
+        ];
+        // `z` is earlier, so it keeps the plain name whatever its id.
+        assert_eq!(top_segments(&drives), ["Team", "Team (2)", "Ops"]);
+        // The same created time: the id decides.
+        let tie = [
+            top("b", "Team", "2024-01-01", true),
+            top("a", "Team", "2024-01-01", true),
+        ];
+        assert_eq!(top_segments(&tie), ["Team (2)", "Team"]);
+        // A third one is `(3)`.
+        let three = [
+            top("1", "Team", "2024-01-01", true),
+            top("2", "Team", "2024-02-01", true),
+            top("3", "Team", "2024-03-01", true),
+        ];
+        assert_eq!(top_segments(&three), ["Team", "Team (2)", "Team (3)"]);
+    }
+
+    #[test]
+    fn a_name_that_is_taken_by_a_suffix_is_skipped_and_case_does_not_matter() {
+        let drives = [
+            top("1", "Team", "2024-01-01", true),
+            top("2", "Team (2)", "2024-02-01", true),
+            top("3", "team", "2024-03-01", true),
+        ];
+        let got = top_segments(&drives);
+        assert_eq!(got[0], "Team");
+        assert_eq!(got[1], "Team (2)");
+        assert_eq!(got[2], "team (3)");
+        let lowered: HashSet<String> = got.iter().map(|s| s.to_lowercase()).collect();
+        assert_eq!(lowered.len(), 3, "{got:?}");
+    }
+
+    #[test]
+    fn a_loose_file_takes_the_suffix_before_its_extension() {
+        let items = [
+            top("1", "Report.md", "2024-01-01", false),
+            top("2", "Report.md", "2024-02-01", false),
+            top("3", "Report", "2024-03-01", true),
+        ];
+        assert_eq!(
+            top_segments(&items),
+            ["Report.md", "Report (2).md", "Report"]
+        );
+    }
+
+    #[test]
+    fn an_unsafe_drive_name_is_one_safe_segment() {
+        for name in ["a/b", "..", ".", "ctl\u{7}x", &"x".repeat(300), ""] {
+            let got = top_segments(&[top("1", name, "2024-01-01", true)]);
+            let seg = &got[0];
+            assert!(!seg.is_empty(), "{name:?}");
+            assert!(!seg.contains('/'), "{seg:?}");
+            assert!(seg != "." && seg != "..", "{seg:?}");
+            assert!(!seg.chars().any(|c| c.is_control()), "{seg:?}");
+            assert!(seg.len() <= 255, "{}", seg.len());
+        }
+    }
+
+    fn whole(files: Vec<Listed>, fixed: &[(&str, &str)]) -> WholeListing {
+        WholeListing {
+            files,
+            fixed: fixed
+                .iter()
+                .map(|(id, path)| (id.to_string(), path.to_string()))
+                .collect(),
+        }
+    }
+
+    fn in_dir(id: &str, name: &str, created: &str, dir: &str) -> Listed {
+        Listed {
+            file: file(id, name, created),
+            dir: dir.to_string(),
+        }
+    }
+
+    #[test]
+    fn every_path_of_a_whole_listing_is_under_its_root_in_the_order_listed() {
+        let listing = whole(
+            vec![
+                in_dir("a", "Plan.md", "2024-01-01", "My Drive/Notes/"),
+                in_dir("b", "Spec.md", "2024-01-01", "Shared Drives/Team/Specs/"),
+                in_dir("c", "x.md", "2024-01-01", "Shared with me/Proj/"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            assign_whole_paths(&listing),
+            [
+                "My Drive/Notes/Plan.md",
+                "Shared Drives/Team/Specs/Spec.md",
+                "Shared with me/Proj/x.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_clash_inside_a_folder_follows_the_folder_rule_and_the_top_of_shared_with_me_its_own() {
+        let listing = whole(
+            vec![
+                in_dir("b", "Plan.md", "2024-02-01", "My Drive/Notes/"),
+                in_dir("a", "Plan.md", "2024-01-01", "My Drive/Notes/"),
+                in_dir("r1", "Report.md", "2024-01-01", SHARED_WITH_ME_PREFIX),
+                in_dir("r2", "Report.md", "2024-02-01", SHARED_WITH_ME_PREFIX),
+            ],
+            &[
+                ("r1", "Shared with me/Report.md"),
+                ("r2", "Shared with me/Report (2).md"),
+            ],
+        );
+        assert_eq!(
+            assign_whole_paths(&listing),
+            [
+                "My Drive/Notes/Plan (2).md",
+                "My Drive/Notes/Plan.md",
+                "Shared with me/Report.md",
+                "Shared with me/Report (2).md",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_or_folder_met_twice_is_taken_once() {
+        // What the precedence merge rests on: `Seen` remembers an id across
+        // the three roots' walks, so the later root does not list it again
+        // (the end-to-end order is in tests/drive_whole_source.rs).
+        let mut seen = Seen::default();
+        assert!(seen.files.insert("both".to_string()));
+        assert!(!seen.files.insert("both".to_string()));
+        assert!(seen.folders.insert("f".to_string()));
+        assert!(!seen.folders.insert("f".to_string()));
+    }
+
+    #[test]
+    fn the_answer_names_the_roots_that_are_listed() {
+        let all = DriveScope::default();
+        assert_eq!(
+            whole_drive_label(all),
+            "the whole Drive (My Drive, Shared Drives, Shared with me)"
+        );
+        let mine = DriveScope {
+            include_shared_drives: false,
+            include_shared_with_me: false,
+        };
+        assert_eq!(whole_drive_label(mine), "the whole Drive (My Drive)");
+    }
+
+    #[test]
+    fn root_as_a_folder_is_the_whole_drive_refusal() {
+        for text in ["root", "/", "  ", ""] {
+            match parse_folder(text) {
+                Err(RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                    reason,
+                    message,
+                })) => {
+                    assert_eq!(reason, "whole_drive", "{text:?}");
+                    assert!(message.contains("omit"), "{message}");
+                }
+                other => panic!("{text:?}: {other:?}"),
+            }
+        }
     }
 }

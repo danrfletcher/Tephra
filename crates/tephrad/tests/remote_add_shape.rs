@@ -18,8 +18,6 @@ use tephra_cache::{Cache, NewRemoteItem, NewRemoteSource};
 const INVALID_PARAMS: i64 = -32602;
 const SOURCE_ERROR: i64 = -32011;
 
-const DRIVE_REFUSAL: &str = "adding the whole Google Drive is not available yet: nothing was added and Google was not called (to add one folder, give the folder)";
-
 /// Every request either fake has seen.
 fn requests(w: &World) -> usize {
     w.fake.requests() + w.drive.request_log().count()
@@ -167,45 +165,41 @@ fn a_switch_given_as_true_with_a_target_says_nothing_and_is_accepted() {
     w.close();
 }
 
-// ---- the plain refusal -----------------------------------------------------
+// ---- the whole-Drive form --------------------------------------------------
 
 #[test]
-fn a_valid_whole_drive_call_is_refused_plainly_stores_nothing_and_calls_no_one() {
+fn a_valid_whole_drive_call_adds_one_source_with_its_switches_in_the_options_row() {
     let w = World::start();
-    let before = requests(&w);
-    for params in [
-        json!({"name": "gd"}),
-        json!({"name": "gd", "include_shared_with_me": false}),
-        json!({"name": "gd", "include_shared_drives": false, "include_shared_with_me": false}),
+    for (name, params, shared_drives, shared_with_me) in [
+        ("gd1", json!({}), true, true),
+        ("gd2", json!({"include_shared_with_me": false}), true, false),
+        (
+            "gd3",
+            json!({"include_shared_drives": false, "include_shared_with_me": false}),
+            false,
+            false,
+        ),
     ] {
+        let mut params = params;
+        params["name"] = json!(name);
         let reply = w.d.rpc("source.add_drive", params.clone());
-        assert_eq!(code(&reply), SOURCE_ERROR, "{params}: {reply}");
-        assert_eq!(reply["error"]["message"], json!(DRIVE_REFUSAL), "{params}");
-        assert_eq!(reason(&reply), None, "{reply}");
+        assert!(reply.get("error").is_none(), "{params}: {reply}");
+        assert_eq!(reply["result"]["kind"], json!("drive"), "{reply}");
+        assert_eq!(reply["result"]["folder"], json!("@drive"), "{reply}");
+        let cache = Cache::open(&w.d.cache_path).unwrap();
+        let options = cache.remote_source_options(name).unwrap().unwrap();
+        assert_eq!(options.include_shared_drives, shared_drives, "{name}");
+        assert_eq!(options.include_shared_with_me, shared_with_me, "{name}");
+        let row = cache.remote_source(name).unwrap().unwrap();
+        assert_eq!(row.target, "@drive");
     }
-    assert_eq!(names(&w), Vec::<String>::new());
-    assert_eq!(requests(&w), before, "no fake request");
-    // And no row, option or listing of any kind was stored for them.
-    let cache = Cache::open(&w.d.cache_path).unwrap();
-    for table in [
-        "remote_sources",
-        "remote_items",
-        "remote_source_options",
-        "remote_account_repos",
-    ] {
-        let n: i64 = cache
-            .connection()
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0, "{table}");
-    }
+    assert_eq!(names(&w).len(), 3);
     w.close();
 }
 
 #[test]
 fn a_whole_call_signed_out_is_refused_for_its_credential_before_any_request() {
-    // GitHub: `auth_required`, with no request to the fake. Drive's whole
-    // form is still the plain refusal (it never looks at the credential).
+    // GitHub and Drive: `auth_required`, with no request to either fake.
     let w = World::start_with(
         remote_support::MemStore::signed_out(),
         remote_support::Tuning::default(),
@@ -215,8 +209,8 @@ fn a_whole_call_signed_out_is_refused_for_its_credential_before_any_request() {
     assert_eq!(code(&reply), SOURCE_ERROR, "{reply}");
     assert_eq!(reason(&reply), Some("auth_required"), "{reply}");
     let reply = w.d.rpc("source.add_drive", json!({"name": "gd"}));
-    assert_eq!(reply["error"]["message"], json!(DRIVE_REFUSAL));
-    assert_eq!(reason(&reply), None);
+    assert_eq!(code(&reply), SOURCE_ERROR, "{reply}");
+    assert_eq!(reason(&reply), Some("auth_required"), "{reply}");
     assert_eq!(requests(&w), before);
     assert_eq!(names(&w), Vec::<String>::new());
     w.close();
@@ -268,12 +262,13 @@ fn names_and_text_are_taken_as_typed_and_a_name_of_the_longest_length_reaches_th
         assert!(reply.get("error").is_none(), "{name}: {reply}");
         assert_eq!(reply["result"]["name"], json!(name), "{name}");
     }
-    // Drive's whole form is still the plain refusal. Its names share the
+    // Drive's whole form lists My Drive of its own fake. Its names share the
     // namespace, so they differ from the GitHub ones above.
     let long = "m".repeat(64);
     for name in [long.as_str(), "日本語-ドライブ", "Drivé", "d.b"] {
         let reply = w.d.rpc("source.add_drive", json!({ "name": name }));
-        assert_eq!(reply["error"]["message"], json!(DRIVE_REFUSAL), "{name}");
+        assert!(reply.get("error").is_none(), "{name}: {reply}");
+        assert_eq!(reply["result"]["name"], json!(name), "{name}");
     }
     w.close();
 }

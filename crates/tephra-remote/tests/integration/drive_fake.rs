@@ -7,7 +7,7 @@ use std::time::Duration;
 use tephra_remote::clock::Clock;
 use tephra_remote::drive::{DriveAdapter, FOLDER_MIME, GOOGLE_DOC_MIME};
 use tephra_remote::error::UnreachableCause;
-use tephra_remote::testing::{DriveLimit, FakeDrive};
+use tephra_remote::testing::{DriveLimit, FakeDrive, MY_DRIVE_ROOT_ID};
 use tephra_remote::{health_for_error, RemoteError, SourceHealth};
 
 use crate::common::{drive_env, DrvEnv};
@@ -599,4 +599,351 @@ async fn stream_download_gives_the_bytes_and_fails_like_download() {
         env.client.stream_download("a/b").await.unwrap_err(),
         RemoteError::InvalidInput("file id")
     );
+}
+
+// ---- tephra-3 PR-7: Shared Drives and Shared with me -------------------------------
+
+#[tokio::test]
+async fn shared_drives_list_with_id_name_created_time_and_every_page() {
+    let env = drive_env("ya29.x").await;
+    for i in 0..230 {
+        env.fake
+            .add_shared_drive(&format!("sd{i:03}"), &format!("Drive {i:03}"));
+    }
+    let mut seen = Vec::new();
+    let mut token: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = env
+            .client
+            .list_shared_drives(token.as_deref())
+            .await
+            .unwrap();
+        pages += 1;
+        seen.extend(page.drives);
+        match page.next_page_token {
+            Some(next) => token = Some(next),
+            None => break,
+        }
+    }
+    // The route's own page size is 100.
+    assert_eq!(pages, 3);
+    assert_eq!(seen.len(), 230);
+    assert_eq!(seen[0].id, "sd000");
+    assert_eq!(seen[0].name, "Drive 000");
+    assert!(seen.iter().all(|d| d.created_time.is_some()));
+    let mut ids: Vec<&str> = seen.iter().map(|d| d.id.as_str()).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), 230);
+    // Every request was the one GET route, with the page size of 100.
+    for r in env.fake.request_log().all() {
+        assert_eq!(r.method, "GET");
+        assert_eq!(r.path, "/drive/v3/drives");
+        assert!(r.target().contains("pageSize=100"), "{}", r.target());
+    }
+}
+
+#[tokio::test]
+async fn no_shared_drive_is_an_empty_list() {
+    let env = drive_env("ya29.x").await;
+    let page = env.client.list_shared_drives(None).await.unwrap();
+    assert!(page.drives.is_empty() && page.next_page_token.is_none());
+}
+
+#[tokio::test]
+async fn a_shared_drive_folder_lists_with_drive_id_and_supports_all_drives_on_the_wire() {
+    let env = drive_env("ya29.x").await;
+    env.fake.add_shared_drive("sd1", "Team");
+    env.fake.add_folder("sd1-a", "A", Some("sd1"));
+    env.fake
+        .add_file("sd1-f", "x.md", "text/markdown", Some("sd1-a"), b"# x\n");
+    env.fake.request_log().clear();
+
+    let page = env
+        .client
+        .list_children_anywhere("sd1-a", Some("sd1"), None)
+        .await
+        .unwrap();
+    assert_eq!(page.files.len(), 1);
+    assert_eq!(page.files[0].id, "sd1-f");
+    assert_eq!(page.files[0].drive_id.as_deref(), Some("sd1"));
+    let target = env.fake.request_log().last().unwrap().target();
+    for word in [
+        "supportsAllDrives=true",
+        "includeItemsFromAllDrives=true",
+        "corpora=drive",
+        "driveId=sd1",
+    ] {
+        assert!(target.contains(word), "{word} in {target}");
+    }
+
+    // A file of a Shared Drive is read with its `driveId`, the wide way only.
+    let file = env.client.get_file_anywhere("sd1-f").await.unwrap();
+    assert_eq!(file.drive_id.as_deref(), Some("sd1"));
+    assert!(env
+        .fake
+        .request_log()
+        .last()
+        .unwrap()
+        .target()
+        .contains("supportsAllDrives=true"));
+    // The plain listing does not see into a Shared Drive: no wide words sent.
+    env.fake.request_log().clear();
+    let plain = env.client.list_children("sd1-a", None).await.unwrap();
+    assert!(plain.files.is_empty());
+    let target = env.fake.request_log().last().unwrap().target();
+    for word in ["supportsAllDrives", "driveId", "corpora", "includeItems"] {
+        assert!(!target.contains(word), "{word} in {target}");
+    }
+}
+
+#[tokio::test]
+async fn shared_with_me_lists_the_top_of_each_shared_tree_and_pages() {
+    let env = drive_env("ya29.x").await;
+    env.fake.add_folder("away", "Away", Some("elsewhere"));
+    for i in 0..5 {
+        let id = format!("sw{i}");
+        env.fake.add_file(
+            &id,
+            &format!("s{i}.md"),
+            "text/markdown",
+            Some("away"),
+            b"#\n",
+        );
+        env.fake.share_with_me(&id);
+    }
+    env.fake.add_folder("swf", "Folder", Some("elsewhere"));
+    env.fake.share_with_me("swf");
+    env.fake
+        .add_file("trashed", "t.md", "text/markdown", Some("away"), b"#\n");
+    env.fake.share_with_me("trashed");
+    env.fake.trash_file("trashed");
+    env.fake.set_page_size(4);
+    env.fake.request_log().clear();
+
+    let mut all = Vec::new();
+    let mut token: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = env
+            .client
+            .list_shared_with_me(token.as_deref())
+            .await
+            .unwrap();
+        pages += 1;
+        all.extend(page.files);
+        match page.next_page_token {
+            Some(next) => token = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 2);
+    let mut ids: Vec<&str> = all.iter().map(|f| f.id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["sw0", "sw1", "sw2", "sw3", "sw4", "swf"]);
+    for r in env.fake.request_log().all() {
+        assert_eq!(r.method, "GET");
+        assert_eq!(r.path, "/drive/v3/files");
+        let target = r.target();
+        assert!(target.contains("sharedWithMe"), "{target}");
+        assert!(target.contains("supportsAllDrives=true"), "{target}");
+    }
+}
+
+#[tokio::test]
+async fn the_start_token_for_a_whole_drive_is_asked_with_supports_all_drives() {
+    let env = drive_env("ya29.x").await;
+    let plain = env.client.start_page_token().await.unwrap();
+    assert!(!env
+        .fake
+        .request_log()
+        .last()
+        .unwrap()
+        .target()
+        .contains("supportsAllDrives"));
+    let wide = env.client.start_page_token_anywhere().await.unwrap();
+    assert!(env
+        .fake
+        .request_log()
+        .last()
+        .unwrap()
+        .target()
+        .contains("supportsAllDrives=true"));
+    assert_eq!(plain, wide);
+}
+
+#[tokio::test]
+async fn the_shared_drive_calls_reach_no_media_or_export_route_and_send_only_gets() {
+    let env = drive_env("ya29.x").await;
+    env.fake.add_shared_drive("sd1", "Team");
+    env.fake
+        .add_file("sd1-f", "x.md", "text/markdown", Some("sd1"), b"# x\n");
+    env.fake.share_with_me("sd1-f");
+    env.client.list_shared_drives(None).await.unwrap();
+    env.client.list_shared_with_me(None).await.unwrap();
+    env.client
+        .list_children_anywhere("sd1", Some("sd1"), None)
+        .await
+        .unwrap();
+    env.client.get_file_anywhere("sd1-f").await.unwrap();
+    env.client.start_page_token_anywhere().await.unwrap();
+    let log = env.fake.request_log();
+    assert_eq!(log.count(), 5);
+    assert!(log.matching("alt=media").is_empty());
+    assert!(log.matching("/export").is_empty());
+    assert!(log.all().iter().all(|r| r.method == "GET"));
+}
+
+#[tokio::test]
+async fn the_shared_drive_calls_refuse_a_bad_id_before_anything_is_sent() {
+    let env = drive_env("ya29.x").await;
+    for bad in ["a/b", "a b", "", "x?y=1"] {
+        assert!(env.client.get_file_anywhere(bad).await.is_err(), "{bad:?}");
+        assert!(env
+            .client
+            .list_children_anywhere(bad, None, None)
+            .await
+            .is_err());
+        assert!(env
+            .client
+            .list_children_anywhere("ok", Some(bad), None)
+            .await
+            .is_err());
+    }
+    assert!(env.client.list_shared_drives(Some("a\nb")).await.is_err());
+    assert!(env.client.list_shared_with_me(Some("")).await.is_err());
+    assert_eq!(env.fake.request_log().count(), 0);
+}
+
+#[tokio::test]
+async fn a_rate_limit_or_a_rejected_token_on_a_shared_drive_call_maps_like_any_other() {
+    let env = drive_env("ya29.x").await;
+    env.fake
+        .rate_limit_requests(1, DriveLimit::Status429 { retry_after: true });
+    assert!(matches!(
+        env.client.list_shared_drives(None).await.unwrap_err(),
+        RemoteError::RateLimited { .. }
+    ));
+    env.fake.clear_rate_limit();
+    env.clock.advance(secs(3600));
+    env.fake.fail_next(1, 401);
+    assert_eq!(
+        env.client.list_shared_with_me(None).await.unwrap_err(),
+        RemoteError::AuthRejected
+    );
+}
+
+#[tokio::test]
+async fn a_read_of_a_shared_drive_file_is_asked_again_the_wide_way_and_a_my_drive_read_is_not() {
+    let env = drive_env("ya29.x").await;
+    env.fake.add_shared_drive("sd1", "Team");
+    env.fake
+        .add_file("sd1-f", "x.md", "text/markdown", Some("sd1"), b"# x\n");
+    env.fake.add_doc("sd1-d", "Plan", Some("sd1"), "# Plan\n");
+    env.fake.request_log().clear();
+
+    // A Shared Drive file: the plain read says not found, the wide one has it.
+    assert_eq!(env.client.download("sd1-f").await.unwrap(), b"# x\n");
+    assert_eq!(
+        env.client.export_markdown("sd1-d").await.unwrap(),
+        b"# Plan\n"
+    );
+    let mut body = env.client.stream_download("sd1-f").await.unwrap();
+    let mut streamed = Vec::new();
+    while let Some(chunk) = body.chunk().await.unwrap() {
+        streamed.extend_from_slice(&chunk);
+    }
+    assert_eq!(streamed, b"# x\n");
+    let log = env.fake.request_log().all();
+    assert_eq!(log.len(), 6, "{log:?}");
+    for pair in log.chunks(2) {
+        assert!(!pair[0].target().contains("supportsAllDrives"), "{pair:?}");
+        assert!(
+            pair[1].target().contains("supportsAllDrives=true"),
+            "{pair:?}"
+        );
+        assert!(pair.iter().all(|r| r.method == "GET"));
+    }
+
+    // A My Drive file costs the one plain request, as it always did; a file
+    // that is nowhere is still not found, after the one more ask.
+    env.fake.request_log().clear();
+    assert_eq!(env.client.download("f1").await.unwrap(), b"# notes\n");
+    assert_eq!(env.client.export_markdown("d1").await.unwrap(), b"# Plan\n");
+    assert_eq!(env.fake.request_log().count(), 2);
+    assert!(env
+        .fake
+        .request_log()
+        .matching("supportsAllDrives")
+        .is_empty());
+    assert!(matches!(
+        env.client.download("nope").await.unwrap_err(),
+        RemoteError::NotFound
+    ));
+    assert_eq!(env.fake.request_log().count(), 4);
+}
+
+#[tokio::test]
+async fn the_wide_changes_feed_shows_a_shared_drive_file_and_the_plain_one_does_not() {
+    let env = drive_env("ya29.x").await;
+    let start = env.client.start_page_token_anywhere().await.unwrap();
+    env.fake.add_shared_drive("sd1", "Team");
+    env.fake
+        .add_file("sd1-f", "x.md", "text/markdown", Some("sd1"), b"# x\n");
+    env.fake
+        .add_file("mine", "m.md", "text/markdown", Some("fld"), b"# m\n");
+    env.fake.request_log().clear();
+
+    let plain = env.client.list_changes(&start).await.unwrap();
+    let ids: Vec<&str> = plain.changes.iter().map(|c| c.file_id.as_str()).collect();
+    assert_eq!(ids, ["mine"]);
+    let plain_target = env.fake.request_log().last().unwrap().target();
+    assert!(
+        !plain_target.contains("supportsAllDrives"),
+        "{plain_target}"
+    );
+    assert!(!plain_target.contains("driveId"), "{plain_target}");
+
+    let wide = env.client.list_changes_anywhere(&start).await.unwrap();
+    let target = env.fake.request_log().last().unwrap().target();
+    for word in ["supportsAllDrives=true", "includeItemsFromAllDrives=true"] {
+        assert!(target.contains(word), "{word} in {target}");
+    }
+    let shared = wide
+        .changes
+        .iter()
+        .find(|c| c.file_id == "sd1-f")
+        .and_then(|c| c.file.as_ref())
+        .expect("the Shared Drive file is in the wide feed");
+    assert_eq!(shared.drive_id.as_deref(), Some("sd1"));
+    assert!(wide.changes.iter().any(|c| c.file_id == "mine"));
+    assert!(wide.new_start_page_token.is_some());
+    assert!(env
+        .fake
+        .request_log()
+        .all()
+        .iter()
+        .all(|r| r.method == "GET"));
+    assert!(env.client.list_changes_anywhere("a\nb").await.is_err());
+}
+
+#[tokio::test]
+async fn the_root_of_my_drive_answers_by_alias_and_by_id_and_a_hidden_parent_is_none() {
+    let env = drive_env("ya29.x").await;
+    let by_alias = env.client.get_file("root").await.unwrap();
+    assert_eq!(by_alias.id, MY_DRIVE_ROOT_ID);
+    assert!(by_alias.is_folder() && by_alias.parents.is_empty() && by_alias.drive_id.is_none());
+    let by_id = env.client.get_file(MY_DRIVE_ROOT_ID).await.unwrap();
+    assert_eq!(by_id, by_alias);
+
+    // A folder somebody shared from their own My Drive shows no parent.
+    env.fake.add_folder("shared", "Theirs", Some("elsewhere"));
+    assert_eq!(
+        env.client.get_file("shared").await.unwrap().parents,
+        ["elsewhere"]
+    );
+    env.fake.hide_parents("shared");
+    let hidden = env.client.get_file("shared").await.unwrap();
+    assert!(hidden.parents.is_empty() && hidden.drive_id.is_none());
+    assert_ne!(hidden.id, by_alias.id);
 }

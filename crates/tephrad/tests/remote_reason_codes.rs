@@ -29,14 +29,13 @@ fn reason_of(reply: &Value) -> String {
 
 // ---- part one: the list itself ----------------------------------------------
 
-/// The sixteen words, spelled out here so that a changed constant fails.
-const EXPECTED: [(&str, &str); 16] = [
+/// The fifteen words, spelled out here so that a changed constant fails.
+const EXPECTED: [(&str, &str); 15] = [
     ("AUTH_REQUIRED", "auth_required"),
     ("PERMISSION_DENIED", "permission_denied"),
     ("NOT_FOUND", "not_found"),
     ("UNKNOWN_BRANCH", "unknown_branch"),
     ("REPO_MOVED", "repo_moved"),
-    ("SHARED_DRIVE", "shared_drive"),
     ("NOT_A_FOLDER", "not_a_folder"),
     ("INVALID_FOLDER", "invalid_folder"),
     ("AMBIGUOUS_FOLDER", "ambiguous_folder"),
@@ -50,7 +49,7 @@ const EXPECTED: [(&str, &str); 16] = [
 ];
 
 #[test]
-fn all_is_exactly_the_sixteen_words_in_order() {
+fn all_is_exactly_the_fifteen_words_in_order() {
     let got: Vec<&str> = reasons::ALL.to_vec();
     let want: Vec<&str> = EXPECTED.iter().map(|(_, word)| *word).collect();
     assert_eq!(got, want);
@@ -64,7 +63,6 @@ fn each_constant_is_the_word_it_is_named_for() {
         reasons::NOT_FOUND,
         reasons::UNKNOWN_BRANCH,
         reasons::REPO_MOVED,
-        reasons::SHARED_DRIVE,
         reasons::NOT_A_FOLDER,
         reasons::INVALID_FOLDER,
         reasons::AMBIGUOUS_FOLDER,
@@ -202,8 +200,6 @@ fn notes(drive: &tephra_remote::testing::FakeDrive) {
     );
     drive.add_folder("f-dup1", "Twice", None);
     drive.add_folder("f-dup2", "Twice", None);
-    drive.add_folder("f-shared", "Shared", None);
-    drive.set_drive_id("f-shared", "shared-drive-1");
 }
 
 fn drive_refusals() -> Vec<(&'static str, String)> {
@@ -219,10 +215,6 @@ fn drive_refusals() -> Vec<(&'static str, String)> {
         (
             reasons::AMBIGUOUS_FOLDER,
             reason_of(&rig.add_raw("d", "Twice")),
-        ),
-        (
-            reasons::SHARED_DRIVE,
-            reason_of(&rig.add_raw("d", "f-shared")),
         ),
         (
             reasons::INVALID_NAME,

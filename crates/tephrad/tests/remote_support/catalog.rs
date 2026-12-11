@@ -381,10 +381,10 @@ fn refusals_at_add() -> Run {
 
 /// The call shapes of a whole-account source (tephra-3 PR-2 and PR-3): the
 /// whole-account GitHub add and the `already_covered` refusal of a second
-/// one, the whole-Drive plain refusal, the two shape refusals, and the
-/// `source.list` row of a whole GitHub account and of a whole Drive. The
-/// rows are seeded the way the listing of a later change will write them
-/// (no call makes the Drive one yet).
+/// one, the whole-Drive add (tephra-3 PR-7) and the refusal of the root as a
+/// folder, the two shape refusals, and the `source.list` row of a whole
+/// GitHub account and of a whole Drive. The GitHub row is seeded the way a
+/// later change will write it (the Drive one is made by the call above).
 fn whole_sources() -> Run {
     let w = World::start();
     let mut out = Vec::new();
@@ -406,11 +406,19 @@ fn whole_sources() -> Run {
             json!({ "name": "everything", "branch": "main" }),
         ),
     ));
-    out.push(call(
-        "source.add_drive refused: whole drive",
+    out.push(call_volatile(
+        "source.add_drive: whole Drive",
         w.call(
             "source.add_drive",
             json!({ "name": "all-drive", "include_shared_with_me": false }),
+        ),
+        WHILE_INDEXING,
+    ));
+    out.push(call(
+        "source.add_drive refused: whole root as a folder",
+        w.call(
+            "source.add_drive",
+            json!({ "name": "root-drive", "folder": "root" }),
         ),
     ));
     out.push(call(
@@ -429,13 +437,6 @@ fn whole_sources() -> Run {
          INSERT INTO remote_account_repos (source, owner, repo) VALUES \
          ('everything', 'danrfletcher', 'atlas'), ('everything', 'danrfletcher', 'tephra'), \
          ('everything', 'danrfletcher', 'notes');",
-    );
-    seed_whole(
-        &w,
-        ("all-drive", "drive", "@drive"),
-        &["Notes/Plan.md", "Notes/2026/Roadmap.md", "Inbox/todo.md"],
-        "INSERT INTO remote_source_options (source, account, include_shared_with_me) \
-         VALUES ('all-drive', 'dan@example.com', 0);",
     );
     out.push(row(
         &w,

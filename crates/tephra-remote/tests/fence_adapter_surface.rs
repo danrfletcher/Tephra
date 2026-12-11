@@ -163,9 +163,22 @@ fn f2_f3_neither_trait_can_write_delete_move_rename_or_rewrite_history() {
             "export_markdown",
             "file_revisions",
             "get_file",
+            // tephra-3 PR-7: the same reads with `supportsAllDrives`, for a
+            // folder of a Shared Drive or one shared with the account.
+            "get_file_anywhere",
             "list_changes",
+            // tephra-3 PR-7: the changes feed with the Shared Drives in it,
+            // for a source whose folder is in one.
+            "list_changes_anywhere",
             "list_children",
+            "list_children_anywhere",
+            // tephra-3 PR-7: the two list-everything calls of a whole-Drive
+            // source, each one GET of one route (`/drives`, and the
+            // `sharedWithMe` query of `/files`).
+            "list_shared_drives",
+            "list_shared_with_me",
             "start_page_token",
+            "start_page_token_anywhere",
             "stream_download",
             "whoami"
         ]
@@ -582,14 +595,18 @@ const ALLOWED_ONLY_IN: &[(&str, &str)] = &[
     ("/drives", "src/drive.rs"),
     ("driveId", "src/drive.rs"),
     ("supportsAllDrives", "src/drive.rs"),
+    ("sharedWithMe", "src/drive.rs"),
     ("includeItemsFromAllDrives", "src/drive.rs"),
     ("corpora", "src/drive.rs"),
 ];
 
-/// The one list-everything method each trait may have, by exact name.
+/// The list-everything methods each trait may have, by exact name: one for
+/// GitHub, and the two a whole-Drive source reads (Shared Drives, and what
+/// is shared with the account).
 const ALLOWED_LIST_EVERYTHING: &[(&str, &str)] = &[
     ("GithubAdapter", "list_account_repos"),
     ("DriveAdapter", "list_shared_drives"),
+    ("DriveAdapter", "list_shared_with_me"),
 ];
 
 /// What in `text` (the production text of the adapter file `rel`) breaks
@@ -615,13 +632,14 @@ fn route_violations(rel: &str, text: &str) -> Vec<String> {
 /// The methods of `trait_name` that look like a list-everything call and
 /// are not the one exact name the trait may have.
 fn list_everything_violations(trait_name: &str, names: &[String]) -> Vec<String> {
-    let allowed = ALLOWED_LIST_EVERYTHING
+    let allowed: Vec<&str> = ALLOWED_LIST_EVERYTHING
         .iter()
-        .find(|(t, _)| *t == trait_name)
-        .map(|(_, name)| *name);
+        .filter(|(t, _)| *t == trait_name)
+        .map(|(_, name)| *name)
+        .collect();
     let mut out = Vec::new();
     for name in names {
-        if Some(name.as_str()) == allowed {
+        if allowed.contains(&name.as_str()) {
             continue;
         }
         for part in name.to_lowercase().split('_') {
@@ -695,6 +713,7 @@ fn f4_each_allowed_route_is_found_outside_its_own_file_and_passes_in_it() {
             "/drives",
             "driveId",
             "supportsAllDrives",
+            "sharedWithMe",
             "includeItemsFromAllDrives",
             "corpora",
         ] {
@@ -721,7 +740,14 @@ fn f4_only_the_two_exact_names_may_list_everything() {
     assert!(
         list_everything_violations("DriveAdapter", &["list_shared_drives".to_string()]).is_empty()
     );
+    assert!(
+        list_everything_violations("DriveAdapter", &["list_shared_with_me".to_string()]).is_empty()
+    );
     // The other trait's name is not allowed on this one.
+    assert!(
+        !list_everything_violations("GithubAdapter", &["list_shared_with_me".to_string()])
+            .is_empty()
+    );
     assert!(
         !list_everything_violations("DriveAdapter", &["list_account_repos".to_string()]).is_empty()
     );
@@ -739,6 +765,10 @@ fn f4_only_the_two_exact_names_may_list_everything() {
         "list_organizations",
         "list_drives",
         "list_shared_drives_all",
+        "list_shared_with_me_all",
+        "list_shared",
+        "list_shared_with_anyone",
+        "list_all_drives",
         "list_repositories",
         "list_installations",
         "search_files",

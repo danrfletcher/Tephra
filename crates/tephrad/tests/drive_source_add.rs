@@ -1,8 +1,9 @@
-//! PR-10 (G4, G8, F4, F7): `source.add_drive`. A folder by path, id or URL;
-//! the credential and the folder are checked before anything is stored; a
-//! Shared Drive folder and the whole Drive are refused with a reason; the
-//! listing is stored with no content read. Real registry and RPC server
-//! against the PR-3 fake Drive.
+//! PR-10 (G4, G8, F4) and tephra-3 PR-7 (G5): `source.add_drive`. A folder by
+//! path, id or URL, in My Drive or in a Shared Drive; the credential and the
+//! folder are checked before anything is stored; the root of My Drive named
+//! as a folder is refused with a reason (the whole Drive is the call with no
+//! folder); the listing is stored with no content read. Real registry and
+//! RPC server against the PR-3 fake Drive.
 #![allow(dead_code)]
 
 mod remote_support;
@@ -156,42 +157,78 @@ fn a_file_is_not_a_folder() {
 }
 
 #[test]
-fn a_shared_drive_folder_is_refused_with_a_reason_and_no_request_scopes_to_one() {
+fn a_shared_drive_folder_is_added_with_paths_relative_to_it() {
     let rig = DriveDaemon::start(|d| {
-        notes(d);
-        d.set_drive_id("f-notes", "shared-drive-1");
+        d.add_shared_drive("sd1", "Team");
+        d.add_folder("f-notes", "Notes", Some("sd1"));
+        d.add_file(
+            "m1",
+            "Plan.md",
+            "text/markdown",
+            Some("f-notes"),
+            b"# Plan\n",
+        );
+        d.add_folder("f-sub", "Sub", Some("f-notes"));
+        d.add_file("m3", "deep.md", "text/markdown", Some("f-sub"), b"# Deep\n");
     });
-    let reply = rig.add_raw("gdrive", "f-notes");
-    assert_eq!(reason(&reply), "shared_drive", "{reply}");
+    let reply = rig.add("gdrive", "f-notes");
+    assert_eq!(reply["files"], json!(2), "{reply}");
+    assert_eq!(reply["folder"], json!("f-notes"));
+    assert_eq!(rig.paths("gdrive"), vec!["Plan.md", "Sub/deep.md"]);
+    // The text is read too (not marked not found) once the index is done.
+    rig.d.wait_active("gdrive");
+    let reasons: Vec<_> = tephra_cache::Cache::open_read_only(&rig.d.cache_path)
+        .unwrap()
+        .remote_items("gdrive")
+        .unwrap()
+        .into_iter()
+        .map(|r| r.reason)
+        .collect();
+    assert_eq!(reasons, [None, None], "{reasons:?}");
+    // The wide calls are sent for this folder, and only for it.
+    let targets: Vec<String> = rig
+        .drive
+        .request_log()
+        .all()
+        .iter()
+        .map(|r| r.target())
+        .collect();
     assert!(
-        reply["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Shared Drive"),
-        "{reply}"
+        targets
+            .iter()
+            .any(|t| t.contains("supportsAllDrives=true") && t.contains("driveId=sd1")),
+        "{targets:?}"
     );
-    assert!(rig.d.source_row("gdrive").is_none());
-    for request in rig.drive.request_log().all() {
-        let target = request.target();
-        for banned in [
-            "supportsAllDrives",
-            "includeItemsFromAllDrives",
-            "corpora",
-            "driveId=",
-        ] {
-            assert!(!target.contains(banned), "{banned} in {target}");
-        }
-    }
+    assert!(
+        targets.iter().all(|t| !t.contains("/drives")),
+        "{targets:?}"
+    );
 }
 
 #[test]
-fn the_whole_drive_cannot_be_added() {
+fn the_whole_drive_is_the_call_with_no_folder_and_the_root_as_a_folder_is_refused() {
     let rig = DriveDaemon::start(notes);
-    for folder in ["", "/", "root"] {
+    for folder in ["/", "root"] {
         let reply = rig.add_raw("gdrive", folder);
-        assert!(reply.get("error").is_some(), "{folder:?}: {reply}");
+        assert_eq!(reason(&reply), "whole_drive", "{folder:?}: {reply}");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("omit"), "{message}");
     }
+    let reply = rig.add_raw("gdrive", "");
+    assert!(reply.get("error").is_some(), "an empty folder: {reply}");
     assert!(rig.d.source_row("gdrive").is_none());
+    // Left out, it adds: every file under My Drive/.
+    let reply = rig.d.ok("source.add_drive", json!({"name": "gdrive"}));
+    assert_eq!(reply["kind"], json!("drive"), "{reply}");
+    assert_eq!(
+        rig.paths("gdrive"),
+        vec![
+            "My Drive/Notes/Plan.md",
+            "My Drive/Notes/Sub/deep.md",
+            "My Drive/Notes/todo.txt",
+            "My Drive/Other/elsewhere.md",
+        ]
+    );
 }
 
 #[test]

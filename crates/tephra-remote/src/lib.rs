@@ -6,8 +6,10 @@
 //!   request.
 //! - [`github`] / [`drive`]: the [`github::GithubAdapter`] and
 //!   [`drive::DriveAdapter`] traits (read side only: nothing that writes,
-//!   deletes, moves or renames, and nothing that lists every repo or Drive
-//!   of an account) and their real HTTP implementations. The only write is
+//!   deletes, moves or renames) and their real HTTP implementations. The only
+//!   calls that list a whole account are `GithubAdapter::list_account_repos`
+//!   and, for a whole-Drive source, `DriveAdapter::list_shared_drives` and
+//!   `list_shared_with_me`; each is one GET of one route, metadata only. The only write is
 //!   [`drive::DriveUploader`]: new content for a Drive file that exists.
 //! - [`error`], [`rate_limit`], [`health`], [`clock`]: the failure
 //!   vocabulary (rate limit E1, rejected token E2, unreachable, moved) and

@@ -87,23 +87,23 @@ GITHUB SOURCES:
 
 DRIVE SOURCES:
     source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me]
-                          With <folder>: register ONE Google Drive folder from My Drive.
-                          <folder> is its path from My Drive (Notes/2026), its id, or its
+                          With <folder>: register ONE Google Drive folder: one in My Drive, in a
+                          Shared Drive or shared with you. <folder> is its path from My Drive
+                          (Notes/2026), its id, or its
                           drive.google.com URL; quote it when it has spaces. Needs `tephractl
                           auth google` first. The listing shows within seconds, every file
                           `remote` with 0 bytes cached; nothing is written to disk. Text files
                           and Google Docs are then read once in the background (`source list`
                           shows indexing done/total, then active) and the bytes are dropped;
                           Sheets, Slides, Forms, Drawings, shortcuts, binaries and files over
-                          20 MB are listed by name only. A folder in a Shared Drive is refused
-                          here. Two files with one name: the later one is `name (2)`.
+                          20 MB are listed by name only. Two files with one name: the later one
+                          is `name (2)`.
                           Without <folder>: the whole Drive (My Drive, Shared Drives and Shared
                           with me) as ONE source. --no-shared-drives leaves out the Shared
                           Drives; --no-shared-with-me leaves out what is shared with you.
                           `source list` shows the scope: drive (all of Drive), drive (all of
-                          Drive · shared drives off · shared with me off). This version only
-                          checks the command and then refuses it plainly: nothing is stored
-                          and Google is not called.
+                          Drive · shared drives off · shared with me off). Every item is under
+                          `My Drive/`, `Shared Drives/<drive>/` or `Shared with me/`.
                           --no-shared-drives and --no-shared-with-me need the folder left out.
 
 LS:

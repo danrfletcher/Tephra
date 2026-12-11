@@ -23,7 +23,6 @@ pub const PERMISSION_DENIED: &str = "permission_denied";
 pub const NOT_FOUND: &str = "not_found";
 pub const UNKNOWN_BRANCH: &str = "unknown_branch";
 pub const REPO_MOVED: &str = "repo_moved";
-pub const SHARED_DRIVE: &str = "shared_drive";
 pub const NOT_A_FOLDER: &str = "not_a_folder";
 pub const INVALID_FOLDER: &str = "invalid_folder";
 pub const AMBIGUOUS_FOLDER: &str = "ambiguous_folder";
@@ -38,13 +37,12 @@ pub const READ_ONLY: &str = "read_only";
 pub const ALREADY_COVERED: &str = "already_covered";
 
 /// Every reason, in the order the "Adding a source" paragraph lists them.
-pub const ALL: [&str; 16] = [
+pub const ALL: [&str; 15] = [
     AUTH_REQUIRED,
     PERMISSION_DENIED,
     NOT_FOUND,
     UNKNOWN_BRANCH,
     REPO_MOVED,
-    SHARED_DRIVE,
     NOT_A_FOLDER,
     INVALID_FOLDER,
     AMBIGUOUS_FOLDER,

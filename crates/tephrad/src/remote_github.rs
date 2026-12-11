@@ -804,6 +804,11 @@ impl SourceRegistry {
     /// the registry has a hub. One run per call: a caller starts it once
     /// per source per start.
     pub fn spawn_remote_index(&self, name: &str) {
+        // A whole-Drive source has no index job until PR-8: the single-root
+        // one would read `@drive` as a folder id.
+        if self.is_whole_drive(name) {
+            return;
+        }
         // A whole-account source is read by the same job: `IndexJob::index`
         // hands it to the account indexer (`remote::account_index`), one
         // tarball per repo.
@@ -819,6 +824,14 @@ impl SourceRegistry {
             hub,
         );
         self.runtime.spawn(job.run());
+    }
+
+    /// Whether `name` is a whole-Drive source (target `@drive`).
+    pub(crate) fn is_whole_drive(&self, name: &str) -> bool {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.remote_source(name).ok().flatten().is_some_and(|row| {
+            row.kind == DRIVE_KIND && row.target == crate::remote_drive::WHOLE_DRIVE_TARGET
+        })
     }
 
     /// Start-up for the remote sources: makes again the rows a schema
@@ -882,6 +895,22 @@ impl SourceRegistry {
                 }
                 // Kept current from the account list (`remote::poll::account`).
                 self.spawn_remote_poll(&row.name);
+                continue;
+            }
+            // A whole-Drive source has no index job and no poller until
+            // PR-8: its rows are made again from its items when a rebuild
+            // dropped them, and nothing else is started (its target is not a
+            // folder id, so the single-root recovery below must not see it).
+            if row.kind == DRIVE_KIND && row.target == crate::remote_drive::WHOLE_DRIVE_TARGET {
+                let restored = {
+                    let cache = self.cache.lock().unwrap();
+                    retry_cache_on_busy(&self.gate, || {
+                        cache.restore_remote_units(&row.name, MAX_INDEXED_BYTES)
+                    })
+                };
+                if let Err(e) = restored {
+                    tracing::warn!(source = %row.name, error = %e, "could not restore a whole-Drive source");
+                }
                 continue;
             }
             // A Drive source cut off while its folder was listed has its

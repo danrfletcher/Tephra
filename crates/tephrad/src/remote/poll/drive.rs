@@ -45,8 +45,8 @@ use crate::registry::DaemonEvent;
 use crate::remote::safe_path::safe_segment;
 use crate::remote_drive::{
     self, assign_paths, build_items, download_capped, list_tree, offline_reason, paths_by_file_id,
-    rate_limit_reason, DriveItem, Listed, Tree, REASON_NOT_FOUND, REASON_PERMISSION_DENIED,
-    REASON_TOKEN, REASON_TOO_LARGE,
+    rate_limit_reason, shared_drive_of, DriveItem, Listed, Tree, REASON_NOT_FOUND,
+    REASON_PERMISSION_DENIED, REASON_TOKEN, REASON_TOO_LARGE,
 };
 use crate::remote_github::{now_secs, IndexJob};
 
@@ -118,6 +118,9 @@ fn latest_per_file(changes: Vec<Change>) -> Vec<Change> {
 /// last listing did not know it.
 struct Resolver<'a> {
     adapter: &'a dyn tephra_remote::drive::DriveAdapter,
+    /// The folders are read the wide way (`supportsAllDrives`): the source's
+    /// folder is in a Shared Drive, where the plain read finds nothing.
+    wide: bool,
     root: &'a str,
     known: Option<&'a HashMap<String, String>>,
     memo: HashMap<String, Option<String>>,
@@ -132,7 +135,12 @@ impl<'a> Resolver<'a> {
         if let Some(m) = self.meta.get(id) {
             return Ok(m.clone());
         }
-        let got = match self.adapter.get_file(id).await {
+        let read = if self.wide {
+            self.adapter.get_file_anywhere(id).await
+        } else {
+            self.adapter.get_file(id).await
+        };
+        let got = match read {
             Ok(file) => Some(file),
             Err(RemoteError::NotFound | RemoteError::PermissionDenied) => None,
             Err(e) => return Err(e),
@@ -479,10 +487,18 @@ impl PollJob {
         };
 
         // 1. Every page of the feed, before anything is kept.
+        // A source whose folder is in a Shared Drive follows the feed that
+        // has the Shared Drives in it; any other source the plain one.
+        let drive = shared_drive_of(source);
         let mut changes: Vec<Change> = Vec::new();
         let mut page_token = token.clone();
         let new_start = loop {
-            match self.hub.drive.list_changes(&page_token).await {
+            let page = if drive.is_some() {
+                self.hub.drive.list_changes_anywhere(&page_token).await
+            } else {
+                self.hub.drive.list_changes(&page_token).await
+            };
+            match page {
                 Ok(page) => {
                     changes.extend(page.changes);
                     match (page.next_page_token, page.new_start_page_token) {
@@ -692,6 +708,7 @@ impl PollJob {
         changes: Vec<Change>,
     ) -> Result<Wanted, RemoteError> {
         let root = source.target.clone();
+        let drive = shared_drive_of(source);
         let known_folders = self
             .folders
             .lock()
@@ -705,6 +722,7 @@ impl PollJob {
 
         let mut resolver = Resolver {
             adapter: &*self.hub.drive,
+            wide: drive.is_some(),
             root: &root,
             known: known_folders.as_ref(),
             memo: HashMap::new(),
@@ -735,8 +753,11 @@ impl PollJob {
                     continue;
                 }
             };
+            // The wide feed is the account's, with every Shared Drive in it:
+            // a file of another drive is not below this source's folder.
+            let elsewhere = drive.is_some() && file.drive_id.as_deref() != drive;
             if file.is_folder() {
-                let now_dir = if file.trashed {
+                let now_dir = if file.trashed || elsewhere {
                     None
                 } else {
                     resolver
@@ -753,7 +774,7 @@ impl PollJob {
                 }
                 continue;
             }
-            let dir = if file.trashed {
+            let dir = if file.trashed || elsewhere {
                 None
             } else {
                 resolver.dir_for(&file.parents).await?
@@ -769,7 +790,7 @@ impl PollJob {
             }
         }
         if relist {
-            let Tree { files, folders } = list_tree(&*self.hub.drive, &root).await?;
+            let Tree { files, folders } = list_tree(&*self.hub.drive, drive, &root).await?;
             return Ok(Wanted {
                 listed: files,
                 removed_ids: HashSet::new(),
@@ -790,11 +811,17 @@ impl PollJob {
     /// token is taken first, the tree is listed again, the rows are brought
     /// in line with it and every text file is read again from scratch.
     pub(super) async fn recover_drive(&self, source: &RemoteSourceRow) -> Step {
-        let token = match self.hub.drive.start_page_token().await {
+        let drive = shared_drive_of(source);
+        let token = match if drive.is_some() {
+            self.hub.drive.start_page_token_anywhere().await
+        } else {
+            self.hub.drive.start_page_token().await
+        } {
             Ok(token) => token,
             Err(e) => return self.fail_drive(source, e).await,
         };
-        let Tree { files, folders } = match list_tree(&*self.hub.drive, &source.target).await {
+        let Tree { files, folders } = match list_tree(&*self.hub.drive, drive, &source.target).await
+        {
             Ok(tree) => tree,
             Err(e) => return self.fail_drive(source, e).await,
         };

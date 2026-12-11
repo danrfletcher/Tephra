@@ -1,9 +1,11 @@
 //! Google Drive: the read-side [`DriveAdapter`] trait, the one-method
 //! [`DriveUploader`] trait, and [`DriveClient`], their HTTP implementation.
 //!
-//! [`DriveAdapter`] lists the children of one named folder and follows the
-//! changes feed; it has no method that lists the Drives or all the files
-//! of an account, and none that writes. The only write Tephra makes to
+//! [`DriveAdapter`] lists the children of one named folder, follows the
+//! changes feed, and has two calls that list what an account can reach:
+//! the Shared Drives (`GET /drives`) and what is shared with it (one
+//! `files.list` query). Every one is a GET of metadata; none reads content
+//! and none writes. The only write Tephra makes to
 //! Drive is [`DriveUploader::replace_media`]: new content for a file that
 //! exists, which Drive records as a new revision. Nothing here deletes,
 //! trashes, moves or renames a file, or creates one. The secret read from the
@@ -32,10 +34,16 @@ pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 /// What a native Doc is exported as.
 pub const MARKDOWN_MIME: &str = "text/markdown";
 
-/// What a listing and the changes feed ask of every file. No Shared Drive
-/// field is asked for here: a listing never reaches into one (F7).
+/// What a listing of one My Drive folder and the changes feed ask of every
+/// file. No Shared Drive field is asked for here: those two never reach into
+/// a Shared Drive (F7, F5).
 const FILE_FIELDS: &str =
     "id,name,mimeType,parents,headRevisionId,md5Checksum,version,createdTime,trashed,size";
+
+/// [`FILE_FIELDS`] and the Shared Drive the file is in: what the listings
+/// that reach beyond My Drive ask of every file.
+const WIDE_FILE_FIELDS: &str =
+    "id,name,mimeType,parents,headRevisionId,md5Checksum,version,createdTime,trashed,size,driveId";
 
 /// What the one read of a folder the person picked asks for: every field.
 /// The answer says whether the folder is in a Shared Drive (it then has a
@@ -82,9 +90,9 @@ pub struct DriveFile {
     pub created_time: Option<String>,
     #[serde(default)]
     pub trashed: bool,
-    /// Set for a file in a Shared Drive. Only the read of a picked folder
-    /// asks for it, to refuse such a folder; it is never a request
-    /// parameter.
+    /// Set for a file in a Shared Drive. The read of a picked folder and the
+    /// listings that reach beyond My Drive ask for it; the listing of one
+    /// My Drive folder and the changes feed do not.
     pub drive_id: Option<String>,
     #[serde(default, deserialize_with = "size_from_text")]
     pub size: Option<u64>,
@@ -155,6 +163,27 @@ pub struct FilePage {
     pub next_page_token: Option<String>,
 }
 
+/// One Shared Drive the account is a member of.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedDrive {
+    /// The drive's id: also the id of its root folder.
+    pub id: String,
+    pub name: String,
+    /// RFC 3339.
+    pub created_time: Option<String>,
+}
+
+/// One page of the Shared Drives.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedDrivePage {
+    #[serde(default)]
+    pub drives: Vec<SharedDrive>,
+    /// Pass it back to get the next page; `None` on the last one.
+    pub next_page_token: Option<String>,
+}
+
 /// One revision of a file's content history.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct DriveRevision {
@@ -207,7 +236,9 @@ struct StartTokenWire {
     start_page_token: String,
 }
 
-/// Read-side Drive access, one folder per call.
+/// Read-side Drive access, one folder per call, and the two calls that list
+/// what an account reaches outside My Drive (`list_shared_drives`,
+/// `list_shared_with_me`).
 pub trait DriveAdapter: Send + Sync {
     /// Who the token is. A 401 is `AuthRejected`.
     fn whoami(&self) -> BoxFut<'_, RemoteResult<DriveUser>>;
@@ -223,6 +254,40 @@ pub trait DriveAdapter: Send + Sync {
         page_token: Option<&'a str>,
     ) -> BoxFut<'a, RemoteResult<FilePage>>;
 
+    /// [`DriveAdapter::get_file`] for a file that may be in a Shared Drive
+    /// (`supportsAllDrives=true`). Drive answers 404 for such a file
+    /// without it, so a caller asks this one only after the plain read said
+    /// the file is not found.
+    fn get_file_anywhere<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<DriveFile>>;
+
+    /// One page of the direct children of `folder_id`, a folder that may be
+    /// in a Shared Drive or shared with the account: the files come with
+    /// their `driveId`. `drive_id` is the Shared Drive the folder is in (its
+    /// id is the drive's root folder id), `None` for a folder that is not in
+    /// one. Metadata only.
+    fn list_children_anywhere<'a>(
+        &'a self,
+        folder_id: &'a str,
+        drive_id: Option<&'a str>,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<FilePage>>;
+
+    /// One page of the Shared Drives the account is a member of (`GET
+    /// /drives`: id, name, created time). Follow `next_page_token` to the
+    /// end.
+    fn list_shared_drives<'a>(
+        &'a self,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<SharedDrivePage>>;
+
+    /// One page of what others have shared directly with the account and
+    /// that is not in the trash: the top of each shared tree, folders and
+    /// files, metadata only. Follow `next_page_token` to the end.
+    fn list_shared_with_me<'a>(
+        &'a self,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<FilePage>>;
+
     /// One page of a binary file's revision ids, oldest first (ids only:
     /// no content is read). What a write is checked against afterwards: the
     /// revision it made must come straight after the one it was planned on.
@@ -232,7 +297,9 @@ pub trait DriveAdapter: Send + Sync {
         page_token: Option<&'a str>,
     ) -> BoxFut<'a, RemoteResult<RevisionPage>>;
 
-    /// The bytes of a binary or text file.
+    /// The bytes of a binary or text file. A file of a Shared Drive is not
+    /// found without `supportsAllDrives`, so a not-found answer is asked
+    /// once more the wide way (a file of My Drive costs the one request).
     fn download<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<Vec<u8>>>;
 
     /// The bytes of a binary or text file as a body read piece by piece:
@@ -242,15 +309,32 @@ pub trait DriveAdapter: Send + Sync {
         Box::pin(async move { Ok(BodyStream::from_bytes(self.download(file_id).await?)) })
     }
 
-    /// A native Google Doc exported as `text/markdown`.
+    /// A native Google Doc exported as `text/markdown` (a not-found answer is
+    /// asked once more with `supportsAllDrives`, as for
+    /// [`DriveAdapter::download`]).
     fn export_markdown<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<Vec<u8>>>;
 
     /// The token to start following the changes feed from now.
     fn start_page_token(&self) -> BoxFut<'_, RemoteResult<String>>;
 
+    /// [`DriveAdapter::start_page_token`] for a feed that covers the Shared
+    /// Drives too (`supportsAllDrives=true`): what a whole-Drive source
+    /// starts from.
+    fn start_page_token_anywhere(&self) -> BoxFut<'_, RemoteResult<String>>;
+
     /// The changes since `page_token`: follow `next_page_token` until
     /// `new_start_page_token` appears.
     fn list_changes<'a>(&'a self, page_token: &'a str) -> BoxFut<'a, RemoteResult<ChangesPage>>;
+
+    /// [`DriveAdapter::list_changes`] for the feed that covers the Shared
+    /// Drives too (`includeItemsFromAllDrives` and `supportsAllDrives`), with
+    /// each file's `driveId`: what a source whose folder is in a Shared
+    /// Drive follows. The token comes from
+    /// [`DriveAdapter::start_page_token_anywhere`].
+    fn list_changes_anywhere<'a>(
+        &'a self,
+        page_token: &'a str,
+    ) -> BoxFut<'a, RemoteResult<ChangesPage>>;
 }
 
 /// The one write Tephra makes to Drive (PR-11): the bytes of a file of the
@@ -307,7 +391,64 @@ fn check_token_text(token: &str) -> RemoteResult<()> {
     }
 }
 
+/// The media read of file `id`; `wide` adds `supportsAllDrives` (a file of
+/// a Shared Drive is not found without it).
+fn media_request(id: &str, wide: bool) -> Request {
+    let mut query = vec![("alt", "media".to_string())];
+    if wide {
+        query.push(("supportsAllDrives", "true".to_string()));
+    }
+    Request {
+        path: format!("/files/{id}"),
+        query,
+        ..Request::default()
+    }
+}
+
+/// The `text/markdown` export of file `id`; `wide` as for [`media_request`].
+fn export_request(id: &str, wide: bool) -> Request {
+    let mut query = vec![("mimeType", MARKDOWN_MIME.to_string())];
+    if wide {
+        query.push(("supportsAllDrives", "true".to_string()));
+    }
+    Request {
+        path: format!("/files/{id}/export"),
+        query,
+        ..Request::default()
+    }
+}
+
 impl DriveClient {
+    /// One page of the changes feed. `wide` asks for the feed that covers the
+    /// Shared Drives too, with each file's `driveId`.
+    async fn changes(&self, page_token: &str, wide: bool) -> RemoteResult<ChangesPage> {
+        check_token_text(page_token)?;
+        let fields = if wide { WIDE_FILE_FIELDS } else { FILE_FIELDS };
+        let mut query = vec![
+            ("pageToken", page_token.to_string()),
+            ("pageSize", "100".to_string()),
+            (
+                "fields",
+                format!(
+                    "nextPageToken,newStartPageToken,changes(fileId,removed,time,file({fields}))"
+                ),
+            ),
+        ];
+        if wide {
+            query.push(("supportsAllDrives", "true".to_string()));
+            query.push(("includeItemsFromAllDrives", "true".to_string()));
+        }
+        self.json(
+            Request {
+                path: "/changes".to_string(),
+                query,
+                ..Request::default()
+            },
+            "changes",
+        )
+        .await
+    }
+
     /// The shared path every call of this client goes through.
     pub(crate) fn core(&self) -> &Core {
         &self.core
@@ -415,6 +556,122 @@ impl DriveAdapter for DriveClient {
         })
     }
 
+    fn get_file_anywhere<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<DriveFile>> {
+        Box::pin(async move {
+            let id = check_id(file_id)?;
+            let reply = self
+                .core
+                .get(Request {
+                    path: format!("/files/{id}"),
+                    query: vec![
+                        ("fields", PICKED_FOLDER_FIELDS.to_string()),
+                        ("supportsAllDrives", "true".to_string()),
+                    ],
+                    ..Request::default()
+                })
+                .await?;
+            let mut file: DriveFile = serde_json::from_slice(&reply.body)
+                .map_err(|_| RemoteError::BadResponse("file"))?;
+            file.etag = reply
+                .headers
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Ok(file)
+        })
+    }
+
+    fn list_children_anywhere<'a>(
+        &'a self,
+        folder_id: &'a str,
+        drive_id: Option<&'a str>,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<FilePage>> {
+        Box::pin(async move {
+            let id = check_id(folder_id)?;
+            let mut query = vec![
+                ("q", format!("'{id}' in parents and trashed = false")),
+                ("fields", format!("nextPageToken,files({WIDE_FILE_FIELDS})")),
+                ("pageSize", "100".to_string()),
+                ("supportsAllDrives", "true".to_string()),
+                ("includeItemsFromAllDrives", "true".to_string()),
+            ];
+            if let Some(drive) = drive_id {
+                query.push(("corpora", "drive".to_string()));
+                query.push(("driveId", check_id(drive)?.to_string()));
+            }
+            if let Some(token) = page_token {
+                check_token_text(token)?;
+                query.push(("pageToken", token.to_string()));
+            }
+            self.json(
+                Request {
+                    path: "/files".to_string(),
+                    query,
+                    ..Request::default()
+                },
+                "file list",
+            )
+            .await
+        })
+    }
+
+    fn list_shared_drives<'a>(
+        &'a self,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<SharedDrivePage>> {
+        Box::pin(async move {
+            let mut query = vec![
+                (
+                    "fields",
+                    "nextPageToken,drives(id,name,createdTime)".to_string(),
+                ),
+                ("pageSize", "100".to_string()),
+            ];
+            if let Some(token) = page_token {
+                check_token_text(token)?;
+                query.push(("pageToken", token.to_string()));
+            }
+            self.json(
+                Request {
+                    path: "/drives".to_string(),
+                    query,
+                    ..Request::default()
+                },
+                "shared drive list",
+            )
+            .await
+        })
+    }
+
+    fn list_shared_with_me<'a>(
+        &'a self,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<FilePage>> {
+        Box::pin(async move {
+            let mut query = vec![
+                ("q", "sharedWithMe = true and trashed = false".to_string()),
+                ("fields", format!("nextPageToken,files({WIDE_FILE_FIELDS})")),
+                ("pageSize", "100".to_string()),
+                ("supportsAllDrives", "true".to_string()),
+                ("includeItemsFromAllDrives", "true".to_string()),
+            ];
+            if let Some(token) = page_token {
+                check_token_text(token)?;
+                query.push(("pageToken", token.to_string()));
+            }
+            self.json(
+                Request {
+                    path: "/files".to_string(),
+                    query,
+                    ..Request::default()
+                },
+                "file list",
+            )
+            .await
+        })
+    }
+
     fn list_children<'a>(
         &'a self,
         folder_id: &'a str,
@@ -473,14 +730,10 @@ impl DriveAdapter for DriveClient {
     fn download<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<Vec<u8>>> {
         Box::pin(async move {
             let id = check_id(file_id)?;
-            let reply = self
-                .core
-                .get(Request {
-                    path: format!("/files/{id}"),
-                    query: vec![("alt", "media".to_string())],
-                    ..Request::default()
-                })
-                .await?;
+            let reply = match self.core.get(media_request(id, false)).await {
+                Err(RemoteError::NotFound) => self.core.get(media_request(id, true)).await?,
+                other => other?,
+            };
             Ok(reply.body)
         })
     }
@@ -488,27 +741,20 @@ impl DriveAdapter for DriveClient {
     fn stream_download<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<BodyStream>> {
         Box::pin(async move {
             let id = check_id(file_id)?;
-            self.core
-                .stream(Request {
-                    path: format!("/files/{id}"),
-                    query: vec![("alt", "media".to_string())],
-                    ..Request::default()
-                })
-                .await
+            match self.core.stream(media_request(id, false)).await {
+                Err(RemoteError::NotFound) => self.core.stream(media_request(id, true)).await,
+                other => other,
+            }
         })
     }
 
     fn export_markdown<'a>(&'a self, file_id: &'a str) -> BoxFut<'a, RemoteResult<Vec<u8>>> {
         Box::pin(async move {
             let id = check_id(file_id)?;
-            let reply = self
-                .core
-                .get(Request {
-                    path: format!("/files/{id}/export"),
-                    query: vec![("mimeType", MARKDOWN_MIME.to_string())],
-                    ..Request::default()
-                })
-                .await?;
+            let reply = match self.core.get(export_request(id, false)).await {
+                Err(RemoteError::NotFound) => self.core.get(export_request(id, true)).await?,
+                other => other?,
+            };
             Ok(reply.body)
         })
     }
@@ -528,27 +774,30 @@ impl DriveAdapter for DriveClient {
         })
     }
 
-    fn list_changes<'a>(&'a self, page_token: &'a str) -> BoxFut<'a, RemoteResult<ChangesPage>> {
+    fn start_page_token_anywhere(&self) -> BoxFut<'_, RemoteResult<String>> {
         Box::pin(async move {
-            check_token_text(page_token)?;
-            self.json(
-                Request {
-                    path: "/changes".to_string(),
-                    query: vec![
-                        ("pageToken", page_token.to_string()),
-                        ("pageSize", "100".to_string()),
-                        (
-                            "fields",
-                            format!(
-                                "nextPageToken,newStartPageToken,changes(fileId,removed,time,file({FILE_FIELDS}))"
-                            ),
-                        ),
-                    ],
-                    ..Request::default()
-                },
-                "changes",
-            )
-            .await
+            let wire: StartTokenWire = self
+                .json(
+                    Request {
+                        path: "/changes/startPageToken".to_string(),
+                        query: vec![("supportsAllDrives", "true".to_string())],
+                        ..Request::default()
+                    },
+                    "start page token",
+                )
+                .await?;
+            Ok(wire.start_page_token)
         })
+    }
+
+    fn list_changes<'a>(&'a self, page_token: &'a str) -> BoxFut<'a, RemoteResult<ChangesPage>> {
+        Box::pin(async move { self.changes(page_token, false).await })
+    }
+
+    fn list_changes_anywhere<'a>(
+        &'a self,
+        page_token: &'a str,
+    ) -> BoxFut<'a, RemoteResult<ChangesPage>> {
+        Box::pin(async move { self.changes(page_token, true).await })
     }
 }

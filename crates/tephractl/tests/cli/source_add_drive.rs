@@ -202,8 +202,8 @@ fn daemon_refusals_print_the_plain_reason_exit_1_and_nothing_on_stdout() {
             "no such folder in your Drive (a folder in a Shared Drive, or one shared with you and not added to My Drive, cannot be added)",
         ),
         (
-            "source_add_drive_refused_shared_drive",
-            "that folder is in a Shared Drive; only folders of My Drive can be added",
+            "source_add_drive_refused_whole_root",
+            "that names the whole Drive: to add it, omit the folder",
         ),
     ] {
         let server = respond(fixture);

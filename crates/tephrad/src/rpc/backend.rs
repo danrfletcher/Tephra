@@ -357,8 +357,10 @@ impl From<SourceListing> for SourceRowWire {
             wire.remote = Some(RemoteRowWire {
                 kind: remote.kind,
                 repo: remote.repo,
-                // A whole-account source is on no one branch.
-                branch: if remote.whole.is_some() {
+                // A whole-account source is on no one branch, and a Drive
+                // source has none: what its `branch` holds is the Shared
+                // Drive its folder is in, which is no branch to show.
+                branch: if remote.whole.is_some() || kind_is_drive {
                     None
                 } else {
                     remote.branch

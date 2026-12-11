@@ -250,11 +250,12 @@ fn source_add_github(params: &Value, sources: &dyn SourceBackend) -> DispatchRes
 
 /// `source.add_drive {name, folder?, include_shared_drives?,
 /// include_shared_with_me?}` (PR-10, whole Drive: tephra-3): one picked
-/// Drive folder (a path, an id or a URL), or with `folder` left out the
-/// whole Drive. A refusal is a `SOURCE_ERROR` with the stable
-/// `data.reason` (a whole-Drive call that passes its checks is refused
-/// plainly, with no reason, until the listing exists). A switch turned off
-/// with a `folder` is invalid params, as the CLI refuses it.
+/// Drive folder (a path, an id or a URL; in My Drive, a Shared Drive or
+/// shared with the account), or with `folder` left out the whole Drive: My
+/// Drive, the Shared Drives and Shared with me, the last two unless their
+/// switch is off. A refusal is a `SOURCE_ERROR` with the stable
+/// `data.reason`. A switch turned off with a `folder` is invalid params, as
+/// the CLI refuses it.
 fn source_add_drive(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
     let name = require_str(params, "name")?;
     let folder = optional_string(params, "folder")?;
