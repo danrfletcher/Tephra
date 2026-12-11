@@ -253,6 +253,14 @@ pub enum MoveRewrite {
         new_source: String,
         new_path: String,
     },
+    /// [`MoveRewrite::OldSource`] for the links into a repo or a Drive
+    /// folder that became a source of its own (PR-9): a link spelled with
+    /// the file's extension keeps it (`x.md` stays `x.md`); one spelled
+    /// without it is written without it.
+    OldSourceKeepingExt {
+        new_source: String,
+        new_path: String,
+    },
     /// Rewrite 2: a file in the source the file moved to. A link written
     /// `@<old_source>:<old path>` becomes the shortest unique target in
     /// its own source, with no prefix. `bare_resolves` is whether the
@@ -329,6 +337,20 @@ pub fn move_new_raw(to_raw: &str, rewrite: &MoveRewrite) -> Option<String> {
         } => {
             let (stem, _) = strip_md_ext(new_path);
             join_wikilink(Some(new_source), stem, anchor, alias)
+        }
+        MoveRewrite::OldSourceKeepingExt {
+            new_source,
+            new_path,
+        } => {
+            // A link spelled with the extension keeps it (`x.md` stays
+            // `x.md`, PR-9): only what the link points at changes.
+            let (stem, _) = strip_md_ext(new_path);
+            let target = if strip_md_ext(&w.target).1.is_some() {
+                new_path.as_str()
+            } else {
+                stem
+            };
+            join_wikilink(Some(new_source), target, anchor, alias)
         }
         MoveRewrite::NewSource {
             new_path,
@@ -1870,6 +1892,18 @@ mod tests {
         with extension [[@tephra:docs/rename-notes]], prefixed [[@tephra:docs/rename-notes]],\n\
         other [[Unrelated]], markdown [text](Rename%20Notes.md), code `[[Rename Notes]]`\n"
         );
+    }
+
+    #[test]
+    fn rewrite_one_keeping_the_extension_leaves_what_the_link_was_spelled_with() {
+        let rewrite = MoveRewrite::OldSourceKeepingExt {
+            new_source: "notes".into(),
+            new_path: "x.md".into(),
+        };
+        let raws = ["@gdrive:My Drive/Notes/2026/x.md#^k3f9a2|the note", "Old"];
+        let text = "a [[@gdrive:My Drive/Notes/2026/x.md#^k3f9a2|the note]] b [[Old]]\n";
+        let out = moved_text("@gdrive:Index.md", text, &raws, &rewrite);
+        assert_eq!(out, "a [[@notes:x.md#^k3f9a2|the note]] b [[@notes:x]]\n");
     }
 
     #[test]

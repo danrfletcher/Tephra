@@ -15,6 +15,7 @@ pub mod github_account;
 pub mod github_fix;
 pub mod pin;
 pub mod poll;
+pub mod promote;
 pub mod reasons;
 pub mod remove;
 pub mod safe_path;

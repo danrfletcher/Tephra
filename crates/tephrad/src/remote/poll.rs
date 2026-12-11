@@ -176,6 +176,7 @@ impl SourceRegistry {
             folders: std::sync::Mutex::new(None),
             whole: std::sync::Mutex::new(seed.unwrap_or_default()),
             account: account::Memory::default(),
+            promoted_seen: std::sync::Mutex::new(Vec::new()),
         };
         self.runtime.spawn(job.run());
     }
@@ -295,6 +296,11 @@ struct PollJob {
     /// What a whole-account GitHub source's poller remembers between polls
     /// (see `account.rs`); unused by any other source.
     account: account::Memory,
+    /// The promoted Drive folder ids (sorted) a whole-Drive poll started
+    /// with. A poll that commits after a promote made meanwhile is thrown
+    /// away, whole: its rows may be the promoted root's (PR-9). Empty for
+    /// any source that has no promoted root.
+    promoted_seen: std::sync::Mutex<Vec<String>>,
 }
 
 /// What a tree changed, against the items the index has.

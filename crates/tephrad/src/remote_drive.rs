@@ -568,7 +568,7 @@ pub struct DriveAddWire {
 
 /// The refusal for an adapter error met while checking the credential, the
 /// folder or the listing. None of the messages holds a token.
-fn refuse_drive(e: RemoteError) -> RegistryError {
+pub(crate) fn refuse_drive(e: RemoteError) -> RegistryError {
     match e {
         RemoteError::AuthRejected => refused(
             "auth_required",
@@ -606,7 +606,10 @@ fn refuse_drive(e: RemoteError) -> RegistryError {
 /// `supportsAllDrives`, so a not-found answer to the plain read is asked
 /// again the wide way: a My Drive folder costs the one plain request, as it
 /// always did (F5).
-async fn get_folder(adapter: &dyn DriveAdapter, id: &str) -> Result<DriveFile, RemoteError> {
+pub(crate) async fn get_folder(
+    adapter: &dyn DriveAdapter,
+    id: &str,
+) -> Result<DriveFile, RemoteError> {
     match adapter.get_file(id).await {
         Err(RemoteError::NotFound) => adapter.get_file_anywhere(id).await,
         other => other,
@@ -687,7 +690,7 @@ async fn resolve_folder(
 
 /// The folder at `segments` below My Drive. A name that two folders share is
 /// refused, so the source is never one the person did not mean.
-async fn walk_path(
+pub(crate) async fn walk_path(
     adapter: &dyn DriveAdapter,
     segments: &[String],
 ) -> Result<DriveFile, RegistryError> {

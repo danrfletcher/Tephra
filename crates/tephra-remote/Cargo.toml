@@ -57,6 +57,10 @@ required-features = ["test-support"]
 name = "remote_reference_fake"
 required-features = ["test-support"]
 
+[[example]]
+name = "promote_fake"
+required-features = ["test-support"]
+
 [dev-dependencies]
 # The tests use the fakes through the crate's own feature. They do not
 # turn on `test-credential-store`: features unify across the workspace, so

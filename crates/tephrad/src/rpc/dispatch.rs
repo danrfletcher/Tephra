@@ -368,12 +368,34 @@ fn source_rescan(params: &Value, sources: &dyn SourceBackend) -> DispatchResult 
         .map_err(|e| (SOURCE_ERROR, e, None))
 }
 
-/// `source.promote {name, root}` (G11): both non-empty strings. A refusal
-/// is a `SOURCE_ERROR` whose `data.reason` is the stable reason (E13).
+/// `source.promote` (G11, PR-9). Two shapes, never mixed:
+///
+/// - `{name, root}`: a folder of a local source (G11);
+/// - `{name, source, folder}`: a repo or a Drive folder of a whole-account
+///   source.
+///
+/// Neither, both, or half of the remote pair is `invalid_params` and
+/// nothing is read or written. A refusal is a `SOURCE_ERROR` whose
+/// `data.reason` is the stable reason (E13).
 fn source_promote(params: &Value, fixes: &dyn FixBackend) -> DispatchResult {
     use crate::rpc::backend::PromoteRpcError;
 
     let name = require_str(params, "name")?;
+    let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+    let (root, remote) = (has("root"), has("source") || has("folder"));
+    if root && remote {
+        return Err(invalid_params(
+            "give either \"root\" (a local folder) or \"source\" and \"folder\" (a repo or Drive folder), not both",
+        ));
+    }
+    if remote {
+        let source = require_str(params, "source")?;
+        let folder = require_str(params, "folder")?;
+        return fixes
+            .promote_remote(name, source, folder)
+            .map(|done| serde_json::to_value(done).expect("RemotePromoteWire always serializes"))
+            .map_err(source_refusal);
+    }
     let root = require_str(params, "root")?;
     match fixes.promote(name, root) {
         Ok(done) => Ok(serde_json::to_value(done).expect("PromoteWire always serializes")),

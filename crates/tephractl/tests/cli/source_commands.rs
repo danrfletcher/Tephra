@@ -304,6 +304,108 @@ fn source_promote_sends_name_and_root_and_renders_byte_for_byte() {
     assert_eq!(received[0].body["params"].as_object().unwrap().len(), 2);
 }
 
+fn promote_remote_command() -> Command {
+    Command::SourcePromoteRemote {
+        name: "notes".to_string(),
+        source: "gdrive".to_string(),
+        folder: "My Drive/Notes/2026".to_string(),
+    }
+}
+
+#[test]
+fn source_promote_of_a_folder_sends_name_source_and_folder() {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_promote_remote_success"),
+    }]);
+    let client = client_for(&server);
+
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(&promote_remote_command(), false, &client, &mut stdin);
+
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "Promoted \"My Drive/Notes/2026\" of \"gdrive\" to the drive source \"notes\"\n  files moved: 9, files with links rewritten: 3\n"
+    );
+    let received = server.received();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].body["method"], "source.promote");
+    let params = received[0].body["params"].as_object().unwrap();
+    assert_eq!(params.len(), 3, "{params:?}");
+    assert_eq!(params["name"], "notes");
+    assert_eq!(params["source"], "gdrive");
+    assert_eq!(params["folder"], "My Drive/Notes/2026");
+    assert!(!params.contains_key("root"));
+}
+
+#[test]
+fn source_promote_of_a_folder_json_flag_prints_the_raw_result() {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_promote_remote_success"),
+    }]);
+    let client = client_for(&server);
+
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(&promote_remote_command(), true, &client, &mut stdin);
+
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.stdout, load_expected("source_promote_remote_json"));
+}
+
+#[test]
+fn source_promote_of_a_repo_lists_each_skipped_link_and_still_exits_0() {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_promote_remote_skipped"),
+    }]);
+    let client = client_for(&server);
+
+    let mut stdin: &[u8] = &[];
+    let cmd = Command::SourcePromoteRemote {
+        name: "alpha".to_string(),
+        source: "gh".to_string(),
+        folder: "danrfletcher/alpha".to_string(),
+    };
+    let outcome = commands::execute(&cmd, false, &client, &mut stdin);
+
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        load_expected("source_promote_remote_skipped_rendered")
+    );
+    assert_eq!(outcome.stderr, "");
+}
+
+#[test]
+fn source_promote_of_a_folder_refused_prints_the_message_and_the_reason() {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32005,
+                "message": "\"My Drive\" is the whole of My Drive, not one folder: name a folder in it",
+                "data": {"reason": "my_drive_root"}
+            }
+        }),
+    }]);
+    let client = client_for(&server);
+
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(&promote_remote_command(), false, &client, &mut stdin);
+
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.stdout, "");
+    assert!(
+        outcome.stderr.contains("(reason: my_drive_root)"),
+        "{}",
+        outcome.stderr
+    );
+}
+
 #[test]
 fn source_promote_json_flag_prints_the_raw_result_byte_for_byte() {
     let server = MockServer::start(vec![Behavior::Respond {

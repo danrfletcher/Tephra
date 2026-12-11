@@ -42,9 +42,9 @@
 //! the files below it, a Shared Drive by asking which drive a file under its
 //! segment is in.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use tephra_cache::{PollState, RemoteItemRow, RemoteSourceRow};
+use tephra_cache::{Cache, CacheError, PollState, RemoteItemRow, RemoteSourceRow};
 use tephra_remote::drive::{Change, DriveAdapter, DriveFile};
 use tephra_remote::RemoteError;
 
@@ -87,10 +87,15 @@ struct Locator<'a> {
     my_root: Option<String>,
     memo: HashMap<String, Option<String>>,
     meta: HashMap<String, Option<DriveFile>>,
+    /// The folders promoted into sources of their own (PR-9): nothing in
+    /// them, nor the folder itself, is placed.
+    excluded: HashSet<String>,
+    /// The folders found to be inside a promoted one while walking up.
+    blocked: HashSet<String>,
 }
 
 impl<'a> Locator<'a> {
-    fn new(adapter: &'a dyn DriveAdapter, mem: &WholeMemory) -> Self {
+    fn new(adapter: &'a dyn DriveAdapter, mem: &WholeMemory, excluded: &HashSet<String>) -> Self {
         let mut known: HashMap<String, String> = HashMap::new();
         known.insert("root".to_string(), MY_DRIVE_PREFIX.to_string());
         for map in mem.folders.values() {
@@ -101,13 +106,40 @@ impl<'a> Locator<'a> {
                 known.insert(id.clone(), shared_drive_prefix(segment));
             }
         }
+        // What an earlier listing knew of a promoted folder is forgotten:
+        // the folder and everything below it.
+        let dirs = excluded_dirs(&mem.folders, mem.drives.as_ref(), excluded);
+        known.retain(|id, dir| !excluded.contains(id) && !under(dir, &dirs));
         Locator {
             adapter,
             known,
             my_root: None,
             memo: HashMap::new(),
             meta: HashMap::new(),
+            excluded: excluded.clone(),
+            blocked: HashSet::new(),
         }
+    }
+
+    /// Whether `file` is a promoted folder, in one, or in a promoted Shared
+    /// Drive: not the parent's. Asks Drive only about folders no listing
+    /// knew.
+    async fn hidden(&mut self, file: &DriveFile, mem: &WholeMemory) -> Result<bool, RemoteError> {
+        if self.excluded.is_empty() {
+            return Ok(false);
+        }
+        if self.excluded.contains(&file.id)
+            || file
+                .drive_id
+                .as_ref()
+                .is_some_and(|d| self.excluded.contains(d))
+        {
+            return Ok(true);
+        }
+        if self.dir_for(&file.parents, mem).await?.is_some() {
+            return Ok(false);
+        }
+        Ok(file.parents.iter().any(|p| self.blocked.contains(p)))
     }
 
     async fn meta(&mut self, id: &str) -> Result<Option<DriveFile>, RemoteError> {
@@ -142,6 +174,10 @@ impl<'a> Locator<'a> {
     /// The path of folder `id`; `None` when it is not below a root the
     /// poller knows (or is trashed, or Drive will not say).
     async fn dir_of(&mut self, id: &str) -> Result<Option<String>, RemoteError> {
+        if self.excluded.contains(id) {
+            self.blocked.insert(id.to_string());
+            return Ok(None);
+        }
         if let Some(dir) = self.known.get(id) {
             return Ok(Some(dir.clone()));
         }
@@ -152,6 +188,10 @@ impl<'a> Locator<'a> {
         let mut cur = id.to_string();
         let mut result = None;
         for _ in 0..MAX_DEPTH {
+            if self.excluded.contains(&cur) {
+                self.blocked.insert(id.to_string());
+                break;
+            }
             if let Some(base) = self.known.get(&cur).cloned() {
                 result = Some(join(base, &names));
                 break;
@@ -207,7 +247,7 @@ impl<'a> Locator<'a> {
         mem: &WholeMemory,
         scope: DriveScope,
     ) -> Result<Place, RemoteError> {
-        if file.trashed {
+        if file.trashed || self.hidden(file, mem).await? {
             return Ok(Place::Ignored);
         }
         if let Some(drive) = &file.drive_id {
@@ -295,7 +335,137 @@ struct Relisted {
     done: BTreeSet<RootKey>,
 }
 
+/// The paths (each ending `/`) of the promoted folders, from the folders a
+/// listing or the poller's memory has, and the Shared Drives' own prefixes.
+fn excluded_dirs(
+    folders: &BTreeMap<RootKey, HashMap<String, String>>,
+    drives: Option<&HashMap<String, String>>,
+    excluded: &HashSet<String>,
+) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    if excluded.is_empty() {
+        return dirs;
+    }
+    for map in folders.values() {
+        dirs.extend(excluded.iter().filter_map(|id| map.get(id).cloned()));
+    }
+    if let Some(drives) = drives {
+        dirs.extend(
+            excluded
+                .iter()
+                .filter_map(|id| drives.get(id))
+                .map(|segment| shared_drive_prefix(segment)),
+        );
+    }
+    dirs
+}
+
+/// Whether `dir` is one of `dirs` or below one.
+fn under(dir: &str, dirs: &[String]) -> bool {
+    dirs.iter().any(|d| dir.starts_with(d.as_str()))
+}
+
+/// Takes the promoted folders out of a listing of the whole Drive: their
+/// files, their folders, a promoted Shared Drive, and a promoted top item
+/// of `Shared with me/`. The parent never holds them again (PR-9).
+fn strip_whole(listing: &mut crate::remote_drive::WholeListing, excluded: &HashSet<String>) {
+    if excluded.is_empty() {
+        return;
+    }
+    let dirs = excluded_dirs(&listing.folders, Some(&listing.drives), excluded);
+    strip_files(&mut listing.files, &mut listing.fixed, &dirs, excluded);
+    for map in listing.folders.values_mut() {
+        map.retain(|id, dir| !excluded.contains(id) && !under(dir, &dirs));
+    }
+    listing
+        .folders
+        .retain(|root, _| !matches!(root, RootKey::Drive(id) if excluded.contains(id)));
+    listing.drives.retain(|id, _| !excluded.contains(id));
+    listing.tops.retain(|id, _| !excluded.contains(id));
+}
+
+/// [`strip_whole`] for one root listed again.
+fn strip_root(listing: &mut crate::remote_drive::RootListing, excluded: &HashSet<String>) {
+    if excluded.is_empty() {
+        return;
+    }
+    let dirs: Vec<String> = excluded
+        .iter()
+        .filter_map(|id| listing.folders.get(id).cloned())
+        .collect();
+    strip_files(&mut listing.files, &mut listing.fixed, &dirs, excluded);
+    listing
+        .folders
+        .retain(|id, dir| !excluded.contains(id) && !under(dir, &dirs));
+    listing.tops.retain(|id, _| !excluded.contains(id));
+}
+
+fn strip_files(
+    files: &mut Vec<crate::remote_drive::Listed>,
+    fixed: &mut HashMap<String, String>,
+    dirs: &[String],
+    excluded: &HashSet<String>,
+) {
+    let mut gone: HashSet<String> = HashSet::new();
+    files.retain(|l| {
+        let out = excluded.contains(&l.file.id)
+            || l.file
+                .drive_id
+                .as_ref()
+                .is_some_and(|d| excluded.contains(d))
+            || under(&l.dir, dirs);
+        if out {
+            gone.insert(l.file.id.clone());
+        }
+        !out
+    });
+    fixed.retain(|id, _| !gone.contains(id));
+}
+
+/// Fails, writing nothing, when a root was promoted since `seen` was read:
+/// a poll that began before the promote holds rows that may be the
+/// promoted root's, and is thrown away whole (the token has not moved, so
+/// the next poll reads the same changes again).
+pub(super) fn promoted_unchanged(
+    cache: &Cache,
+    name: &str,
+    seen: &[String],
+) -> Result<(), CacheError> {
+    let mut now = cache.remote_promoted_folder_ids(name)?;
+    now.sort();
+    if now == seen {
+        return Ok(());
+    }
+    Err(CacheError::Io(std::io::Error::other(
+        "a root was promoted while the poll was reading; the poll is discarded",
+    )))
+}
+
 impl PollJob {
+    /// The promoted folder ids this poll started with.
+    pub(super) fn seen_promoted(&self) -> Vec<String> {
+        self.promoted_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Reads the promoted folder ids, and remembers them as what this poll
+    /// started with. `None` when the cache cannot be read: the poll waits.
+    async fn promoted_now(&self) -> Option<HashSet<String>> {
+        match self.db(|c, n| c.remote_promoted_folder_ids(n)).await {
+            Ok(mut ids) => {
+                ids.sort();
+                *self.promoted_seen.lock().unwrap_or_else(|p| p.into_inner()) = ids.clone();
+                Some(ids.into_iter().collect())
+            }
+            Err(e) => {
+                tracing::warn!(source = %self.name, error = %e, "could not read the promoted roots before a poll");
+                None
+            }
+        }
+    }
+
     /// What the source's two switches leave in: both on when the options row
     /// is not there.
     async fn whole_scope(&self) -> DriveScope {
@@ -321,6 +491,9 @@ impl PollJob {
             return self.recover_whole_drive(source).await;
         };
         let scope = self.whole_scope().await;
+        let Some(excluded) = self.promoted_now().await else {
+            return Step::Next(None);
+        };
 
         // 1. Every page of the one feed, before anything is kept.
         let (changes, new_start) = match self.drain_feed(&token, true).await {
@@ -339,7 +512,10 @@ impl PollJob {
             }
         };
         let mut mem = self.whole.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let wanted = match self.wanted_whole(scope, changes, &rows, &mut mem).await {
+        let wanted = match self
+            .wanted_whole(scope, &excluded, changes, &rows, &mut mem)
+            .await
+        {
             Ok(wanted) => wanted,
             Err(e) => return self.fail_drive(source, e).await,
         };
@@ -356,6 +532,9 @@ impl PollJob {
     /// read again from scratch.
     pub(super) async fn recover_whole_drive(&self, source: &RemoteSourceRow) -> Step {
         let scope = self.whole_scope().await;
+        let Some(excluded) = self.promoted_now().await else {
+            return Step::Next(None);
+        };
         let token = match self.hub.drive.start_page_token_anywhere().await {
             Ok(token) => token,
             Err(e) => return self.fail_drive(source, e).await,
@@ -373,6 +552,8 @@ impl PollJob {
             Ok(listing) => listing,
             Err(e) => return self.fail_drive(source, e).await,
         };
+        let mut listing = listing;
+        strip_whole(&mut listing, &excluded);
         let mem = WholeMemory::from_listing(&listing, scope, self.hub.clock.now());
         let wanted = Wanted {
             listed: listing.files,
@@ -394,6 +575,7 @@ impl PollJob {
     async fn wanted_whole(
         &self,
         scope: DriveScope,
+        excluded: &HashSet<String>,
         changes: Vec<Change>,
         rows: &[RemoteItemRow],
         mem: &mut WholeMemory,
@@ -409,6 +591,14 @@ impl PollJob {
         let mut relist: BTreeSet<RootKey> = BTreeSet::new();
         let mut dropped: Vec<String> = Vec::new();
 
+        // The promoted folders are forgotten: nothing the poller remembers
+        // of them or of what is in them is used (PR-9).
+        let gone = excluded_dirs(&mem.folders, mem.drives.as_ref(), excluded);
+        for map in mem.folders.values_mut() {
+            map.retain(|id, dir| !excluded.contains(id) && !under(dir, &gone));
+        }
+        mem.tops.retain(|id, _| !excluded.contains(id));
+
         // A. The Shared Drives, when the list is due (every ten minutes of
         // the hub's clock, and the first poll of a run that has no list).
         if !scope.include_shared_drives {
@@ -418,13 +608,13 @@ impl PollJob {
                 .checked
                 .is_none_or(|at| now >= at + SHARED_DRIVES_RELIST)
         {
-            self.read_shared_drives(adapter, rows, mem, &mut relist, &mut dropped)
+            self.read_shared_drives(adapter, excluded, rows, mem, &mut relist, &mut dropped)
                 .await?;
             mem.checked = Some(now);
         }
 
         // B. The folders that changed say which roots to list again.
-        let mut locator = Locator::new(adapter, mem);
+        let mut locator = Locator::new(adapter, mem, excluded);
         for change in &changes {
             let id = change.file_id.as_str();
             let folder = match &change.file {
@@ -455,6 +645,10 @@ impl PollJob {
                 }
                 continue;
             };
+            // A promoted folder, or one inside it, is not the parent's.
+            if locator.hidden(file, mem).await? {
+                continue;
+            }
             // The root of a Shared Drive and the Shared Drives list are the
             // list's to say.
             if mem.drives.as_ref().is_some_and(|m| m.contains_key(id)) {
@@ -520,11 +714,11 @@ impl PollJob {
 
         // C. The roots, listed again.
         let mut out = Relisted::default();
-        self.relist_roots(adapter, &relist, rows, mem, &mut out)
+        self.relist_roots(adapter, excluded, &relist, rows, mem, &mut out)
             .await?;
 
         // D. The files that changed, placed from the folders as they are now.
-        let mut locator = Locator::new(adapter, mem);
+        let mut locator = Locator::new(adapter, mem, excluded);
         let mut listed: Vec<crate::remote_drive::Listed> = Vec::new();
         let mut removed_ids: HashSet<String> = HashSet::new();
         let mut shared_changed = false;
@@ -577,7 +771,7 @@ impl PollJob {
         }
         if shared_changed && !out.done.contains(&RootKey::Shared) {
             let again: BTreeSet<RootKey> = [RootKey::Shared].into();
-            self.relist_roots(adapter, &again, rows, mem, &mut out)
+            self.relist_roots(adapter, excluded, &again, rows, mem, &mut out)
                 .await?;
         }
 
@@ -610,12 +804,15 @@ impl PollJob {
     async fn read_shared_drives(
         &self,
         adapter: &dyn DriveAdapter,
+        excluded: &HashSet<String>,
         rows: &[RemoteItemRow],
         mem: &mut WholeMemory,
         relist: &mut BTreeSet<RootKey>,
         dropped: &mut Vec<String>,
     ) -> Result<(), RemoteError> {
-        let drives = list_shared_drive_list(adapter).await?;
+        let mut drives = list_shared_drive_list(adapter).await?;
+        // A Shared Drive promoted whole is its source's, not listed here.
+        drives.retain(|d| !excluded.contains(&d.id));
         let first_look = mem.drives.is_none();
         // The segment each drive had: this run's memory, or after a restart
         // what the rows' files say (they are asked, with plain GETs).
@@ -683,6 +880,7 @@ impl PollJob {
     async fn relist_roots(
         &self,
         adapter: &dyn DriveAdapter,
+        excluded: &HashSet<String>,
         roots: &BTreeSet<RootKey>,
         rows: &[RemoteItemRow],
         mem: &mut WholeMemory,
@@ -690,6 +888,9 @@ impl PollJob {
     ) -> Result<(), RemoteError> {
         for root in roots {
             if out.done.contains(root) {
+                continue;
+            }
+            if matches!(root, RootKey::Drive(id) if excluded.contains(id)) {
                 continue;
             }
             let mut seen = Seen::default();
@@ -741,6 +942,8 @@ impl PollJob {
                     listing
                 }
             };
+            let mut listing = listing;
+            strip_root(&mut listing, excluded);
             mem.folders.insert(root.clone(), listing.folders);
             if let Some(prefix) = prefix_of(root, mem) {
                 out.prefixes.push(prefix);

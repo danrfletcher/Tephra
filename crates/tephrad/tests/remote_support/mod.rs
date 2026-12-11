@@ -248,6 +248,8 @@ impl CredentialStore for MemStore {
 
 pub struct Daemon {
     pub registry: Arc<SourceRegistry>,
+    /// The fix engine of the daemon: a test runs a retry pass by hand.
+    pub engine: Arc<FixEngine>,
     pub addr: SocketAddr,
     pub token: String,
     pub rt: Arc<tokio::runtime::Runtime>,
@@ -521,6 +523,7 @@ impl Daemon {
             let _ = axum::serve(listener, router).await;
         });
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let engine_kept = engine.clone();
         let forwarder = Some(rt.spawn(tephrad::forward::run(
             state.clone(),
             engine,
@@ -532,6 +535,7 @@ impl Daemon {
         registry.resume_remote_sources();
         Daemon {
             registry,
+            engine: engine_kept,
             addr,
             token,
             rt,
@@ -745,6 +749,19 @@ impl Client {
             n += 1;
         }
         n
+    }
+
+    /// The params of the next `graph:changed` that carries `fixes`, skipping
+    /// the others.
+    pub fn next_fixes(&mut self, timeout: Duration) -> Option<Value> {
+        let start = Instant::now();
+        loop {
+            let left = timeout.checked_sub(start.elapsed())?;
+            let frame = self.frame(left)?;
+            if frame["params"].get("fixes").is_some() {
+                return Some(frame["params"].clone());
+            }
+        }
     }
 
     /// The next `graph:changed` notification carrying `sources_changed`,

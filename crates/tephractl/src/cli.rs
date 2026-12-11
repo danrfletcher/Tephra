@@ -24,6 +24,7 @@ USAGE:
     tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks] [--json]
     tephractl source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me] [--json]
     tephractl source promote <name> <path> [--json]
+    tephractl source promote <name> @<parent>:<folder> [--json]
     tephractl source unpromote <name> [--json]
     tephractl source rename <old> <new> [--json]
     tephractl source remove <name> [--force] [--json]
@@ -350,6 +351,14 @@ pub enum Command {
         name: String,
         path: String,
     },
+    /// `source promote <name> @<parent>:<folder>` (PR-9): a repo
+    /// (`owner/repo`) or a Drive folder of the whole-account source
+    /// `parent` becomes the source `name`.
+    SourcePromoteRemote {
+        name: String,
+        source: String,
+        folder: String,
+    },
     /// `source unpromote <name>`: the promoted source `name` folds back
     /// into the source it was promoted out of.
     SourceUnpromote {
@@ -668,6 +677,30 @@ fn parse_source<'a>(
                 .ok_or_else(|| ArgsError("source promote requires <name> <path>".to_string()))?
                 .to_string();
             let (json, addr) = parse_trailing_flags(iter)?;
+            // `@parent:folder` names a repo or a Drive folder of a
+            // whole-account source; anything else is a local path.
+            if let Some(rest) = path.strip_prefix('@') {
+                let (source, folder) = rest.split_once(':').ok_or_else(|| {
+                    ArgsError(
+                        "source promote of a repo or folder takes @<parent>:<folder>".to_string(),
+                    )
+                })?;
+                if source.is_empty() || folder.trim_matches('/').is_empty() {
+                    return Err(ArgsError(
+                        "source promote of a repo or folder takes @<parent>:<folder>".to_string(),
+                    ));
+                }
+                let (source, folder) = (source.to_string(), folder.to_string());
+                return Ok((
+                    Command::SourcePromoteRemote {
+                        name,
+                        source,
+                        folder,
+                    },
+                    json,
+                    addr,
+                ));
+            }
             Ok((Command::SourcePromote { name, path }, json, addr))
         }
         "unpromote" => {
@@ -2043,6 +2076,48 @@ mod tests {
         assert!(parse_args(["source", "promote"]).is_err());
         assert!(parse_args(["source", "promote", "my notes", "/p"]).is_err());
         assert!(parse_args(["source", "promote", "a@b", "/p"]).is_err());
+    }
+
+    #[test]
+    fn source_promote_of_a_repo_or_folder_parses_the_parent_and_the_folder() {
+        let parsed = run(&["source", "promote", "alpha", "@gh:danrfletcher/alpha"]).unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::SourcePromoteRemote {
+                name: "alpha".to_string(),
+                source: "gh".to_string(),
+                folder: "danrfletcher/alpha".to_string(),
+            }
+        );
+        // The folder keeps its spaces and any further colon.
+        let drive = run(&[
+            "source",
+            "promote",
+            "notes",
+            "@gdrive:My Drive/Notes: 2026",
+            "--json",
+        ])
+        .unwrap();
+        assert!(drive.json);
+        assert_eq!(
+            drive.command,
+            Command::SourcePromoteRemote {
+                name: "notes".to_string(),
+                source: "gdrive".to_string(),
+                folder: "My Drive/Notes: 2026".to_string(),
+            }
+        );
+        // A plain path is still a local promote.
+        assert!(matches!(
+            run(&["source", "promote", "t", "/p"]).unwrap().command,
+            Command::SourcePromote { .. }
+        ));
+        for bad in ["@gh", "@:x", "@gh:", "@gh:/"] {
+            assert!(
+                parse_args(["source", "promote", "t", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

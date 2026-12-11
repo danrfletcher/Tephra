@@ -21,6 +21,13 @@
 //! compared: metadata only, and only when the folder is not the one the last
 //! listing saw.
 //!
+//! The source's own folder in the bin, or gone from the account (the feed
+//! says it was removed, or a listing cannot find it), is `needs_attention`
+//! with the reason: no change of that poll is applied and the feed position
+//! stays, so nothing is removed and the folder coming back is read as one
+//! ordinary poll (E7). The whole Drive has no one folder and has no such
+//! state.
+//!
 //! A token Drive no longer accepts (400 or 404, after a long time away) is a
 //! lost cursor: a fresh start token is taken FIRST, the tree is listed again,
 //! and every text file is read again from scratch.
@@ -33,7 +40,7 @@ use tephra_cache::{
     is_kept_deleted, is_text_item_kind, pin_covers, Cache, CacheError, NewFixLog, PollState,
     RemoteItemRow, RemotePin, RemoteSourceRow, ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_NOT_PUSHED,
     ITEM_STATE_PENDING_UPLOAD, ITEM_STATE_REMOTE, STATUS_ACTIVE, STATUS_AUTH_REQUIRED,
-    STATUS_OFFLINE, STATUS_SYNCING,
+    STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_remote::drive::{Change, DriveFile};
 use tephra_remote::RemoteError;
@@ -48,7 +55,7 @@ use crate::remote_drive::{
     rate_limit_reason, shared_drive_of, DriveItem, Listed, Tree, REASON_NOT_FOUND,
     REASON_PERMISSION_DENIED, REASON_TOKEN, REASON_TOO_LARGE,
 };
-use crate::remote_github::{now_secs, IndexJob};
+use crate::remote_github::{now_secs, printable, IndexJob};
 
 /// Folders of the tree by id (the path of each below the root), as the last
 /// listing saw them. `None` until a listing has been made since the daemon
@@ -107,6 +114,40 @@ fn is_stale_token(e: &RemoteError) -> bool {
         e,
         RemoteError::Unexpected { status: 400 } | RemoteError::NotFound
     )
+}
+
+/// What happened to the folder of a one-folder source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootLoss {
+    /// In the bin.
+    Trashed,
+    /// Deleted, or no longer shared with this account.
+    Gone,
+}
+
+/// What the feed says last about the source's own folder: it is in the bin,
+/// or it is gone. `None` when the feed does not mention it or it is fine.
+fn root_loss(changes: &[Change], root: &str) -> Option<RootLoss> {
+    let last = changes.iter().rev().find(|c| c.file_id == root)?;
+    match &last.file {
+        Some(file) if !last.removed => file.trashed.then_some(RootLoss::Trashed),
+        _ => Some(RootLoss::Gone),
+    }
+}
+
+/// The reason shown for a source whose folder is lost. Names the source and
+/// says plainly that nothing was removed.
+fn root_lost_reason(source: &str, loss: RootLoss) -> String {
+    match loss {
+        RootLoss::Trashed => format!(
+            "the folder of \"{}\" is in the Drive bin: restore it to keep it current; nothing was removed",
+            printable(source)
+        ),
+        RootLoss::Gone => format!(
+            "Drive no longer shows the folder of \"{}\": it may be deleted or no longer shared with this account; nothing was removed",
+            printable(source)
+        ),
+    }
 }
 
 /// The last change of each file, in the order the files first appear.
@@ -552,6 +593,14 @@ impl PollJob {
             Err(FeedStop::Failed(e)) => return self.fail_drive(source, e).await,
         };
 
+        // The folder itself in the bin, or gone from this account (deleted,
+        // or no longer shared): the source needs attention and NOTHING is
+        // applied, so no file is removed for it (E7). The token stays where
+        // it was, so the folder coming back is read as one ordinary poll.
+        if let Some(loss) = root_loss(&changes, &source.target) {
+            return self.root_lost(source, loss).await;
+        }
+
         // 2. What the changes mean for this source's folder.
         let wanted = match self.wanted_from(source, changes).await {
             Ok(wanted) => wanted,
@@ -663,8 +712,10 @@ impl PollJob {
         let cache_dir = self.hub.cache_dir(&self.name);
         let committed = {
             let (plan, reads, new_start) = (plan.clone(), reads.clone(), new_start.clone());
+            let seen = self.seen_promoted();
             self.db(move |c, n| {
                 let tx = c.connection().unchecked_transaction()?;
+                super::drive_whole::promoted_unchanged(c, n, &seen)?;
                 let Some(copies) = apply_plan(c, n, &plan, &reads, now, &cache_dir, log_renames)?
                 else {
                     return Ok(None);
@@ -952,10 +1003,12 @@ impl PollJob {
         let done = {
             let wanted = wanted.clone();
             let token = token.clone();
+            let seen = self.seen_promoted();
             self.db(move |c, n| {
                 let rows = c.remote_items(n)?;
                 let plan = diff(&rows, &wanted);
                 let tx = c.connection().unchecked_transaction()?;
+                super::drive_whole::promoted_unchanged(c, n, &seen)?;
                 let Some(copies) = apply_plan(c, n, &plan, &HashMap::new(), now, &cache_dir, true)?
                 else {
                     return Ok(false);
@@ -1002,11 +1055,38 @@ impl PollJob {
                 (STATUS_SYNCING, rate_limit_reason("polling", at))
             }
             RemoteError::AuthRejected => (STATUS_AUTH_REQUIRED, REASON_TOKEN.to_string()),
+            // The folder of a one-folder source that Drive no longer finds
+            // or lets this account read (the whole Drive has no one folder).
+            RemoteError::NotFound | RemoteError::PermissionDenied if !is_whole(source) => (
+                STATUS_NEEDS_ATTENTION,
+                root_lost_reason(&self.name, RootLoss::Gone),
+            ),
             other => (
                 STATUS_SYNCING,
                 format!("a poll did not finish ({other}); trying again"),
             ),
         };
+        self.write_drive_status(source, status, reason, retry_at)
+            .await
+    }
+
+    /// The folder of a one-folder source is in the bin or gone from the
+    /// account: `needs_attention` with the reason, and no change applied.
+    async fn root_lost(&self, source: &RemoteSourceRow, loss: RootLoss) -> Step {
+        let reason = root_lost_reason(&self.name, loss);
+        self.write_drive_status(source, STATUS_NEEDS_ATTENTION, reason, None)
+            .await
+    }
+
+    /// Writes a status and reason unless the source already shows exactly
+    /// them, and tells the clients when it changed.
+    async fn write_drive_status(
+        &self,
+        source: &RemoteSourceRow,
+        status: &'static str,
+        reason: String,
+        retry_at: Option<std::time::SystemTime>,
+    ) -> Step {
         let unchanged =
             source.status == status && source.status_reason.as_deref() == Some(reason.as_str());
         if !unchanged {

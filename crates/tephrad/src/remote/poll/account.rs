@@ -420,10 +420,22 @@ impl PollJob {
         let Some(listing) = self.read_list(state.etag.as_deref(), full).await? else {
             return Ok(Done::NotModified);
         };
+        // A repo promoted into a source of its own is that source's: the
+        // list never offers it again (PR-9). Read fresh each poll, so a
+        // promote made while the list was being read is seen.
+        let promoted: HashSet<String> = self
+            .db(|c, n| c.remote_promoted_roots_of(n))
+            .await
+            .map_err(Halt::Quiet)?
+            .into_iter()
+            .filter(|r| r.drive_folder_id.is_none())
+            .map(|r| r.prefix.to_lowercase())
+            .collect();
         let listed: Vec<AccountRepo> = listing
             .repos
             .into_iter()
             .filter(|r| scope.takes(r))
+            .filter(|r| !promoted.contains(&r.full_name.to_lowercase()))
             .collect();
         let rows = self
             .db(|c, n| c.remote_account_repos(n))
@@ -830,6 +842,11 @@ impl PollJob {
 fn write_rows(cache: &Cache, name: &str, rows: &[AccountRepoRow]) -> Result<(), CacheError> {
     let tx = cache.connection().unchecked_transaction()?;
     for row in rows {
+        // A repo promoted since the poll compared its list is not the
+        // parent's any more (PR-9): its row must not come back.
+        if cache.remote_repo_promoted(name, &row.owner, &row.repo)? {
+            continue;
+        }
         cache.upsert_account_repo(name, row)?;
     }
     tx.commit()?;
@@ -850,6 +867,11 @@ fn commit_repo(
         return Ok(false);
     };
     let tx = cache.connection().unchecked_transaction()?;
+    // A repo promoted while this poll was reading it is the child's now
+    // (PR-9): what was read is thrown away, and nothing of it is written.
+    if cache.remote_repo_promoted(name, &row.owner, &row.repo)? {
+        return Ok(true);
+    }
     // A repo that reads again is no longer one that could not be read.
     clear_unreadable(cache, name, &format!("{}/{}/", row.owner, row.repo))?;
     apply_plan(cache, name, source.id, items, plan, staged)?;

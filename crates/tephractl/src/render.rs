@@ -432,6 +432,51 @@ pub fn render_source_promoted(result: &Value) -> String {
     out
 }
 
+/// `source promote @<parent>:<folder>` success (PR-9): the new source, what
+/// it was, what moved, and one line for each link that was not rewritten
+/// (`skipped`: a read-only repo, a view-only file or an offline source). Those
+/// links stay pending and a later retry writes them.
+pub fn render_source_promoted_remote(result: &Value) -> String {
+    let name = str_field(result, "name");
+    let parent = str_field(result, "parent");
+    let folder = str_field(result, "folder");
+    let kind = str_field(result, "kind");
+    let count = |key: &str| result.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let mut out =
+        format!("Promoted \"{folder}\" of \"{parent}\" to the {kind} source \"{name}\"\n");
+    out.push_str(&format!(
+        "  files moved: {}, files with links rewritten: {}\n",
+        count("units_moved"),
+        count("files_changed"),
+    ));
+    let skipped = result
+        .get("skipped")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !skipped.is_empty() {
+        out.push_str(&format!(
+            "  {} link file(s) not rewritten; they stay pending and are written when they can be:\n",
+            skipped.len()
+        ));
+        for s in &skipped {
+            out.push_str(&format!(
+                "    @{}:{} - {}\n",
+                str_field(s, "source"),
+                str_field(s, "path"),
+                str_field(s, "reason"),
+            ));
+        }
+    }
+    let waiting = count("deferred") - skipped.len() as i64;
+    if waiting > 0 {
+        out.push_str(&format!(
+            "  {waiting} file(s) still need a link fix; see `tephractl fixes`\n"
+        ));
+    }
+    out
+}
+
 /// `source unpromote` success (G12): the source folded back, where it
 /// went and what it took. A line is added only when some linking file is
 /// still waiting for a retry or a person.

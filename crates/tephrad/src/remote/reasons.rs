@@ -54,3 +54,61 @@ pub const ALL: [&str; 15] = [
     READ_ONLY,
     ALREADY_COVERED,
 ];
+
+// ---------------------------------------------------------------------------
+// `source.promote` of a repo or a Drive folder (ticket tephra-3, PR-9)
+// ---------------------------------------------------------------------------
+
+/// The text names an owner and no repo (`danrfletcher`, not
+/// `danrfletcher/Tephra`).
+pub const BARE_OWNER: &str = "bare_owner";
+/// The text is `My Drive`: the whole of it is not one folder.
+pub const MY_DRIVE_ROOT: &str = "my_drive_root";
+/// The text is `Shared Drives`: the list of drives is not one folder.
+pub const SHARED_DRIVES_ROOT: &str = "shared_drives_root";
+/// The text is `Shared with me`: the list of what others shared is not one
+/// folder.
+pub const SHARED_WITH_ME_ROOT: &str = "shared_with_me_root";
+/// A GitHub path deeper than a repo: only a whole repo is promoted from a
+/// whole-account source (a folder of a repo is a different promote).
+pub const NOT_A_REPO: &str = "not_a_repo";
+/// The source the root is in is still reading its first index.
+pub const PARENT_INDEXING: &str = "parent_indexing";
+/// The source the root is in is offline.
+pub const SOURCE_OFFLINE: &str = "source_offline";
+/// The root holds edits that are queued for upload: they would be left
+/// behind.
+pub const QUEUED_UPLOADS: &str = "queued_uploads";
+/// The repo or folder is a source of its own already (or is inside one).
+pub const ALREADY_PROMOTED: &str = "already_promoted";
+/// The folder holds a promoted source (E4): promote that one's parent only
+/// after folding it back.
+pub const COVERS_PROMOTED: &str = "covers_promoted";
+/// The source named is no whole-account GitHub source and no whole-Drive
+/// source.
+pub const NOT_WHOLE_ACCOUNT: &str = "not_whole_account";
+
+/// Every reason `source.promote` of a repo or folder answers, in the order
+/// the "Promoting a repo or a Drive folder" paragraph of
+/// `docs/ARCHITECTURE.md` lists them. `tests/remote_promote_refusals.rs`
+/// checks each against the refusal the real code path gives and that the
+/// paragraph names it.
+pub const PROMOTE_ALL: [&str; 17] = [
+    BARE_OWNER,
+    MY_DRIVE_ROOT,
+    SHARED_DRIVES_ROOT,
+    SHARED_WITH_ME_ROOT,
+    NOT_A_FOLDER,
+    NOT_A_REPO,
+    PARENT_INDEXING,
+    SOURCE_OFFLINE,
+    QUEUED_UPLOADS,
+    INVALID_NAME,
+    NAME_TAKEN,
+    ALREADY_PROMOTED,
+    COVERS_PROMOTED,
+    NOT_WHOLE_ACCOUNT,
+    INVALID_FOLDER,
+    NOT_FOUND,
+    READ_ONLY,
+];

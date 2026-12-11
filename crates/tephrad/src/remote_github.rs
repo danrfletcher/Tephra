@@ -843,6 +843,9 @@ impl SourceRegistry {
         if let Some(hub) = self.remote.get() {
             // A removal cut short between its two deletes (PR-13).
             self.remove_orphan_remote_dirs(hub);
+            // A promote of a repo or folder cut off before its cached files
+            // moved (PR-9).
+            self.complete_remote_promotes();
             self.clean_up_after_downloads(hub);
             self.reconcile_cache_copies();
         }

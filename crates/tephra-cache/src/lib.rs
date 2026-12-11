@@ -30,6 +30,7 @@ mod remote_evict;
 mod remote_fetch;
 mod remote_ops;
 mod remote_pins;
+mod remote_promote;
 mod remote_sync;
 mod remote_unsent;
 mod remote_upload;
@@ -80,6 +81,9 @@ pub use remote_ops::{
     REASON_LFS_POINTER, REASON_LISTING, REMOTE_ROOT_PREFIX, STATUS_ACTIVE, STATUS_INDEXING,
 };
 pub use remote_pins::{pin_covers, PinWrite, RemotePin};
+pub use remote_promote::{
+    NewRemotePromote, RemotePromoteError, RemotePromoteStep, RemotePromoted, RemotePromotedRoot,
+};
 pub use remote_sync::{
     decode_cursor, encode_cursor, is_kept_deleted, PollState, ITEM_STATE_NEEDS_ATTENTION,
     REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE, STATUS_AUTH_REQUIRED,

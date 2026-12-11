@@ -666,6 +666,12 @@ macro_rules! scripting_methods {
             self.common.script().limit_writes = Some((until, style));
         }
 
+        /// Forget the write failures `fail_next_writes` has queued and not
+        /// yet used: the connection is mended.
+        pub fn clear_write_failures(&self) {
+            self.common.script().fail_writes.clear();
+        }
+
         /// Stop rate limiting.
         pub fn clear_rate_limit(&self) {
             let mut script = self.common.script();

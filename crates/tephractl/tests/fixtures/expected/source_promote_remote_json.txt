@@ -1,0 +1,12 @@
+{
+  "deferred": 0,
+  "files_changed": 3,
+  "folder": "My Drive/Notes/2026",
+  "kind": "drive",
+  "name": "notes",
+  "parent": "gdrive",
+  "skipped": [],
+  "status": "applied",
+  "target": "1AbCdEfGhIjK",
+  "units_moved": 9
+}

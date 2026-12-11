@@ -747,6 +747,39 @@ impl GithubFixPort for GithubFixer {
             return all_wait(job, "the source names no repository or branch", false);
         };
 
+        // A repo promoted out of a whole-account source is written to under
+        // the rule it had there (PR-9): ONE live read says whether the
+        // account may push to it, before anything is read or sent. A repo
+        // it may not write to leaves the rows waiting as `read_only`.
+        if let (Ok(Some(_)), Some((owner, name))) = (
+            cache.remote_promoted_root(&job.source),
+            row.target.split_once('/'),
+        ) {
+            let file = AccountFile {
+                repo: tephra_cache::AccountRepoRow {
+                    owner: owner.to_string(),
+                    repo: name.to_string(),
+                    default_branch: Some(branch.clone()),
+                    head_sha: None,
+                    pushed_at: None,
+                    can_push: true,
+                    archived: false,
+                    fork: false,
+                },
+                path: String::new(),
+            };
+            match reg
+                .runtime
+                .block_on(write_guard::check(&*self.hub.adapter, &file))
+            {
+                Verdict::Allow => {}
+                Verdict::ReadOnly(why) => return all_wait(job, why.to_string(), false),
+                Verdict::Failed(e) => {
+                    return self.failure(job, &repo, &branch, &CommitError::Remote(e));
+                }
+            }
+        }
+
         // Stopped between the commit and the record of it: it is there, and
         // is not made twice. Looked for before anything else, so that a row
         // that waits for the clone does not lose what it knows of it.

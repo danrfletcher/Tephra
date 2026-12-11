@@ -1051,6 +1051,49 @@ impl From<crate::registry::PromoteOutcome> for PromoteWire {
     }
 }
 
+/// `source.promote`'s result for a repo or a Drive folder (PR-9): what was
+/// made, what it took, and the links that were not rewritten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemotePromoteWire {
+    pub name: String,
+    /// `github` or `drive`.
+    pub kind: String,
+    /// The new source's target: `owner/repo`, or the Drive folder's id.
+    pub target: String,
+    /// The source the root left, and the root's path in it.
+    pub parent: String,
+    pub folder: String,
+    /// Cached files that moved to the new source.
+    pub units_moved: usize,
+    /// Linking files rewritten.
+    pub files_changed: i64,
+    /// Links left for a retry or a person (the `skipped` ones are among
+    /// them).
+    pub deferred: i64,
+    /// `applied`, `partial` or `needs_manual_fix`.
+    pub status: String,
+    /// Links not rewritten because the file may not be written or its
+    /// source is away: `{source, path, reason}`. They stay pending.
+    pub skipped: Vec<crate::remote::promote::SkippedLink>,
+}
+
+impl From<crate::remote::promote::RemotePromoteOutcome> for RemotePromoteWire {
+    fn from(o: crate::remote::promote::RemotePromoteOutcome) -> Self {
+        RemotePromoteWire {
+            name: o.name,
+            kind: o.kind.to_string(),
+            target: o.target,
+            parent: o.parent,
+            folder: o.folder,
+            units_moved: o.units_moved,
+            files_changed: o.files_changed,
+            deferred: o.deferred,
+            status: o.status,
+            skipped: o.skipped,
+        }
+    }
+}
+
 /// `source.rename`'s result (G13): what was renamed and what it took.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RenameWire {
@@ -1149,6 +1192,20 @@ pub trait FixBackend: Send + Sync {
         ))
     }
 
+    /// `source.promote` of a repo or a Drive folder (PR-9): the root
+    /// `folder` of the whole-account source `source` becomes the source
+    /// `name`. Blocking: it reads Drive and writes files.
+    fn promote_remote(
+        &self,
+        _name: &str,
+        _source: &str,
+        _folder: &str,
+    ) -> Result<RemotePromoteWire, PromoteRpcError> {
+        Err(PromoteRpcError::Failed(
+            "source.promote of a remote root is not configured for this test fixture".to_string(),
+        ))
+    }
+
     /// `source.unpromote` (FR22 reversed): the promoted source `name`
     /// folds back into its parent. Blocking: it writes files.
     fn unpromote(&self, _name: &str) -> Result<UnpromoteWire, PromoteRpcError> {
@@ -1241,6 +1298,28 @@ impl FixBackend for FixService {
             }),
             Err(e) => Err(PromoteRpcError::Failed(e.to_string())),
         }
+    }
+
+    fn promote_remote(
+        &self,
+        name: &str,
+        source: &str,
+        folder: &str,
+    ) -> Result<RemotePromoteWire, PromoteRpcError> {
+        self.registry
+            .promote_remote(name, source, folder, &self.engine)
+            .map(RemotePromoteWire::from)
+            .map_err(|e| match e {
+                RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                    reason,
+                    message,
+                }) => PromoteRpcError::Refused { reason, message },
+                RegistryError::Validation(v) => PromoteRpcError::Refused {
+                    reason: v.reason(),
+                    message: v.to_string(),
+                },
+                e => PromoteRpcError::Failed(e.to_string()),
+            })
     }
 
     fn unpromote(&self, name: &str) -> Result<UnpromoteWire, PromoteRpcError> {

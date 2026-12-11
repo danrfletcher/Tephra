@@ -932,7 +932,7 @@ pub struct SourceRegistry {
     renames: Arc<RenamePool>,
     /// Held for the whole of a `source.promote`: two promotes, however
     /// they overlap, run one after the other.
-    promote_lock: Mutex<()>,
+    pub(crate) promote_lock: Mutex<()>,
     /// The one task that wakes the pool's detector when a hold ends
     /// ([`rename_detect::run_holds`]).
     _hold_task: AbortOnDrop,
