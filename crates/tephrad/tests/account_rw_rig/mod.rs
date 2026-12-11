@@ -96,6 +96,12 @@ impl Acct {
 
     /// `extra` runs after [`account`] and before the source is added.
     pub fn start_with(extra: impl FnOnce(&FakeGithub)) -> Acct {
+        Self::start_with_git(extra, None)
+    }
+
+    /// [`Acct::start_with`] with `git` as the program the daemon runs for a
+    /// clone (a recording stand-in, to see what it is asked).
+    pub fn start_with_git(extra: impl FnOnce(&FakeGithub), git: Option<&'static str>) -> Acct {
         let fix_clock: &'static ManualClock = Box::leak(Box::new(ManualClock::new(1_800_000_000)));
         let clock = Arc::new(FakeClock::at_epoch_2026());
         let fake = Fake::start_with_clock(clock.clone());
@@ -112,6 +118,7 @@ impl Acct {
             Tuning {
                 fixes: true,
                 fix_clock: Some(fix_clock),
+                git,
                 ..Tuning::default()
             },
         );

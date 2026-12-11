@@ -65,8 +65,16 @@ fn github_text_that_is_not_one_repo_is_refused_before_any_request() {
     let a = Acct::start();
     refused(&a, "x", SRC, "danrfletcher", "bare_owner");
     refused(&a, "x", SRC, "danrfletcher/", "bare_owner");
-    refused(&a, "x", SRC, "danrfletcher/alpha/docs", "not_a_repo");
     refused(&a, "x", SRC, "danrfletcher/alpha/README.md", "not_a_folder");
+    refused(
+        &a,
+        "x",
+        SRC,
+        "danrfletcher/alpha/docs/guide.md",
+        "not_a_folder",
+    );
+    refused(&a, "x", SRC, "danrfletcher/alpha/doc", "not_found");
+    refused(&a, "x", SRC, "danrfletcher/alpha/nope/deeper", "not_found");
     refused(&a, "x", SRC, "danrfletcher/nope", "not_found");
     refused(&a, "x", SRC, "danrfletcher/../beta", "invalid_folder");
     refused(&a, "x", SRC, "danrfletcher//alpha", "invalid_folder");

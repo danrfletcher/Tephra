@@ -69,9 +69,6 @@ pub const SHARED_DRIVES_ROOT: &str = "shared_drives_root";
 /// The text is `Shared with me`: the list of what others shared is not one
 /// folder.
 pub const SHARED_WITH_ME_ROOT: &str = "shared_with_me_root";
-/// A GitHub path deeper than a repo: only a whole repo is promoted from a
-/// whole-account source (a folder of a repo is a different promote).
-pub const NOT_A_REPO: &str = "not_a_repo";
 /// The source the root is in is still reading its first index.
 pub const PARENT_INDEXING: &str = "parent_indexing";
 /// The source the root is in is offline.
@@ -93,13 +90,12 @@ pub const NOT_WHOLE_ACCOUNT: &str = "not_whole_account";
 /// `docs/ARCHITECTURE.md` lists them. `tests/remote_promote_refusals.rs`
 /// checks each against the refusal the real code path gives and that the
 /// paragraph names it.
-pub const PROMOTE_ALL: [&str; 17] = [
+pub const PROMOTE_ALL: [&str; 16] = [
     BARE_OWNER,
     MY_DRIVE_ROOT,
     SHARED_DRIVES_ROOT,
     SHARED_WITH_ME_ROOT,
     NOT_A_FOLDER,
-    NOT_A_REPO,
     PARENT_INDEXING,
     SOURCE_OFFLINE,
     QUEUED_UPLOADS,

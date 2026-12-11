@@ -35,6 +35,7 @@ use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
 use crate::remote::clone_state::{safe_branch, snapshot, Git};
 use crate::remote::clone_sync::is_git_clone;
 use crate::remote::poll::{offline_reason, POLL_INTERVAL};
+use crate::remote::subfolder;
 use crate::remote::write_guard::{self, AccountFile, Verdict};
 use crate::remote_github::{hhmm_utc, printable, RemoteHub, GITHUB_KIND};
 
@@ -233,6 +234,16 @@ impl GithubFixer {
             if cache.has_queued_upload(source, path).unwrap_or(false) {
                 return Some(Hold::Unsent(path.clone()));
             }
+        }
+        // A folder of a repo has no clone slot (E8): nothing of it is looked
+        // at with git, whatever is in its directory.
+        if cache
+            .remote_source(source)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.subpath.is_some())
+        {
+            return None;
         }
         let root = self.hub.cache_dir(source).join("clone");
         if !is_git_clone(&root) || !safe_branch(branch) {
@@ -780,13 +791,101 @@ impl GithubFixPort for GithubFixer {
             }
         }
 
+        // A folder of a repo (PR-10): its files are written at
+        // `<subpath>/<path>`. A path that could leave the folder is refused
+        // BEFORE it is joined, and its row has nothing to fix.
+        if let Some(sub) = row.subpath.as_deref() {
+            return self.commit_in_folder(&reg, &cache, job, &repo, &branch, sub);
+        }
+        self.commit_one_repo(&reg, &cache, job, &repo, &branch)
+    }
+}
+
+impl GithubFixer {
+    /// The rows of a source that is a folder of its repo: each file's path
+    /// is joined to the subpath for the tree and the commit, and the rows
+    /// answer in the order they came in. The linking files' names in the
+    /// source (the clone's, the queue of edits') stay relative.
+    fn commit_in_folder(
+        &self,
+        reg: &Arc<SourceRegistry>,
+        cache: &Cache,
+        job: &GithubJob,
+        repo: &RepoRef,
+        branch: &str,
+        subpath: &str,
+    ) -> Vec<RowResult> {
+        let mut results: Vec<Option<RowResult>> = vec![None; job.rows.len()];
+        let mut at: Vec<usize> = Vec::new();
+        let mut rows: Vec<GithubRow> = Vec::new();
+        for (i, row) in job.rows.iter().enumerate() {
+            match subfolder::join(subpath, &row.file_path) {
+                Ok(joined) => {
+                    let mut in_repo = row.clone();
+                    in_repo.file_path = joined;
+                    at.push(i);
+                    rows.push(in_repo);
+                }
+                Err(why) => {
+                    results[i] = Some(RowResult::NothingToFix(format!(
+                        "{}: {why}",
+                        printable(&row.file_path)
+                    )));
+                }
+            }
+        }
+        if !rows.is_empty() {
+            let sub = GithubJob {
+                source: job.source.clone(),
+                entry_old: job.entry_old.clone(),
+                entry_new: job.entry_new.clone(),
+                rows,
+                resumed: job.resumed,
+                pinned_tip: job.pinned_tip.clone(),
+                pin: job.pin.clone(),
+            };
+            let done = self.commit_one_repo_as(reg, cache, &sub, repo, branch, job);
+            for (i, result) in at.into_iter().zip(done) {
+                results[i] = Some(result);
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| RowResult::NothingToFix("no change".to_string())))
+            .collect()
+    }
+
+    /// The commit of a single-repo source's rows (and of a promoted repo's).
+    fn commit_one_repo(
+        &self,
+        reg: &Arc<SourceRegistry>,
+        cache: &Cache,
+        job: &GithubJob,
+        repo: &RepoRef,
+        branch: &str,
+    ) -> Vec<RowResult> {
+        self.commit_one_repo_as(reg, cache, job, repo, branch, job)
+    }
+
+    /// `job`'s rows are the ones sent (their paths in the repo's tree);
+    /// `named` has the same rows under the source's own names, which the
+    /// clone and the queue of unsent edits know them by.
+    fn commit_one_repo_as(
+        &self,
+        reg: &Arc<SourceRegistry>,
+        cache: &Cache,
+        job: &GithubJob,
+        repo: &RepoRef,
+        branch: &str,
+        named: &GithubJob,
+    ) -> Vec<RowResult> {
         // Stopped between the commit and the record of it: it is there, and
         // is not made twice. Looked for before anything else, so that a row
         // that waits for the clone does not lose what it knows of it.
         let message = commit_message(&job.entry_old, &job.entry_new);
         match reg
             .runtime
-            .block_on(self.already_made(job, &repo, &branch, &message))
+            .block_on(self.already_made(job, repo, branch, &message))
         {
             Ok(true) => {
                 return job
@@ -798,22 +897,22 @@ impl GithubFixPort for GithubFixer {
                     .collect()
             }
             Ok(false) => {}
-            Err(Failed::Commit(e)) => return self.failure(job, &repo, &branch, &e),
+            Err(Failed::Commit(e)) => return self.failure(job, repo, branch, &e),
         }
 
         // Dan's own changes first (E25): nothing is sent while a
         // linking file of this rename is not clean, and nothing is read.
-        let files: Vec<String> = by_file(&job.rows).into_iter().map(|(f, _)| f).collect();
-        if let Some(why) = self.held_by_the_clone(&cache, &job.source, &branch, &files) {
+        let files: Vec<String> = by_file(&named.rows).into_iter().map(|(f, _)| f).collect();
+        if let Some(why) = self.held_by_the_clone(cache, &job.source, branch, &files) {
             return all_wait(job, why, false);
         }
 
         let ran = reg
             .runtime
-            .block_on(self.read_and_commit(job, &repo, &branch, &message));
+            .block_on(self.read_and_commit(job, repo, branch, &message));
         match ran {
             Ok(results) => results,
-            Err(Failed::Commit(e)) => self.failure(job, &repo, &branch, &e),
+            Err(Failed::Commit(e)) => self.failure(job, repo, branch, &e),
         }
     }
 }

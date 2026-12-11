@@ -55,6 +55,7 @@ use crate::registry::SourceRegistry;
 use crate::remote::drive_write::{record_text, CopyHold, DriveTarget, ItemStamp, Landing};
 use crate::remote::github_fix::{GithubFixer, Hold};
 use crate::remote::safe_path;
+use crate::remote::subfolder;
 use crate::remote::write_guard::{self, AccountFile, Verdict};
 use crate::remote_github::{hhmm_utc, printable, RemoteHub, DRIVE_KIND, GITHUB_KIND};
 
@@ -86,7 +87,8 @@ struct Place {
     branch: String,
     /// The file's path in the repo's tree.
     path: String,
-    /// The file as a whole-account source places it; `None` for a
+    /// The file as a whole-account source places it, or as a folder of a
+    /// repo does (its repo is guarded the same way); `None` for a
     /// single-repo source (whose writes are not guarded: the write itself
     /// says when the token may not write, as it always did).
     account: Option<AccountFile>,
@@ -279,11 +281,32 @@ impl<'a> Run<'a> {
                 self.source.name
             )));
         };
+        // A folder of a repo (PR-10): the file is `<subpath>/<rel>` in the
+        // repo's tree. A path that could leave the folder is refused before
+        // it is joined, and before any request.
+        let path = subfolder::repo_path(self.source.subpath.as_deref(), self.rel_path)
+            .map_err(|why| refused(format!("{}: {why}", self.unit)))?;
+        // The account's right to push to the repo is read live before the
+        // write, as for any file of a whole-account source (E3, F6): the
+        // child of a promote writes under the rule its parent had.
+        let account = self.source.subpath.is_some().then(|| AccountFile {
+            repo: tephra_cache::AccountRepoRow {
+                owner: repo.owner().to_string(),
+                repo: repo.name().to_string(),
+                default_branch: Some(branch.clone()),
+                head_sha: None,
+                pushed_at: None,
+                can_push: true,
+                archived: false,
+                fork: false,
+            },
+            path: path.clone(),
+        });
         Ok(Place {
             repo,
             branch,
-            path: self.rel_path.to_string(),
-            account: None,
+            path,
+            account,
         })
     }
 

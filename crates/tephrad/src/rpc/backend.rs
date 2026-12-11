@@ -267,7 +267,11 @@ pub struct RemoteRowWire {
     pub branch: Option<String>,
     pub cache: bool,
     pub cache_bytes: u64,
-    pub git_bytes: u64,
+    /// What the clone's `.git` takes. Left out for a folder of a repo (it
+    /// has no clone slot, so no clone counts), so every other row keeps its
+    /// wire shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_bytes: Option<u64>,
     /// Text files read so far, and the text files to read.
     pub index_done: usize,
     pub index_total: usize,

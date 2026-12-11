@@ -578,6 +578,13 @@ impl PollJob {
         }
 
         let prefix = format!("{owner}/{name}/");
+        // The folders of this repo promoted into sources of their own
+        // (PR-10) are those sources': the repo is read without them.
+        let (o, r) = (owner.clone(), name.clone());
+        let promoted_folders = self
+            .db(move |c, n| c.remote_promoted_folders(n, &o, &r))
+            .await
+            .map_err(Halt::Quiet)?;
         let items: Vec<TreeItem> = match &head {
             None => Vec::new(),
             Some(sha) => match complete_tree(&*self.hub.adapter, &target, sha).await {
@@ -586,6 +593,7 @@ impl PollJob {
                     for item in &mut items {
                         item.path = format!("{prefix}{}", item.path);
                     }
+                    items.retain(|i| !under_any(&promoted_folders, &i.path));
                     items
                 }
                 // The branch lost its commits between the two reads.
@@ -837,6 +845,15 @@ impl PollJob {
 // Blocking steps (run on the blocking pool).
 // ---------------------------------------------------------------------------
 
+/// Whether `path` is inside one of `folders` (paths from the source's root,
+/// whole segments only: `a/b/docs` is not `a/b/docs-old/x`).
+fn under_any(folders: &[String], path: &str) -> bool {
+    folders.iter().any(|f| {
+        path.strip_prefix(f.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// Writes rows as they are (new flags, a new `pushed_at`), in one
 /// transaction.
 fn write_rows(cache: &Cache, name: &str, rows: &[AccountRepoRow]) -> Result<(), CacheError> {
@@ -870,6 +887,13 @@ fn commit_repo(
     // A repo promoted while this poll was reading it is the child's now
     // (PR-9): what was read is thrown away, and nothing of it is written.
     if cache.remote_repo_promoted(name, &row.owner, &row.repo)? {
+        return Ok(true);
+    }
+    // A folder of this repo promoted while this poll was reading it is the
+    // child's now (PR-10): what was read has items in it, and is thrown away
+    // whole. The repo's row does not move, so the next poll reads it again.
+    let folders = cache.remote_promoted_folders(name, &row.owner, &row.repo)?;
+    if items.iter().any(|i| under_any(&folders, &i.path)) {
         return Ok(true);
     }
     // A repo that reads again is no longer one that could not be read.

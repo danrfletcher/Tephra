@@ -760,12 +760,19 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
                 "",
                 bytes("cache_bytes"),
             ));
-        } else {
+        } else if let Some(git) = row.get("git_bytes").and_then(Value::as_u64) {
             out.push_str(&format!(
-                "{:<20} branch {branch}, cache {cache}, cached {} bytes, .git {} bytes, last sync {synced}\n",
+                "{:<20} branch {branch}, cache {cache}, cached {} bytes, .git {git} bytes, last sync {synced}\n",
                 "",
                 bytes("cache_bytes"),
-                bytes("git_bytes"),
+            ));
+        } else {
+            // A folder of a repo has no clone slot: the daemon sends no
+            // `git_bytes`, so no `.git` figure is shown.
+            out.push_str(&format!(
+                "{:<20} branch {branch}, cache {cache}, cached {} bytes, last sync {synced}\n",
+                "",
+                bytes("cache_bytes"),
             ));
         }
         // The clone's own work (G13, G15): nothing is printed for 0.

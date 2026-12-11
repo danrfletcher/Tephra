@@ -82,6 +82,10 @@ pub struct RemoteSourceRow {
     pub status_reason: Option<String>,
     pub created_at: i64,
     pub last_sync_at: Option<i64>,
+    /// The folder of the repo a GitHub source is limited to (ticket tephra-3,
+    /// PR-10): its `remote_source_options.subpath`. `None` for every source
+    /// that is the whole of its repo, or not a GitHub source.
+    pub subpath: Option<String>,
 }
 
 /// A `remote_source_options` row: what a whole-account source was added
@@ -234,11 +238,13 @@ fn source_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteSourceRow> {
         status_reason: r.get(6)?,
         created_at: r.get(7)?,
         last_sync_at: r.get(8)?,
+        subpath: r.get(9)?,
     })
 }
 
-const SOURCE_COLUMNS: &str =
-    "name, kind, target, branch, cache, status, status_reason, created_at, last_sync_at";
+const SOURCE_COLUMNS: &str = "name, kind, target, branch, cache, status, status_reason, \
+     created_at, last_sync_at, \
+     (SELECT o.subpath FROM remote_source_options o WHERE o.source = remote_sources.name)";
 
 pub(crate) fn insert_unit_for_item(
     cache: &Cache,

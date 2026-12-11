@@ -139,6 +139,8 @@ pub enum RemotePromoteError {
     QueuedUploads { count: usize },
     /// The parent has no repo `owner/repo` (GitHub).
     NoSuchRepo(String),
+    /// The parent has no item in the folder of a repo (GitHub, PR-10).
+    NoSuchFolder(String),
 }
 
 impl fmt::Display for RemotePromoteError {
@@ -159,6 +161,7 @@ impl fmt::Display for RemotePromoteError {
                 write!(f, "{count} edit(s) in it are queued for upload")
             }
             RemotePromoteError::NoSuchRepo(r) => write!(f, "the account has no repo \"{r}\""),
+            RemotePromoteError::NoSuchFolder(p) => write!(f, "there is no folder \"{p}\""),
         }
     }
 }
@@ -185,6 +188,18 @@ fn range_of(prefix: &str) -> (String, String, i64) {
     let upper = format!("{prefix}0");
     let keep_from = lower.chars().count() as i64 + 1;
     (lower, upper, keep_from)
+}
+
+/// A GitHub root's path split into `(owner, repo, folder in the repo)`:
+/// `owner/repo` is a whole repo, `owner/repo/docs/api` the folder `docs/api`
+/// of it. `None` for a path with no repo in it.
+pub fn split_github_prefix(prefix: &str) -> Option<(&str, &str, Option<&str>)> {
+    let mut parts = prefix.splitn(3, '/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((owner, repo, parts.next().filter(|s| !s.is_empty())))
 }
 
 fn root_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemotePromotedRoot> {
@@ -245,6 +260,30 @@ impl Cache {
             .any(|r| r.drive_folder_id.is_none() && r.prefix.to_lowercase() == wanted))
     }
 
+    /// The folders of the repo `owner/repo` of the whole-account source
+    /// `parent` that were promoted (PR-10), as paths from the source's root
+    /// (`owner/repo/docs/api`). The repo's listing and poll leave what is
+    /// under them out. The repo is compared without regard to case.
+    pub fn remote_promoted_folders(
+        &self,
+        parent: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<Vec<String>, CacheError> {
+        let wanted = format!("{owner}/{repo}").to_lowercase();
+        Ok(self
+            .remote_promoted_roots_of(parent)?
+            .into_iter()
+            .filter(|r| r.drive_folder_id.is_none())
+            .filter(|r| {
+                split_github_prefix(&r.prefix).is_some_and(|(o, n, folder)| {
+                    folder.is_some() && format!("{o}/{n}").to_lowercase() == wanted
+                })
+            })
+            .map(|r| r.prefix)
+            .collect())
+    }
+
     /// The promoted Drive folder ids of the whole-Drive source `parent`:
     /// the folders its listings and polls leave out, whatever they are
     /// called or wherever they have been moved to since.
@@ -278,6 +317,18 @@ impl Cache {
         let (lower, upper, _) = range_of(prefix);
         let n: i64 = self.connection().query_row(
             "SELECT COUNT(*) FROM upload_queue WHERE source = ?1 AND path >= ?2 AND path < ?3",
+            params![source, lower, upper],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
+    /// How many items of `source` are under `prefix` (a folder, no trailing
+    /// slash), whole path segments only: `docs` is not `docs-old`.
+    pub fn remote_items_under(&self, source: &str, prefix: &str) -> Result<usize, CacheError> {
+        let (lower, upper, _) = range_of(prefix);
+        let n: i64 = self.connection().query_row(
+            "SELECT COUNT(*) FROM remote_items WHERE source = ?1 AND path >= ?2 AND path < ?3",
             params![source, lower, upper],
             |r| r.get(0),
         )?;
@@ -406,6 +457,7 @@ impl Cache {
         // (E4).
         for root in self.remote_promoted_roots_of(new.parent)? {
             let same = root.prefix == new.prefix
+                || new.prefix.starts_with(&format!("{}/", root.prefix))
                 || matches!((&root.drive_folder_id, new.drive_folder_id),
                     (Some(a), Some(b)) if a == b);
             if same {
@@ -421,12 +473,13 @@ impl Cache {
         }
 
         // What the child starts from: a GitHub repo's head and default
-        // branch (the parent's row, which goes with the promote), a Drive
-        // folder's feed position (the parent's: the rows are as of it).
+        // branch (the parent's row), a Drive folder's feed position (the
+        // parent's: the rows are as of it). A whole repo leaves the parent's
+        // list with the promote; a folder of a repo (PR-10) does not: the
+        // repo stays the parent's, minus the folder.
+        let mut subpath: Option<String> = None;
         let (branch, cursor): (Option<String>, Option<String>) = if github {
-            let (owner, repo) = new
-                .prefix
-                .split_once('/')
+            let (owner, repo, sub) = split_github_prefix(new.prefix)
                 .ok_or_else(|| RemotePromoteError::NoSuchRepo(new.prefix.to_string()))?;
             let row: Option<(Option<String>, Option<String>)> = conn
                 .query_row(
@@ -439,11 +492,23 @@ impl Cache {
             let Some((branch, head)) = row else {
                 return Err(RemotePromoteError::NoSuchRepo(new.prefix.to_string()));
             };
-            conn.execute(
-                "DELETE FROM remote_account_repos \
-                 WHERE source = ?1 AND owner = ?2 AND repo = ?3",
-                params![new.parent, owner, repo],
-            )?;
+            match sub {
+                None => {
+                    conn.execute(
+                        "DELETE FROM remote_account_repos \
+                         WHERE source = ?1 AND owner = ?2 AND repo = ?3",
+                        params![new.parent, owner, repo],
+                    )?;
+                }
+                Some(sub) => {
+                    // Nothing to promote: no item of the parent is in the
+                    // folder.
+                    if self.remote_items_under(new.parent, new.prefix)? == 0 {
+                        return Err(RemotePromoteError::NoSuchFolder(new.prefix.to_string()));
+                    }
+                    subpath = Some(sub.to_string());
+                }
+            }
             (branch, head)
         } else {
             (
@@ -476,6 +541,17 @@ impl Cache {
                 new.created_at
             ],
         )?;
+
+        if let Some(sub) = &subpath {
+            // The folder the child is limited to. No account: the row is
+            // not a whole-account source's.
+            conn.execute(
+                "INSERT INTO remote_source_options \
+                 (source, account, include_orgs, include_forks, include_shared_drives, \
+                  include_shared_with_me, subpath) VALUES (?1, NULL, 1, 1, 1, 1, ?2)",
+                params![new.name, sub],
+            )?;
+        }
 
         let (lower, upper, keep_from) = range_of(new.prefix);
         let items_moved = conn.execute(
@@ -533,17 +609,21 @@ impl Cache {
             params![new.name, keep_from, new.parent, lower, upper],
         )?;
         // The parent's clone state is the account's, not the repo's, and
-        // stays with it; the child starts with the same counts and notes.
-        conn.execute(
-            "INSERT OR IGNORE INTO remote_clone_state (source, tip, behind, not_pushed) \
-             SELECT ?1, tip, behind, not_pushed FROM remote_clone_state WHERE source = ?2",
-            params![new.name, new.parent],
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO remote_clone_fixes (source, behind_fix) \
-             SELECT ?1, behind_fix FROM remote_clone_fixes WHERE source = ?2",
-            params![new.name, new.parent],
-        )?;
+        // stays with it; the child of a whole repo starts with the same
+        // counts and notes. A folder of a repo has no clone slot (E8): no
+        // counts, no notes.
+        if subpath.is_none() {
+            conn.execute(
+                "INSERT OR IGNORE INTO remote_clone_state (source, tip, behind, not_pushed) \
+                 SELECT ?1, tip, behind, not_pushed FROM remote_clone_state WHERE source = ?2",
+                params![new.name, new.parent],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO remote_clone_fixes (source, behind_fix) \
+                 SELECT ?1, behind_fix FROM remote_clone_fixes WHERE source = ?2",
+                params![new.name, new.parent],
+            )?;
+        }
         if new.fail_after == Some(RemotePromoteStep::Bookkeeping) {
             return Err(CacheError::FaultInjected.into());
         }

@@ -479,3 +479,175 @@ fn a_folder_pin_above_the_root_still_keeps_the_child() {
         .iter()
         .any(|p| p.path == "acme"));
 }
+
+fn folder_args<'a>(
+    log: &'a NewFixLog,
+    pending: &'a [NewPendingFix],
+    fail_after: Option<RemotePromoteStep>,
+) -> NewRemotePromote<'a> {
+    NewRemotePromote {
+        prefix: "acme/notes/sub",
+        ..promote_args(log, pending, fail_after)
+    }
+}
+
+/// PR-10 (G7): a folder of a repo. The child is a source of the whole repo
+/// (its default branch) limited to the folder; the paths lose the folder; the
+/// repo stays the parent's, and so does the rest of it; there is no clone state.
+#[test]
+fn a_folder_of_a_repo_moves_with_the_folder_off_its_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    seeded(&cache);
+    let (l, p) = (log(), [pending()]);
+    let done = cache
+        .begin_remote_promote(&folder_args(&l, &p, None))
+        .expect("promote a folder");
+    assert_eq!(done.items_moved, 1);
+    assert_eq!(done.cursor.as_deref(), Some("head-notes"));
+
+    let row = cache.remote_source("notes").unwrap().unwrap();
+    assert_eq!(
+        (
+            row.kind.as_str(),
+            row.target.as_str(),
+            row.branch.as_deref()
+        ),
+        ("github", "acme/notes", Some("trunk"))
+    );
+    assert_eq!(row.subpath.as_deref(), Some("sub"));
+    assert_eq!(
+        cache
+            .remote_items("notes")
+            .unwrap()
+            .into_iter()
+            .map(|i| i.path)
+            .collect::<Vec<_>>(),
+        ["y.md"]
+    );
+    // The rest of the repo, and the sibling that starts like the folder, stay.
+    let mut left: Vec<_> = cache
+        .remote_items("gh")
+        .unwrap()
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["acme/notes-old/z.md", "acme/notes/x.md", "acme/other/a.md"]
+    );
+    // The repo is still in the parent's list; the folder is a root of it.
+    assert_eq!(
+        count(
+            &cache,
+            "SELECT COUNT(*) FROM remote_account_repos WHERE source='gh'"
+        ),
+        2
+    );
+    let root = cache.remote_promoted_root("notes").unwrap().unwrap();
+    assert_eq!(
+        (
+            root.parent_source.as_str(),
+            root.prefix.as_str(),
+            root.drive_folder_id
+        ),
+        ("gh", "acme/notes/sub", None)
+    );
+    assert_eq!(
+        cache
+            .remote_promoted_folders("gh", "Acme", "Notes")
+            .unwrap(),
+        ["acme/notes/sub"]
+    );
+    assert!(cache
+        .remote_promoted_folders("gh", "acme", "other")
+        .unwrap()
+        .is_empty());
+    // No clone state for the child; the parent's is as it was.
+    assert_eq!(
+        count(
+            &cache,
+            "SELECT COUNT(*) FROM remote_clone_state WHERE source='notes'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &cache,
+            "SELECT COUNT(*) FROM remote_clone_state WHERE source='gh'"
+        ),
+        1
+    );
+    // The folder pin moved with its path made relative to the folder root.
+    assert_eq!(cache.remote_pins("notes").unwrap().len(), 1);
+}
+
+#[test]
+fn a_failure_at_any_step_of_a_folder_promote_changes_nothing() {
+    for step in [
+        RemotePromoteStep::Items,
+        RemotePromoteStep::Units,
+        RemotePromoteStep::Bookkeeping,
+        RemotePromoteStep::Cursor,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = common::open_temp_cache(&dir);
+        seeded(&cache);
+        let queries = [
+            "SELECT COUNT(*) FROM sources",
+            "SELECT COUNT(*) FROM remote_sources",
+            "SELECT COUNT(*) FROM remote_source_options",
+            "SELECT COUNT(*) FROM remote_items WHERE source='gh'",
+            "SELECT COUNT(*) FROM units WHERE rel_path LIKE 'acme/notes/%'",
+            "SELECT COUNT(*) FROM remote_pins WHERE source='gh'",
+            "SELECT COUNT(*) FROM remote_account_repos",
+            "SELECT COUNT(*) FROM remote_cursors",
+            "SELECT COUNT(*) FROM remote_promoted_roots",
+            "SELECT COUNT(*) FROM remote_clone_state",
+            "SELECT COUNT(*) FROM fix_log",
+        ];
+        let before: Vec<i64> = queries.iter().map(|q| count(&cache, q)).collect();
+        let (l, p) = (log(), [pending()]);
+        let err = cache
+            .begin_remote_promote(&folder_args(&l, &p, Some(step)))
+            .unwrap_err();
+        assert!(
+            matches!(err, RemotePromoteError::Cache(CacheError::FaultInjected)),
+            "{step:?}: {err}"
+        );
+        let after: Vec<i64> = queries.iter().map(|q| count(&cache, q)).collect();
+        assert_eq!(before, after, "{step:?} left rows behind");
+        assert!(cache.remote_source("notes").unwrap().is_none());
+    }
+}
+
+/// A folder the parent has no item in is refused, and so is a repo it does
+/// not list; nothing is written.
+#[test]
+fn a_folder_with_no_item_or_no_repo_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    seeded(&cache);
+    let (l, p) = (log(), [pending()]);
+    for prefix in ["acme/notes/su", "acme/notes/none", "acme/missing/sub"] {
+        let err = cache
+            .begin_remote_promote(&NewRemotePromote {
+                prefix,
+                ..promote_args(&l, &p, None)
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RemotePromoteError::NoSuchFolder(_) | RemotePromoteError::NoSuchRepo(_)
+            ),
+            "{prefix}: {err}"
+        );
+    }
+    assert_eq!(
+        count(&cache, "SELECT COUNT(*) FROM remote_promoted_roots"),
+        0
+    );
+    assert!(cache.remote_source("notes").unwrap().is_none());
+}

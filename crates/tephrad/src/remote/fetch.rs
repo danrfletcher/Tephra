@@ -1203,7 +1203,8 @@ pub(crate) struct Found {
 /// names below it.
 pub(crate) struct Layout {
     pub(crate) cache_dir: PathBuf,
-    /// Names from `cache_dir` down to the file (`clone` first for GitHub).
+    /// Names from `cache_dir` down to the file (`clone` first for GitHub,
+    /// except for a folder of a repo, which has no clone slot).
     pub(crate) segments: Vec<String>,
 }
 
@@ -1218,7 +1219,7 @@ impl Layout {
         case_sibling: bool,
     ) -> Layout {
         let mut segments = Vec::new();
-        if source.kind == GITHUB_KIND {
+        if source.kind == GITHUB_KIND && source.subpath.is_none() {
             segments.push("clone".to_string());
         }
         segments.extend(if case_sibling {

@@ -645,7 +645,7 @@ A whole-account source that is stored shows in `source.list` with `branch` and `
 }
 ```
 
-`source.list` has one row per source. A remote row carries `kind` (`github` or `drive`), `repo` (the Drive folder id for a Drive source), `branch` (`null` for Drive), `path` (`github:owner/repo` or `drive:<folder id>`), `status`, `last_scanned_at` (the last good sync, epoch seconds), `cache`, `cache_bytes`, `git_bytes`, `index_done`, `index_total`, `not_pushed` and `behind`. A Drive row adds `pending_upload`, `needs_attention` and `attention` (the first 20 held files, each `{path, reason}`) when there are any, and a row adds `status_reason` when the status needs one.
+`source.list` has one row per source. A remote row carries `kind` (`github` or `drive`), `repo` (the Drive folder id for a Drive source), `branch` (`null` for Drive), `path` (`github:owner/repo` or `drive:<folder id>`), `status`, `last_scanned_at` (the last good sync, epoch seconds), `cache`, `cache_bytes`, `git_bytes`, `index_done`, `index_total`, `not_pushed` and `behind`. A GitHub row has no `git_bytes` when its source is a folder of a repo (no clone slot). A Drive row adds `pending_upload`, `needs_attention` and `attention` (the first 20 held files, each `{path, reason}`) when there are any, and a row adds `status_reason` when the status needs one.
 
 ```json
 {
@@ -1516,9 +1516,11 @@ A download that fails refuses with `auth_required`, `permission_denied`, `remote
 
 ### Promoting a repo or a Drive folder
 
-`source.promote` with `{name, source, folder}` makes one repo of a whole-account GitHub source, or one folder of a whole-Drive source, a source of its own. `source` is the whole-account source and `folder` is `<owner>/<repo>` (GitHub) or the folder's Drive path (`My Drive/Notes/2026`, `Shared Drives/Team`, `Shared with me/Plans`) or its id. A GitHub repo becomes a whole-repo source (`target` is `owner/repo`, the branch is the repo's default branch, paths are relative to the repo's root, and it has its own clone directory, `remote/<name>/clone/`, which Tephra creates nothing in). Any real Drive folder becomes a single-folder Drive source whose `target` is the folder's id: one under My Drive, a Shared Drive (its root too) or one under Shared with me.
+`source.promote` with `{name, source, folder}` makes one repo of a whole-account GitHub source, or one folder of a whole-Drive source, a source of its own. `source` is the whole-account source and `folder` is `<owner>/<repo>` (GitHub) or the folder's Drive path (`My Drive/Notes/2026`, `Shared Drives/Team`, `Shared with me/Plans`) or its id. A GitHub repo becomes a whole-repo source (`target` is `owner/repo`, the branch is the repo's default branch, paths are relative to the repo's root, and it has its own clone directory, `remote/<name>/clone/`, which Tephra creates nothing in). A folder of a repo (`<owner>/<repo>/<folder>`, for example `danrfletcher/atlas/docs`) becomes a GitHub source of the whole repo that is limited to the folder: `target` is `owner/repo`, the branch is the repo's default branch, the folder is its `subpath` in `remote_source_options`, and its paths are relative to the folder (`docs/api/x.md` is `api/x.md`; only whole path segments match, so `docs-old/` is never taken). It has no clone slot: no `clone/` directory is made, its files are cached directly in `remote/<name>/`, and clone sync, the clone watcher and the clone checks of a write never look at it, whatever is in that directory. The repo stays in the parent's list, minus the folder. Any real Drive folder becomes a single-folder Drive source whose `target` is the folder's id: one under My Drive, a Shared Drive (its root too) or one under Shared with me.
 
 The order is fixed. First the call is checked with no request to GitHub or Drive where the text is enough (the refusals below); a Drive folder's id is then found by reading only. Then ONE cache transaction moves the folder's file rows, units, pins, cached-copy stamps and revisions, and clone state to the new source (every row keeps its id, so no link, tag or block moves; paths lose the prefix), creates the new source's cursor, writes the `remote_promoted_roots` row (the folder id on Drive), and writes the fix-log entry (kind `promote`: `old` is the repo or folder as the parent named it, `new` is `@name:`) with the pending list of every link that has to change. A pin on the folder becomes the new source's root pin; a pin above it stays with the parent and the new source is pinned too, so what was kept stays kept. After it the cached files move to the new source's directory (a kill in between is finished at the next start), the parent's later listings and polls leave the root out, and the links are rewritten by the same write loop as any fix, in ONE entry: `[[@gdrive:My Drive/Notes/2026/x.md]]` becomes `[[@notes:x.md]]`, a link inside the root that was spelled with the parent's prefix loses it, and anchors, aliases, block IDs and the extension a link was spelled with stay; only link text changes. ONE `graph:changed` carries `sources_changed: [{kind: "promoted", name}]` and the entry in `fixes`.
+
+The child of a folder of a repo reads the repo's tree at each new head and keeps only what is under the folder, so a push that changes nothing there moves its cursor and no item. A write maps the source's path to `<subpath>/<path>` (`block.ensure_id` on `api/x.md` edits `docs/api/x.md`, and so does a link fix); a path with `..`, a leading `/`, a NUL or a backslash is refused before it is joined, and the account's right to push to the repo is read live before a write, as for any promoted repo (`read_only`, nothing sent). The parent's polls leave out what is under the folder; a poll that was reading the repo when the promote committed is thrown away whole.
 
 The parent never lists the root again: not at its next poll, not at its ten-minute full re-list and not after a restart (GitHub by the `<owner>/<repo>` prefix, Drive by the folder's id). A poll already running when the promote commits has the root's rows discarded, not written.
 
@@ -1526,7 +1528,89 @@ A linking file that may not be written is skipped, not forced: a file in a repo 
 
 A promoted repo that is deleted or hidden from the token (GitHub answers 404 or 403 for the repo's ref), and a promoted Drive folder that is put in the bin or is gone from the account (deleted, or no longer shared: the changes feed says it was removed, or a re-list cannot find it), set the CHILD to `needs_attention` with a `status_reason` that names it and says nothing was removed. The child keeps its rows, units and cached files, and the Drive child applies none of that poll's changes (its feed position is not moved, so the folder coming back is read as one ordinary poll and the child returns to `active`); the parent is untouched: same status, same rows, and it goes on polling. A promoted Drive folder that is renamed, or moved under another folder, keeps working (it is followed by its id), is not listed again in the parent under either name and stays excluded after a restart.
 
-A refusal changes nothing, makes no request and sends nothing. It is a `SOURCE_ERROR` whose `data.reason` is one of: `bare_owner` (an owner and no repo), `my_drive_root`, `shared_drives_root` or `shared_with_me_root` (the whole of it is not one folder), `not_a_folder` (a file), `not_a_repo` (a path deeper than a repo), `parent_indexing` (the whole-account source is still reading its first index), `source_offline` (it is offline), `queued_uploads` (the root holds edits waiting to be uploaded), `invalid_name`, `name_taken` (compared without regard to case, against local and remote sources), `already_promoted` (the root is a source already, or inside one), `covers_promoted` (the folder holds a promoted source), `not_whole_account` (`source` is no whole-account source), `invalid_folder` and `not_found` (the repo or folder is not there). `tephractl source promote <name> @<parent>:<folder>` calls it and prints the counts and one line for each skipped link; `--json` prints the reply. Not part of this call: promoting a folder inside a repo, undoing a remote promote, and adopting or covering a repo (a later change).
+A refusal changes nothing, makes no request and sends nothing. It is a `SOURCE_ERROR` whose `data.reason` is one of: `bare_owner` (an owner and no repo), `my_drive_root`, `shared_drives_root` or `shared_with_me_root` (the whole of it is not one folder), `not_a_folder` (a file), `parent_indexing` (the whole-account source is still reading its first index), `source_offline` (it is offline), `queued_uploads` (the root holds edits waiting to be uploaded), `invalid_name`, `name_taken` (compared without regard to case, against local and remote sources), `already_promoted` (the root is a source already, or inside one), `covers_promoted` (the folder holds a promoted source), `not_whole_account` (`source` is no whole-account source), `invalid_folder` and `not_found` (the repo or folder is not there). `tephractl source promote <name> @<parent>:<folder>` calls it and prints the counts and one line for each skipped link; `--json` prints the reply. Not part of this call: undoing a remote promote, and adopting or covering a repo (a later change).
+
+`source.promote` of a folder of a repo, as the daemon answers it (the repo `danrfletcher/atlas` has `docs/`; the child is a GitHub source of the whole repo whose `subpath` is `docs`). The folder `doc` is only part of a name, and is refused:
+
+```json
+{
+  "request": {
+    "method": "source.promote",
+    "params": {
+      "folder": "danrfletcher/atlas/doc",
+      "name": "atlas-docs",
+      "source": "account"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "not_found"
+      },
+      "message": "\"danrfletcher/atlas\" has no folder \"doc\" in \"account\""
+    }
+  },
+  "sample": "source.promote refused: not_found, a folder that is not in the repo"
+}
+```
+
+The folder itself. `units_moved` counts what moved with the folder's paths; `files_changed` is the linking files that were rewritten (the README that links into the folder, and the page in the folder that links out of it):
+
+```json
+{
+  "request": {
+    "method": "source.promote",
+    "params": {
+      "folder": "danrfletcher/atlas/docs",
+      "name": "atlas-docs",
+      "source": "account"
+    }
+  },
+  "response": {
+    "result": {
+      "deferred": 0,
+      "files_changed": 2,
+      "folder": "danrfletcher/atlas/docs",
+      "kind": "github",
+      "name": "atlas-docs",
+      "parent": "account",
+      "skipped": [],
+      "status": "applied",
+      "target": "danrfletcher/atlas",
+      "units_moved": 1
+    }
+  },
+  "sample": "source.promote: a folder of a repo"
+}
+```
+
+The row of that child in `source.list`: it has no clone slot, so it has no `git_bytes` (every other GitHub row has it) and `tephractl source list` prints no `.git` figure for it. `not_pushed` and `behind` stay 0.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "index_done": 1,
+    "index_total": 1,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "atlas-docs",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "active"
+  },
+  "sample": "source.list row: a folder of a repo"
+}
+```
 
 ### Pushes
 

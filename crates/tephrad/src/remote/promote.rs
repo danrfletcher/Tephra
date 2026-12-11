@@ -25,6 +25,14 @@
 //!    is not written and no write request is made for it: it is told in
 //!    `skipped`, and its row stays pending for a later retry.
 //!
+//! A repo's FOLDER (`@gh:danrfletcher/atlas/docs`, PR-10) is promoted the
+//! same way. The child is a GitHub source of the whole repo
+//! (`target = owner/repo`) limited to the folder: its `subpath` is in
+//! `remote_source_options`, its paths lose the folder, its poll keeps only
+//! what is under the folder, its writes go to `<subpath>/<path>`, and it has
+//! no clone slot ([`crate::remote::subfolder`]). The repo stays in the
+//! parent's list, minus the folder.
+//!
 //! The promote makes no remote delete, move or rename (F3, F6), downloads
 //! no content (F1, F2), never writes under an existing clone (F4), and runs
 //! no `ALTER TABLE` (F8).
@@ -40,11 +48,11 @@ use crate::registry::{
 };
 use crate::remote::reasons::{
     ALREADY_PROMOTED, AMBIGUOUS_FOLDER, BARE_OWNER, COVERS_PROMOTED, INVALID_FOLDER, INVALID_NAME,
-    MY_DRIVE_ROOT, NAME_TAKEN, NOT_A_FOLDER, NOT_A_REPO, NOT_FOUND, NOT_WHOLE_ACCOUNT,
-    PARENT_INDEXING, QUEUED_UPLOADS, READ_ONLY, SHARED_DRIVES_ROOT, SHARED_WITH_ME_ROOT,
-    SOURCE_OFFLINE,
+    MY_DRIVE_ROOT, NAME_TAKEN, NOT_A_FOLDER, NOT_FOUND, NOT_WHOLE_ACCOUNT, PARENT_INDEXING,
+    QUEUED_UPLOADS, READ_ONLY, SHARED_DRIVES_ROOT, SHARED_WITH_ME_ROOT, SOURCE_OFFLINE,
 };
 use crate::remote::safe_path;
+use crate::remote::subfolder;
 use crate::remote_drive::{
     get_folder, list_shared_drive_list, refuse_drive, walk_path, MY_DRIVE_PREFIX,
     SHARED_DRIVES_PREFIX, SHARED_WITH_ME_PREFIX, WHOLE_DRIVE_TARGET,
@@ -100,8 +108,8 @@ struct Checked {
     parent: RemoteSourceRow,
     /// The root's path in the parent, no trailing slash.
     prefix: String,
-    /// The GitHub repo's `owner/repo` as the parent stores it; `None` for
-    /// Drive.
+    /// The GitHub repo's `owner/repo` as the parent stores it (the target of
+    /// the child, whole repo or folder of it); `None` for Drive.
     repo: Option<String>,
 }
 
@@ -319,7 +327,9 @@ impl SourceRegistry {
         })
     }
 
-    /// The `owner/repo` the text names, as the parent stores it.
+    /// The root the text names, as the parent stores it: `(prefix, target)`,
+    /// the prefix `owner/repo` for a whole repo or `owner/repo/folder` for a
+    /// folder of one, the target always `owner/repo`.
     fn check_repo_text(
         &self,
         parent: &RemoteSourceRow,
@@ -336,28 +346,40 @@ impl SourceRegistry {
             ));
         }
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let whole = parts.join("/");
-        if parts.len() > 2 {
-            if cache.remote_item_exists(&parent.name, &whole)? {
+        let wanted = format!("{}/{}", parts[0], parts[1]).to_lowercase();
+        let repos = cache.remote_account_repos(&parent.name)?;
+        let found = repos
+            .iter()
+            .find(|r| format!("{}/{}", r.owner, r.repo).to_lowercase() == wanted);
+        // The text in the spelling the parent stores: the repo as listed,
+        // the folder as typed (a folder's name is case-exact).
+        let repo_name = found.map(|r| format!("{}/{}", r.owner, r.repo));
+        let whole = match (&repo_name, parts.get(2..)) {
+            (Some(repo), Some(rest)) if !rest.is_empty() => format!("{repo}/{}", rest.join("/")),
+            (Some(repo), _) => repo.clone(),
+            (None, _) => parts.join("/"),
+        };
+        // A root that is a source of its own already (or holds one, E4).
+        let key = root_key(&whole);
+        for root in cache.remote_promoted_roots_of(&parent.name)? {
+            let theirs = root_key(&root.prefix);
+            // Inside a folder that is a source already: the parent no longer
+            // lists it, and the message says which source holds it (E4).
+            if key != theirs
+                && key.starts_with(&format!("{theirs}/"))
+                && theirs.split('/').count() >= 3
+            {
                 return Err(refused(
-                    NOT_A_FOLDER,
-                    format!("\"{}\" is a file, not a folder", printable(&whole)),
+                    NOT_FOUND,
+                    format!(
+                        "\"{}\" is no longer in \"{}\": it is in the source \"{}\"",
+                        printable(&whole),
+                        printable(&parent.name),
+                        printable(&root.source)
+                    ),
                 ));
             }
-            return Err(refused(
-                NOT_A_REPO,
-                format!(
-                    "\"{}\" is inside a repo: promote the whole repo ({}/{})",
-                    printable(&whole),
-                    printable(&parts[0]),
-                    printable(&parts[1])
-                ),
-            ));
-        }
-        let wanted = format!("{}/{}", parts[0], parts[1]).to_lowercase();
-        // A repo that is a source of its own already is not in the list.
-        for root in cache.remote_promoted_roots_of(&parent.name)? {
-            if root.prefix.to_lowercase() == wanted {
+            if theirs == key || key.starts_with(&format!("{theirs}/")) {
                 return Err(refused(
                     ALREADY_PROMOTED,
                     format!(
@@ -367,25 +389,50 @@ impl SourceRegistry {
                     ),
                 ));
             }
-        }
-        let repos = cache.remote_account_repos(&parent.name)?;
-        let found = repos
-            .iter()
-            .find(|r| format!("{}/{}", r.owner, r.repo).to_lowercase() == wanted);
-        match found {
-            Some(r) => {
-                let full = format!("{}/{}", r.owner, r.repo);
-                Ok((full.clone(), full))
+            if theirs.starts_with(&format!("{key}/")) {
+                return Err(refused(
+                    COVERS_PROMOTED,
+                    format!(
+                        "\"{}\" holds the promoted source \"{}\": fold it back before \
+                         promoting the folder around it",
+                        printable(&whole),
+                        printable(&root.source)
+                    ),
+                ));
             }
-            None => Err(refused(
+        }
+        let Some(repo_name) = repo_name else {
+            return Err(refused(
                 NOT_FOUND,
                 format!(
                     "the account has no repo \"{}\" in \"{}\"",
-                    printable(&whole),
+                    printable(&format!("{}/{}", parts[0], parts[1])),
                     printable(&parent.name)
                 ),
-            )),
+            ));
+        };
+        if parts.len() == 2 {
+            return Ok((repo_name.clone(), repo_name));
         }
+        // A folder of the repo: it must be one the listing has files in.
+        if cache.remote_item_exists(&parent.name, &whole)? {
+            return Err(refused(
+                NOT_A_FOLDER,
+                format!("\"{}\" is a file, not a folder", printable(&whole)),
+            ));
+        }
+        if cache.remote_items_under(&parent.name, &whole)? == 0 {
+            return Err(refused(
+                NOT_FOUND,
+                format!(
+                    "\"{}\" has no folder \"{}\" in \"{}\"",
+                    printable(&repo_name),
+                    printable(&parts[2..].join("/")),
+                    printable(&parent.name)
+                ),
+            ));
+        }
+        Ok((whole, repo_name))
     }
 
     /// The Drive path the text names, checked against the cache: the
@@ -615,34 +662,44 @@ fn refusal(e: RemotePromoteError) -> RegistryError {
             NOT_FOUND,
             format!("the account has no repo \"{}\"", printable(&r)),
         ),
+        RemotePromoteError::NoSuchFolder(p) => refused(
+            NOT_FOUND,
+            format!("the account has no folder \"{}\"", printable(&p)),
+        ),
         RemotePromoteError::Cache(e) => RegistryError::Cache(e),
+    }
+}
+
+/// A root's path as a key for comparing: the repo (the first two names) is
+/// compared without regard to letter case, like every GitHub name, and the
+/// rest as it is. A Drive path has no repo and is taken whole.
+fn root_key(path: &str) -> String {
+    let mut parts = path.splitn(3, '/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(o), Some(r), Some(rest)) => {
+            format!("{}/{}/{rest}", o.to_lowercase(), r.to_lowercase())
+        }
+        (Some(o), Some(r), None) => format!("{}/{}", o.to_lowercase(), r.to_lowercase()),
+        _ => path.to_string(),
     }
 }
 
 /// The names of a folder text: no empty one, no `.` or `..`, no control
 /// character. Leading and trailing `/` are dropped.
 fn split_folder(text: &str) -> Result<Vec<String>, RegistryError> {
-    let trimmed = text.trim().trim_matches('/');
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return Err(refused(
+    subfolder::names(text).map_err(|why| match why {
+        subfolder::BadText::Empty => refused(
             INVALID_FOLDER,
             "the folder text is empty or has a control character in it",
-        ));
-    }
-    let mut parts = Vec::new();
-    for part in trimmed.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(refused(
-                INVALID_FOLDER,
-                format!(
-                    "\"{}\" is not a path (an empty, \".\" or \"..\" part)",
-                    printable(trimmed)
-                ),
-            ));
-        }
-        parts.push(part.to_string());
-    }
-    Ok(parts)
+        ),
+        subfolder::BadText::BadName => refused(
+            INVALID_FOLDER,
+            format!(
+                "\"{}\" is not a path (an empty, \".\" or \"..\" part)",
+                printable(text.trim().trim_matches('/'))
+            ),
+        ),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -820,10 +877,27 @@ async fn walk_below(
 // The content cache
 // ---------------------------------------------------------------------------
 
+/// Whether the repo the cached root is in has git data of its own: `.git` in
+/// the root, or (for a folder of a repo) in the repo's folder above it.
+/// `segments` are `clone`, the owner, the repo and then the folder's names.
+fn has_git_data(parent_dir: &std::path::Path, segments: &[String], in_repo: bool) -> bool {
+    let repo_depth = if in_repo { 3 } else { segments.len() };
+    let mut dir = parent_dir.to_path_buf();
+    dir.extend(segments.iter().take(repo_depth));
+    std::fs::symlink_metadata(dir.join(".git")).is_ok()
+        || (in_repo && {
+            let mut inner = parent_dir.to_path_buf();
+            inner.extend(segments);
+            std::fs::symlink_metadata(inner.join(".git")).is_ok()
+        })
+}
+
 /// Renames the cached files of the root into the child's directory: for a
 /// repo `remote/<parent>/clone/<owner>/<repo>` becomes `remote/<child>/clone`,
-/// for a Drive folder `remote/<parent>/<folder path>` becomes
-/// `remote/<child>`. Nothing is copied or deleted, so a failure leaves the
+/// for a folder of a repo `remote/<parent>/clone/<owner>/<repo>/<folder>`
+/// becomes `remote/<child>` (it has no clone slot), for a Drive folder
+/// `remote/<parent>/<folder path>` becomes `remote/<child>`. Nothing is
+/// copied or deleted, so a failure leaves the
 /// files where they were and the next start tries again.
 ///
 /// Left alone, always: a `.git` directory (the person's own clone), and any
@@ -848,12 +922,16 @@ fn move_cached_files(hub: &RemoteHub, parent: &str, child: &str, prefix: &str, k
             _ => return,
         }
     }
-    let dst: PathBuf = if github {
+    let in_repo = github
+        && tephra_cache::split_github_prefix(prefix).is_some_and(|(_, _, folder)| folder.is_some());
+    let dst: PathBuf = if github && !in_repo {
         child_dir.join("clone")
     } else {
         child_dir.clone()
     };
-    if github && src.join(".git").exists() {
+    // A clone is the person's working tree: not the repo's folder, and not a
+    // folder of it, is moved out of one (F4).
+    if github && has_git_data(&parent_dir, &segments, in_repo) {
         tracing::info!(source = %child, "a clone of the repo is left where it is");
         return;
     }

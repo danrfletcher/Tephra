@@ -53,6 +53,7 @@ use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
 use crate::remote::clone_sync::{self, CloneCtx, Pass};
 use crate::remote::safe_path;
+use crate::remote::subfolder;
 use crate::remote_github::{
     hhmm_utc, is_lfs_pointer, now_secs, printable, tree_items, IndexJob, RemoteHub, RunEnd,
     TreeItem,
@@ -576,10 +577,36 @@ impl PollJob {
             Ok(tree) => tree,
             Err(e) => return self.fail(source, repo, &branch, e, Phase::Later).await,
         };
-        let items = Arc::new(tree_items(&tree.entries));
+        // A folder of a repo (PR-10) keeps what is under its folder, with
+        // the folder off the paths: a push that changed nothing in it moves
+        // the cursor and no item.
+        let items = Arc::new(subfolder::limit_items(
+            tree_items(&tree.entries),
+            source.subpath.as_deref(),
+        ));
         drop(tree);
 
-        let clone_root = self.hub.cache_dir(&self.name).join("clone");
+        // The folder is gone from the repo (deleted, renamed, or emptied: git
+        // keeps no empty folder): the child needs attention and keeps what
+        // it has, as for a repo that is deleted (E7). The cursor stays, so
+        // the next poll looks again and the child recovers when it is back.
+        if let (Some(folder), true) = (source.subpath.as_deref(), items.is_empty()) {
+            let reason = format!(
+                "{} has no folder \"{}\" any more (branch {}): it may be deleted or renamed; nothing was removed",
+                repo.full_name(),
+                printable(folder),
+                printable(&branch)
+            );
+            if self
+                .write_status(source, STATUS_NEEDS_ATTENTION, reason)
+                .await
+            {
+                self.announce();
+            }
+            return Step::Next(None);
+        }
+
+        let clone_root = subfolder::content_root(&self.hub, source);
         let plan = {
             let items = items.clone();
             let root = clone_root.clone();

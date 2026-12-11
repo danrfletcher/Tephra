@@ -400,6 +400,37 @@ fn source_list_shows_a_last_sync_time_and_a_status_note() {
 }
 
 #[test]
+fn a_folder_of_a_repo_has_no_clone_so_no_git_figure_is_shown() {
+    // The daemon leaves `git_bytes` out of the row of a source that is a
+    // folder of a repo (no clone slot); a repo row with it keeps `.git`.
+    let rows: Vec<serde_json::Value> = vec![
+        serde_json::json!({
+            "name": "atlas-docs", "path": "github:o/r", "status": "active",
+            "last_scanned_at": 1_700_000_000, "kind": "github", "repo": "o/r",
+            "branch": "main", "cache": true, "cache_bytes": 0,
+            "index_done": 3, "index_total": 3,
+        }),
+        serde_json::json!({
+            "name": "whole", "path": "github:o/r", "status": "active",
+            "last_scanned_at": 1_700_000_000, "kind": "github", "repo": "o/r",
+            "branch": "main", "cache": true, "cache_bytes": 0, "git_bytes": 0,
+            "index_done": 3, "index_total": 3,
+        }),
+    ];
+    let out = render::render_source_table_with(&rows, &|t| format!("T{t}"));
+    assert_eq!(
+        out,
+        concat!(
+            "NAME                 STATUS    PATH\n",
+            "atlas-docs           active    github:o/r\n",
+            "                     branch main, cache on, cached 0 bytes, last sync T1700000000\n",
+            "whole                active    github:o/r\n",
+            "                     branch main, cache on, cached 0 bytes, .git 0 bytes, last sync T1700000000\n",
+        )
+    );
+}
+
+#[test]
 fn local_only_source_lists_render_exactly_as_before() {
     let rows: Vec<serde_json::Value> = vec![
         serde_json::json!({"name": "notes", "path": "/home/dan/Notes", "status": "active", "last_scanned_at": 1}),

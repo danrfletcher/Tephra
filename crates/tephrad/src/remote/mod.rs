@@ -19,5 +19,6 @@ pub mod promote;
 pub mod reasons;
 pub mod remove;
 pub mod safe_path;
+pub mod subfolder;
 pub mod upload;
 pub mod write_guard;

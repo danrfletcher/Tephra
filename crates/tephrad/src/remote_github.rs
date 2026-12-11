@@ -430,7 +430,9 @@ pub struct RemoteListing {
     pub branch: Option<String>,
     pub cache: bool,
     pub cache_bytes: u64,
-    pub git_bytes: u64,
+    /// What the clone's `.git` takes. `None` for a folder of a repo (its
+    /// `subpath` is set): it has no clone slot, so there is no figure.
+    pub git_bytes: Option<u64>,
     pub status: String,
     pub status_reason: Option<String>,
     pub index_done: usize,
@@ -1018,10 +1020,15 @@ impl SourceRegistry {
             branch: source.branch.clone(),
             cache: source.cache,
             cache_bytes: cache.remote_cache_bytes(&source.name).unwrap_or(0),
-            git_bytes: self
-                .remote
-                .get()
-                .map_or(0, |hub| hub.git_bytes(&source.name)),
+            git_bytes: if source.subpath.is_some() {
+                None
+            } else {
+                Some(
+                    self.remote
+                        .get()
+                        .map_or(0, |hub| hub.git_bytes(&source.name)),
+                )
+            },
             status: source.status.clone(),
             status_reason: source.status_reason.clone(),
             index_done: progress.done,

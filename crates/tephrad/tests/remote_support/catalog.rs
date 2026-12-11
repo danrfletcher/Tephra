@@ -69,6 +69,10 @@ pub fn scenarios() -> Vec<Scenario> {
             run: whole_sources,
         },
         Scenario {
+            name: "promoted folder",
+            run: promoted_folder,
+        },
+        Scenario {
             name: "signed out",
             run: signed_out,
         },
@@ -443,7 +447,47 @@ fn whole_sources() -> Run {
         "source.list row: github, whole account",
         "everything",
     ));
-    out.push(row(&w, "source.list row: drive, whole Drive", "all-drive"));
+    // The Drive source is still being read when the add returns, so the row
+    // is read mid-index or after it: the progress is compared by type.
+    out.push(row_volatile(
+        &w,
+        "source.list row: drive, whole Drive",
+        "all-drive",
+        WHILE_INDEXING,
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A folder of a repo of the whole-account source becomes a source of its own
+/// (PR-10): the reply of `source.promote`, and the refusal of a folder that is
+/// not one.
+fn promoted_folder() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok("source.add_github", json!({ "name": "account" }));
+    w.d.wait_active("account");
+    let mut out = Vec::new();
+    out.push(call(
+        "source.promote refused: not_found, a folder that is not in the repo",
+        w.call(
+            "source.promote",
+            json!({ "name": "atlas-docs", "source": "account", "folder": "danrfletcher/atlas/doc" }),
+        ),
+    ));
+    out.push(call(
+        "source.promote: a folder of a repo",
+        w.call(
+            "source.promote",
+            json!({ "name": "atlas-docs", "source": "account", "folder": "danrfletcher/atlas/docs" }),
+        ),
+    ));
+    // The child has no clone slot: its row has no `git_bytes`.
+    out.push(row(&w, "source.list row: a folder of a repo", "atlas-docs"));
     Run {
         samples: out,
         world: w,

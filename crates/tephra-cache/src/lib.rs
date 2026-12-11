@@ -82,7 +82,8 @@ pub use remote_ops::{
 };
 pub use remote_pins::{pin_covers, PinWrite, RemotePin};
 pub use remote_promote::{
-    NewRemotePromote, RemotePromoteError, RemotePromoteStep, RemotePromoted, RemotePromotedRoot,
+    split_github_prefix, NewRemotePromote, RemotePromoteError, RemotePromoteStep, RemotePromoted,
+    RemotePromotedRoot,
 };
 pub use remote_sync::{
     decode_cursor, encode_cursor, is_kept_deleted, PollState, ITEM_STATE_NEEDS_ATTENTION,
