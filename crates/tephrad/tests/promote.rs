@@ -671,7 +671,7 @@ fn unregistering_the_parent_after_a_promote_leaves_the_child_a_top_level_source(
     // refused, and one of the child's own subfolders too.
     assert!(d
         .registry
-        .register("again", d.notes.root().join("proj/sub"))
+        .register_and_wait("again", d.notes.root().join("proj/sub"))
         .is_err());
     d.close();
 }
@@ -682,9 +682,11 @@ fn register_after_promote_still_refuses_nested_and_ancestor_roots() {
     promote(&d).expect("promote");
     let nested = d
         .registry
-        .register("nested", d.notes.root().join("proj/sub"));
+        .register_and_wait("nested", d.notes.root().join("proj/sub"));
     assert!(nested.is_err(), "inside the promoted source");
-    let ancestor = d.registry.register("anc", d.notes.root().parent().unwrap());
+    let ancestor = d
+        .registry
+        .register_and_wait("anc", d.notes.root().parent().unwrap());
     assert!(ancestor.is_err(), "above both");
     d.close();
 }

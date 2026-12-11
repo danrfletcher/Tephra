@@ -269,6 +269,9 @@ async fn source_list_and_source_register_route_through_the_mock_registry_over_ht
             links_written: 1,
             tags_written: 1,
             blocks_written: 0,
+            status: None,
+            index_done: None,
+            index_total: None,
         }),
     );
     let server = spawn(MockGraph::new(), sources).await;

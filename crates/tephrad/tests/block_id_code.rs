@@ -121,7 +121,7 @@ fn rig_with(fixtures_to_copy: &[&str], files: &[(&str, &[u8])], fail_rename: boo
     for (path, bytes) in files {
         src.write_bytes(path, bytes);
     }
-    registry.register("notes", src.root()).unwrap();
+    registry.register_and_wait("notes", src.root()).unwrap();
     let fs = Arc::new(RecordingFs {
         fail_rename,
         ..Default::default()

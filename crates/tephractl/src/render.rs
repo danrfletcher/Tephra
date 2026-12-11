@@ -384,10 +384,44 @@ pub fn local_time(secs: i64) -> String {
 
 // ---- source.* -------------------------------------------------------
 
+/// `Registered source "<name>" at <path>`: the first words of every local
+/// `source add` answer (no newline).
+pub fn registered_line(name: &str, path: &str) -> String {
+    format!("Registered source \"{name}\" at {path}")
+}
+
+/// `source add --no-wait` (and a piped stdout), PR-4 G2: the source is
+/// registered, the daemon indexes it in the background, and the command
+/// returns at once.
+pub fn render_source_added_no_wait(name: &str, path: &str) -> String {
+    format!(
+        "{} — indexing in background (run tephractl source list)\n",
+        registered_line(name, path)
+    )
+}
+
+/// The line that ends a watched `source add` once the index is done.
+/// `total` is the number of files the bar counted (0 when the source was
+/// done before the first look, or had none).
+pub fn render_source_indexed(name: &str, total: u64) -> String {
+    match total {
+        0 => format!("Indexed source \"{name}\"\n"),
+        1 => format!("Indexed source \"{name}\": 1 file\n"),
+        n => format!("Indexed source \"{name}\": {n} files\n"),
+    }
+}
+
+/// [`printable`] for text the daemon or the user gave, shown in a progress
+/// or notice line (control characters and bidi marks never reach the
+/// terminal).
+pub fn printable_text(text: &str) -> String {
+    printable(text)
+}
+
 /// `source add` success (G8): names the registered source and path,
 /// plus the scan stats the daemon returned.
 pub fn render_source_added(name: &str, path: &str, stats: &Value) -> String {
-    let mut out = format!("Registered source \"{name}\" at {path}\n");
+    let mut out = format!("{}\n", registered_line(name, path));
     out.push_str(&format!(
         "  files seen: {}, files ignored: {}, units written: {}, links written: {}\n",
         stats.get("files_seen").and_then(Value::as_u64).unwrap_or(0),
@@ -557,7 +591,9 @@ pub fn error_means_not_found(message: &str) -> bool {
 /// `source list` / `status`'s shared table renderer. Rows are
 /// `SourceRowWire`-shaped JSON (`name`, `path`, `status`,
 /// `last_scanned_at`). `status` is `active`, `stale`, `offline` or
-/// `permission_denied` (macOS Full Disk Access not granted, E13).
+/// `permission_denied` (macOS Full Disk Access not granted, E13). A local
+/// row that is still being scanned is `active` on the wire with
+/// `index_done`/`index_total`, and shows `indexing done/total` here.
 /// Zero rows renders the "no sources registered"
 /// line the spec requires instead of an empty table.
 pub fn render_source_table(rows: &[Value]) -> String {
@@ -584,7 +620,9 @@ pub fn behind_line(name: &str, behind: u64, fixes: u64) -> String {
 /// [`render_source_table`] with the time formatter supplied (a GitHub
 /// source's last sync), so tests don't depend on the machine's time zone.
 ///
-/// A list of local sources only is the table above, byte for byte. A source
+/// A list of local sources only is the table above, byte for byte (a local
+/// source still being scanned shows `indexing done/total`: see
+/// [`local_status`]). A source
 /// with a `kind` (GitHub) shows `indexing done/total` as its status, its
 /// `github:owner/repo` as the path and one detail line under it, then (when
 /// the source has a git clone) `<name>: N changes not pushed` and
@@ -606,13 +644,13 @@ pub fn render_source_table_with(rows: &[Value], format_time: &dyn Fn(i64) -> Str
     // widen the column for it instead of breaking the alignment.
     let status_width = rows
         .iter()
-        .map(|row| str_field(row, "status").chars().count())
+        .map(|row| local_status(row).chars().count())
         .fold(9, usize::max);
     let mut out = format!("{:<20} {:<status_width$} PATH\n", "NAME", "STATUS");
     for row in rows {
         let name = str_field(row, "name");
         let path = str_field(row, "path");
-        let status = str_field(row, "status");
+        let status = local_status(row);
         let offline_marker = if status == "offline" {
             " (offline)"
         } else {
@@ -623,6 +661,22 @@ pub fn render_source_table_with(rows: &[Value], format_time: &dyn Fn(i64) -> Str
         ));
     }
     out
+}
+
+/// A local row's status column. The wire `status` of a local source stays
+/// `active` while its initial scan runs, with `index_done`/`index_total`
+/// beside it (PR-3 G6): that is shown as `indexing done/total`, as a remote
+/// row's `indexing` is. A row that is not being scanned (no `index_total`),
+/// or whose status is anything but `active`, shows its status as it is.
+fn local_status(row: &Value) -> String {
+    let status = str_field(row, "status");
+    if status == "active" {
+        if let Some(total) = row.get("index_total").and_then(Value::as_u64) {
+            let done = row.get("index_done").and_then(Value::as_u64).unwrap_or(0);
+            return format!("indexing {done}/{total}");
+        }
+    }
+    status.to_string()
 }
 
 fn remote_status(row: &Value) -> String {
@@ -642,7 +696,7 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
             if row.get("kind").is_some() {
                 remote_status(row).chars().count()
             } else {
-                str_field(row, "status").chars().count()
+                local_status(row).chars().count()
             }
         })
         .fold(9, usize::max);
@@ -651,7 +705,7 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
         let name = printable(str_field(row, "name"));
         let path = printable(str_field(row, "path"));
         if row.get("kind").is_none() {
-            let status = str_field(row, "status");
+            let status = local_status(row);
             let marker = if status == "offline" {
                 " (offline)"
             } else {

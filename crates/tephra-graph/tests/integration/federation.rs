@@ -137,3 +137,43 @@ fn an_offline_source_marks_both_its_units_and_their_edges_offline() {
         .expect("edge to README still present");
     assert!(to_readme.offline);
 }
+
+/// E10: a source removed with `tombstone_source` leaves the graph at once,
+/// while its `units` still await the batched deletion; the other source's
+/// nodes are unchanged and a cross-source link into the tombstone no
+/// longer resolves.
+#[test]
+fn a_tombstoned_source_is_absent_from_the_graph_before_its_rows_are_deleted() {
+    let dir = tempdir().expect("tempdir");
+    let cache = open_temp_cache(&dir);
+    load_federated_fixtures(&cache);
+    let before = UnitGraph::build_from_cache(&cache).expect("build_from_cache");
+    assert!(before.unit("@notes:Journal.md").is_some());
+    assert!(before.unit("@atlas-repo:README.md").is_some());
+
+    let id = cache
+        .tombstone_source("notes")
+        .expect("tombstone")
+        .expect("notes exists");
+    // The rows are still in the cache: only the logical removal happened.
+    assert!(!cache.units_of_source(id).expect("units").is_empty());
+
+    let graph = UnitGraph::build_from_cache(&cache).expect("build_from_cache");
+    assert_eq!(graph.known_sources(), vec!["atlas-repo".to_string()]);
+    assert!(graph.unit("@notes:Journal.md").is_none());
+    assert!(graph.unit("@atlas-repo:README.md").is_some());
+    // README's `[[@notes:Journal]]` has no target now.
+    let readme_forward = graph.get_forward_links("@atlas-repo:README.md");
+    assert!(
+        readme_forward
+            .iter()
+            .all(|e| !matches!(&e.to, EdgeTarget::Resolved(t) if t.starts_with("@notes:"))),
+        "no edge may resolve into the tombstoned source: {readme_forward:?}"
+    );
+
+    // Same graph after the rows are really gone.
+    while cache.delete_source_batch(id, 2).expect("batch") > 0 {}
+    assert!(cache.finalize_tombstoned_source(id).expect("finalize"));
+    let after = UnitGraph::build_from_cache(&cache).expect("build_from_cache");
+    assert_eq!(after.known_sources(), vec!["atlas-repo".to_string()]);
+}

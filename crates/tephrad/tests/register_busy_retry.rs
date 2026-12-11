@@ -75,7 +75,7 @@ fn register_survives_a_write_lock_held_past_the_busy_timeout() {
     let cache = Cache::open(&cache_path).expect("open cache under test");
     let registry = SourceRegistry::new(cache).expect("new registry");
 
-    let outcome = registry.register("notes", fixture.root());
+    let outcome = registry.register_and_wait("notes", fixture.root());
     let elapsed = held_since.elapsed();
 
     release_handle.join().expect("blocker thread panicked");

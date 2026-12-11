@@ -49,7 +49,7 @@ fn rig() -> Rig {
     let data = tempfile::tempdir().unwrap();
     let cache_path = data.path().join("cache.db");
     let registry = Arc::new(SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap());
-    registry.register("notes", src.root()).unwrap();
+    registry.register_and_wait("notes", src.root()).unwrap();
 
     let graph = UnitGraph::build_from_cache(&Cache::open(&cache_path).unwrap()).unwrap();
     let edges: Vec<_> = graph

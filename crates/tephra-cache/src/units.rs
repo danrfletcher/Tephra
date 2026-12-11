@@ -367,7 +367,10 @@ pub(crate) fn get_unit_by_rel_path(
 /// returned; the caller decides what a pair means.
 pub(crate) fn units_by_hash(conn: &Connection, hash: &str) -> Result<Vec<UnitRow>, CacheError> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {UNIT_COLUMNS} FROM units WHERE hash = ?1 ORDER BY source_id, rel_path"
+        "SELECT {UNIT_COLUMNS} FROM units \
+         WHERE hash = ?1 \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = units.source_id) \
+         ORDER BY source_id, rel_path"
     ))?;
     let rows = stmt
         .query_map([hash], unit_from_row)?
@@ -421,6 +424,7 @@ pub(crate) fn units_by_identity(
 ) -> Result<Vec<UnitRow>, CacheError> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {UNIT_COLUMNS} FROM units WHERE device = ?1 AND inode = ?2 \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = units.source_id) \
          ORDER BY source_id, rel_path"
     ))?;
     let rows = stmt
@@ -430,6 +434,78 @@ pub(crate) fn units_by_identity(
         )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// How many rows one bounded write batch commits when the caller has no
+/// reason to choose another: [`crate::Cache::delete_source_batch`]'s limit
+/// and [`crate::Cache::write_in_chunks`]'s chunk size. 250 is within the
+/// 200-500 rows a batch is meant to hold, small enough that a reader is
+/// never kept waiting behind one for long.
+pub const DEFAULT_BATCH_SIZE: usize = 250;
+
+/// The most rows [`crate::Cache::write_in_chunks`] commits in one chunk;
+/// a larger `chunk_size` is cut to it.
+pub const MAX_BATCH_SIZE: usize = 500;
+
+/// A chunk size as [`crate::Cache::write_in_chunks`] uses it: `0` is the
+/// default, anything above [`MAX_BATCH_SIZE`] is cut to it.
+pub(crate) fn effective_batch_size(requested: usize) -> usize {
+    if requested == 0 {
+        DEFAULT_BATCH_SIZE
+    } else {
+        requested.min(MAX_BATCH_SIZE)
+    }
+}
+
+/// Whether `source_id` is in `deleting_sources` (a tombstone).
+pub(crate) fn is_tombstoned(conn: &Connection, source_id: i64) -> Result<bool, CacheError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM deleting_sources WHERE source_id = ?1)",
+        [source_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Deletes at most `limit` units of the tombstoned source `source_id`, each
+/// with its cascade ([`delete_unit`]: links it authored, other sources'
+/// `to_unit_id` onto it nulled, tags, blocks, headings, symbols, index
+/// rows). Returns how many. Does nothing for a source that is not a
+/// tombstone. The caller supplies the transaction.
+pub(crate) fn delete_source_batch(
+    conn: &Connection,
+    source_id: i64,
+    limit: usize,
+) -> Result<usize, CacheError> {
+    if limit == 0 || !is_tombstoned(conn, source_id)? {
+        return Ok(0);
+    }
+    // No ORDER BY: the `(source_id, rel_path)` index serves the first
+    // `limit` rows without sorting the source's whole row set each batch.
+    let ids = unit_ids(
+        conn,
+        "SELECT id FROM units WHERE source_id = ?1 LIMIT ?2",
+        rusqlite::params![source_id, i64::try_from(limit).unwrap_or(i64::MAX)],
+    )?;
+    for id in &ids {
+        delete_unit(conn, *id)?;
+    }
+    Ok(ids.len())
+}
+
+/// Writes `new`, replacing the row already at `(source_id, rel_path)` (and
+/// everything under it) if there is one. Refuses a tombstoned source. See
+/// [`crate::Cache::upsert_units_chunked`].
+pub(crate) fn upsert_unit(conn: &Connection, new: &NewUnit) -> Result<i64, CacheError> {
+    if is_tombstoned(conn, new.source_id)? {
+        return Err(CacheError::SourceNotFound(format!(
+            "(source #{}, being deleted)",
+            new.source_id
+        )));
+    }
+    if let Some(existing) = get_unit_by_rel_path(conn, new.source_id, new.rel_path)? {
+        delete_unit(conn, existing.id)?;
+    }
+    insert_unit(conn, new)
 }
 
 /// Deletes one `units` row and everything that cascades from it:
@@ -596,7 +672,9 @@ pub(crate) fn units_with_status_for_source(
                 u.kind, u.size, u.too_large, u.needs_rescan, u.hash, u.inode, u.device, \
                 s.status \
          FROM units u JOIN sources s ON s.id = u.source_id \
-         WHERE s.name = ?1 ORDER BY u.id",
+         WHERE s.name = ?1 \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id) \
+         ORDER BY u.id",
     )?;
     let mut rows = stmt.query([source_name])?;
     let mut out = Vec::new();
@@ -829,7 +907,7 @@ pub(crate) fn links_from_unit(
 /// [`crate::Cache::table_row_count`] is `pub` and reachable from a
 /// future RPC layer, so an unexpected value must be rejected rather
 /// than merely asserted against in debug builds.
-const ALLOWED_TABLE_NAMES: [&str; 21] = [
+const ALLOWED_TABLE_NAMES: [&str; 22] = [
     "sources",
     "units",
     "links",
@@ -841,6 +919,7 @@ const ALLOWED_TABLE_NAMES: [&str; 21] = [
     "block_fts",
     "block_names",
     "scan_state",
+    "deleting_sources",
     "fix_log",
     "pending_fixes",
     "pending_writes",

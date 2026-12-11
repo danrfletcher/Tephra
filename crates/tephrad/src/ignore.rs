@@ -3,9 +3,17 @@
 //!
 //! Every source has exactly the same default ignore rules, with no
 //! per-source override in v1 (G2):
-//! - `.git`, `node_modules`, `target`, `.venv`, `__pycache__` and
-//!   `.DS_Store`: directory (or file) names ignored at any depth, by
-//!   exact component match ([`DEFAULT_IGNORED_NAMES`]).
+//! - `.git`, `node_modules`, `target`, `.venv`, `venv`, `__pycache__`
+//!   and `.DS_Store`: directory (or file) names ignored at any depth, by
+//!   exact component match ([`DEFAULT_IGNORED_NAMES`]). `venv` (no dot)
+//!   is a Python virtual environment like `.venv`; only the exact name
+//!   matches, so `venv.md`, `myvenv/` and `venv_tools/` are ordinary
+//!   content. A source indexed before `venv` was added has its
+//!   `venv/` rows pruned by the next rescan or startup catch-up, which
+//!   drop every cached row the rules now ignore.
+//!   `.obsidian`, `.obsidian-window-*` and `.trash` are deliberately
+//!   *not* defaults: a source that wants them skipped lists them in its
+//!   `.tephraignore`.
 //! - `Library` and `.Trash`: ignored only when their absolute path is
 //!   a *direct child of `$HOME`* ([`HOME_ONLY_IGNORED_NAMES`]),
 //!   whichever source contains them: a source rooted at `$HOME`
@@ -50,11 +58,12 @@ use std::path::{Path, PathBuf};
 
 /// Directory/file names ignored at any depth in every source, with no
 /// per-source override (G2, G15).
-pub const DEFAULT_IGNORED_NAMES: [&str; 6] = [
+pub const DEFAULT_IGNORED_NAMES: [&str; 7] = [
     ".git",
     "node_modules",
     "target",
     ".venv",
+    "venv",
     "__pycache__",
     ".DS_Store",
 ];
@@ -417,7 +426,6 @@ mod tests {
             (".DS_Store", true),
             ("a/b/c/.DS_Store", true),
             // Exact component match only.
-            ("venv/x.py", false),
             (".venv2/x.py", false),
             ("my__pycache__/x", false),
             (".DS_Store.md", false),
@@ -486,6 +494,78 @@ mod tests {
                 "source {root:?}, rel {rel:?}, $HOME {home:?}"
             );
         }
+    }
+
+    /// G5/E8: `venv` (no dot) is skipped like `.venv`, at any depth and as
+    /// a bare name, by exact component match only. Table: (relative
+    /// path, expected). Run with and without a known `$HOME`.
+    #[test]
+    fn e8_venv_is_ignored_at_any_depth_by_exact_component_only() {
+        let cases: &[(&str, bool)] = &[
+            // Ignored: the bare name, at the root and nested.
+            ("venv", true),
+            ("venv/lib/site.py", true),
+            ("venv/lib/python3.12/site-packages/pkg/mod.md", true),
+            ("a/venv", true),
+            ("a/b/venv/x.md", true),
+            ("a/b/venv/lib/site.py", true),
+            // The dotted sibling keeps working.
+            (".venv", true),
+            ("a/.venv/x.md", true),
+            // Not ignored: a file called venv.md, and names that only
+            // contain `venv`.
+            ("venv.md", false),
+            ("a/venv.md", false),
+            ("myvenv/a.md", false),
+            ("venv_tools/a.md", false),
+            ("venv2/a.md", false),
+            ("a/myvenv/venv_tools/a.md", false),
+            ("notes/virtualenv/a.md", false),
+        ];
+        for rules in [
+            IgnoreRules::default(),
+            rules_for("/vault", "/Users/dan"),
+            rules_with(&["# nothing extra"]),
+        ] {
+            for (rel, expected) in cases {
+                assert_eq!(
+                    rules.is_ignored(Path::new(rel)),
+                    *expected,
+                    "{rel:?} (rules {rules:?})"
+                );
+            }
+        }
+    }
+
+    /// F1: only `venv` was added to the defaults. The Obsidian folders and
+    /// `.trash` stay ordinary content unless a source's `.tephraignore`
+    /// lists them.
+    #[test]
+    fn f1_default_names_hold_venv_and_not_the_obsidian_or_trash_folders() {
+        assert_eq!(DEFAULT_IGNORED_NAMES.len(), 7);
+        assert!(DEFAULT_IGNORED_NAMES.contains(&"venv"));
+        assert!(DEFAULT_IGNORED_NAMES.contains(&".venv"));
+        for name in DEFAULT_IGNORED_NAMES {
+            assert!(
+                !name.starts_with(".obsidian") && name != ".trash",
+                "{name:?} must not be a default ignore"
+            );
+        }
+        for rules in [IgnoreRules::default(), rules_for("/vault", "/Users/dan")] {
+            for rel in [
+                ".obsidian/app.json",
+                ".obsidian-window-1/workspace.json",
+                ".trash/deleted.md",
+                "sub/.obsidian/app.json",
+                "sub/.trash/old.md",
+            ] {
+                assert!(!rules.is_ignored(Path::new(rel)), "{rel}");
+            }
+        }
+        // A source can still opt in through its own `.tephraignore`.
+        let opted_in = rules_with(&[".obsidian", ".trash"]);
+        assert!(opted_in.is_ignored(Path::new(".obsidian/app.json")));
+        assert!(opted_in.is_ignored(Path::new(".trash/deleted.md")));
     }
 
     #[test]

@@ -438,28 +438,31 @@ fn run_server(
             registry.set_remote_hub(hub);
         }
 
-        // R8 fix: sweep every registered source's root for stale
-        // `.{name}.tephra-tmp-{n}` leftovers right here, at startup —
-        // see `tephrad::scan::sweep_stale_temp_files`'s doc comment
-        // for why a plain restart otherwise never does this (neither
-        // `SourceRegistry::new` above nor re-registering an
-        // already-registered source walk the filesystem at all, and
-        // `tephractl` has no rescan command either). Runs via
-        // `spawn_blocking`, like every other blocking disk operation
-        // in this file, and a failure here is logged but never a hard
-        // startup failure — a stray temp file left behind by a failed
-        // sweep is a cleanliness issue, not a reason to refuse to
-        // serve.
+        // R8 fix, G4: sweep every registered source's root for stale
+        // `.{name}.tephra-tmp-{n}` leftovers at startup — see
+        // `tephrad::scan::sweep_stale_temp_files`'s doc comment for why a
+        // plain restart otherwise never does this. It is NOT run here:
+        // the server starts answering first, and the sweep (with the
+        // access check and the first graph build) is the first step of
+        // the background startup task below. A failure there is logged,
+        // never a startup failure — a stray temp file left behind is a
+        // cleanliness issue, not a reason to refuse to serve.
         let registry_for_sweep = registry.clone();
-        let sweep_outcome = tokio::task::spawn_blocking(move || {
+        let sweep_task = move || {
             // E13: before touching any source tree, mark the sources
             // whose root the OS won't list (Full Disk Access not
             // granted) as `permission_denied`, so `source.list` says
-            // so from the first request. This changes no cached row.
+            // so as early as it can. This changes no cached row.
             if let Err(e) = registry_for_sweep.refresh_access() {
                 tracing::warn!(error = %e, "failed to check source access at startup");
             }
-            let rows = registry_for_sweep.list().map_err(|e| e.to_string())?;
+            let rows = match registry_for_sweep.list() {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to list sources for the startup temp-file sweep");
+                    return;
+                }
+            };
             for row in rows {
                 // A remote source has no folder on disk to sweep.
                 if row.is_remote() {
@@ -487,34 +490,20 @@ fn run_server(
                     }
                 }
             }
-            Ok::<(), String>(())
-        })
-        .await;
-        match sweep_outcome {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "failed to list sources for the startup temp-file sweep");
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "startup temp-file sweep task panicked");
-            }
-        }
-
-        let shared_graph = {
-            let graph_cache = match tephra_cache::Cache::open(cache_path) {
-                Ok(c) => c,
-                Err(e) => return (fail(stage::CACHE, e), None),
-            };
-            match tephra_graph::UnitGraph::build_from_cache(&graph_cache) {
-                Ok(g) => Arc::new(tephrad::rpc::backend::SharedGraph::new(g)),
-                Err(e) => return (fail(stage::CACHE, e), None),
-            }
         };
+
+        // G4: the graph starts empty and is built from the cache by the
+        // background startup task, so the server answers at once however
+        // large the cache is. Until that build finishes (and after each
+        // later refresh) a graph query sees what the graph holds then.
+        let shared_graph = Arc::new(tephrad::rpc::backend::SharedGraph::new(
+            tephra_graph::UnitGraph::new(),
+        ));
         let graph_refresh = tephrad::rpc::backend::GraphRefresh::new(
             shared_graph.clone(),
             cache_path.to_path_buf(),
         );
-
+        let startup_graph_refresh = graph_refresh.clone();
         let refactor_engine = Arc::new(tephrad::refactor::RefactorEngine::new(
             shared_graph.clone() as Arc<dyn GraphBackend>,
             registry.clone() as Arc<dyn SourceBackend>,
@@ -601,20 +590,38 @@ fn run_server(
             shutdown_rx.clone(),
         ));
 
-        // E11: redo, from the top, every scan that started and never
-        // finished (a kill mid-scan, or a source emptied by a schema
-        // rebuild). Runs in the background so the daemon answers
-        // requests meanwhile, one source at a time; each success sends
-        // a `source_changed` event, which the forwarder above turns
-        // into a graph refresh. Joined at shutdown below, so no scan
-        // thread outlives the registry. A scan already running when a
-        // shutdown arrives is not interrupted, but no further source
-        // is started; whatever is left stays unfinished and is redone
-        // on the next start.
+        // E11, G4: resume every scan that started and never finished (a
+        // kill mid-scan, or a source emptied by a schema rebuild), and
+        // every removal `source.unregister` had started. Runs in the
+        // background so the daemon answers requests meanwhile. The resume
+        // only QUEUES: each unfinished scan becomes an incremental job on
+        // the bounded scan pool (progress in `source.list`, one
+        // `source_changed` push when it finishes, which the forwarder
+        // above turns into a graph refresh), and each tombstoned source a
+        // purge on the purge worker. A shutdown tells both to stop at
+        // their next file or batch (`begin_shutdown` below) and the
+        // registry joins them when it is dropped, so no worker outlives
+        // it; whatever is left stays unfinished or tombstoned and is
+        // resumed on the next start.
         let rescan_registry = registry.clone();
         let rescan_shutdown_rx = shutdown_rx.clone();
         let resume_fixes = fix_engine.clone();
         let rescan_handle = tokio::task::spawn_blocking(move || {
+            // G4: the first steps the server no longer waits for: the
+            // access check and temp-file sweep, then the first graph
+            // build from the cache.
+            sweep_task();
+            if !*rescan_shutdown_rx.borrow() {
+                if let Err(e) = startup_graph_refresh.refresh() {
+                    tracing::warn!(error = %e, "failed to build the in-memory graph at startup");
+                }
+            }
+            // G3, E3: queue the purge of every source `source.unregister`
+            // had removed and a restart cut short. It only queues; the
+            // purge worker deletes in small batches in the background.
+            if let Err(e) = rescan_registry.resume_purges() {
+                tracing::warn!(error = %e, "could not resume interrupted source removals");
+            }
             let outcomes = rescan_registry.rescan_unfinished(|| *rescan_shutdown_rx.borrow());
             // G5: with the unfinished scans redone, catch each source up
             // with what changed on disk while the daemon was down, then
@@ -660,6 +667,13 @@ fn run_server(
         {
             tracing::error!("server error: {e}");
         }
+
+        // G4: tell the background scans and the purge worker to stop at
+        // their next file or batch right away, so the waits below do not
+        // sit behind a long walk or delete. What they leave stays
+        // unfinished (scan) or tombstoned (purge) and is resumed by the
+        // next start; the registry joins them when it is dropped.
+        registry.begin_shutdown();
 
         // R8: join the forwarder task (it will already have observed
         // `shutdown_rx` by now, since `axum::serve` above only returned

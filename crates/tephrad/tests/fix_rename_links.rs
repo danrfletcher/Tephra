@@ -47,8 +47,12 @@ fn world(files: &[(&str, &str)], other_files: &[(&str, &str)]) -> World {
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("notes", notes.root()).expect("notes");
-    registry.register("other", other.root()).expect("other");
+    registry
+        .register_and_wait("notes", notes.root())
+        .expect("notes");
+    registry
+        .register_and_wait("other", other.root())
+        .expect("other");
     World {
         notes,
         other,

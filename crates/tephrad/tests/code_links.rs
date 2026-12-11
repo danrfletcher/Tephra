@@ -107,10 +107,10 @@ fn world(extra: impl FnOnce(&fixtures::TempSource)) -> World {
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
     registry
-        .register("notes", vault.root())
+        .register_and_wait("notes", vault.root())
         .expect("register notes");
     registry
-        .register("tephra", repo.root())
+        .register_and_wait("tephra", repo.root())
         .expect("register tephra");
     World {
         vault,
@@ -430,8 +430,8 @@ fn f4_a_full_scan_and_a_rescan_never_write_to_a_code_file() {
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("notes", vault.root()).unwrap();
-    let stats = registry.register("tephra", repo.root()).unwrap();
+    registry.register_and_wait("notes", vault.root()).unwrap();
+    let stats = registry.register_and_wait("tephra", repo.root()).unwrap();
     assert_eq!(stats.links_written, 5, "one comment link per code file");
     registry.rescan("tephra").unwrap();
 
@@ -513,9 +513,9 @@ fn e12_a_15_mb_single_line_minified_js_is_skipped_quickly_and_does_not_lose_the_
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("notes", vault.root()).unwrap();
+    registry.register_and_wait("notes", vault.root()).unwrap();
     let started = Instant::now();
-    registry.register("tephra", repo.root()).unwrap();
+    registry.register_and_wait("tephra", repo.root()).unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(60),
         "the scan took {:?}",

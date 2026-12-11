@@ -31,6 +31,51 @@ use tephrad::rpc::backend::{
 use tephrad::rpc::server::{build_router, AppState};
 use tokio::net::TcpListener;
 
+/// Polls `source.list` until none of `names` still reports `index_done`
+/// (G6: a local source's initial scan runs after `source.register` has
+/// returned), then rebuilds the graph by hand: this file wires no
+/// forwarder task, which is what rebuilds it in the daemon when a scan
+/// finishes (`forward.rs`; `async_local_register.rs` covers that path).
+async fn wait_until_indexed(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    names: &[&str],
+    graph_refresh: &GraphRefresh,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let list = client
+            .post(url)
+            .bearer_auth(token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 90, "method": "source.list", "params": {} }))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let rows = list["result"].as_array().expect("source.list result");
+        let busy = rows.iter().any(|r| {
+            names.contains(&r["name"].as_str().unwrap_or(""))
+                && (r.get("index_done").is_some() || r.get("index_total").is_some())
+        });
+        if !busy && names.iter().all(|n| rows.iter().any(|r| r["name"] == *n)) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "indexing did not finish: {list:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let refresh = graph_refresh.clone();
+    tokio::task::spawn_blocking(move || refresh.refresh())
+        .await
+        .unwrap()
+        .expect("refresh the graph");
+}
+
 #[tokio::test]
 async fn registering_a_source_over_rpc_makes_it_resolvable_on_the_same_running_daemon() {
     let fixture = fixtures::vault_fixture();
@@ -52,6 +97,7 @@ async fn registering_a_source_over_rpc_makes_it_resolvable_on_the_same_running_d
     let initial_graph = UnitGraph::build_from_cache(&graph_cache).expect("build initial graph");
     let shared_graph = Arc::new(SharedGraph::new(initial_graph));
     let graph_refresh = GraphRefresh::new(shared_graph.clone(), cache_path.clone());
+    let refresher = graph_refresh.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -105,8 +151,11 @@ async fn registering_a_source_over_rpc_makes_it_resolvable_on_the_same_running_d
         .json::<serde_json::Value>()
         .await
         .unwrap();
-    assert_eq!(register["result"]["units_written"], json!(2));
-    assert_eq!(register["result"]["links_written"], json!(1));
+    // G1: the call returns before the folder is indexed: zeroed counts,
+    // `active`, no files processed yet.
+    assert_eq!(register["result"]["units_written"], json!(0));
+    assert_eq!(register["result"]["status"], json!("active"));
+    wait_until_indexed(&client, &url, &token, &["notes"], &refresher).await;
 
     // GP4/GP5: resolve a link into the just-registered source, on the
     // very same running server, with no restart in between — this is
@@ -181,6 +230,7 @@ async fn concurrent_source_register_calls_leave_both_sources_resolvable() {
     let initial_graph = UnitGraph::build_from_cache(&graph_cache).expect("build initial graph");
     let shared_graph = Arc::new(SharedGraph::new(initial_graph));
     let graph_refresh = GraphRefresh::new(shared_graph.clone(), cache_path.clone());
+    let refresher = graph_refresh.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -229,7 +279,8 @@ async fn concurrent_source_register_calls_leave_both_sources_resolvable() {
         .json::<serde_json::Value>()
         .await
         .unwrap();
-    assert_eq!(base_result["result"]["units_written"], json!(600));
+    assert_eq!(base_result["result"]["status"], json!("active"));
+    wait_until_indexed(&client, &url, &token, &["base"], &refresher).await;
 
     // `alpha` and `beta`: one tiny file each, registered concurrently.
     let alpha = tempfile::tempdir().expect("alpha vault");
@@ -281,8 +332,9 @@ async fn concurrent_source_register_calls_leave_both_sources_resolvable() {
     let (alpha_result, beta_result) = tokio::join!(alpha_task, beta_task);
     let alpha_result = alpha_result.expect("alpha register task must not panic");
     let beta_result = beta_result.expect("beta register task must not panic");
-    assert_eq!(alpha_result["result"]["units_written"], json!(1));
-    assert_eq!(beta_result["result"]["units_written"], json!(1));
+    assert_eq!(alpha_result["result"]["status"], json!("active"));
+    assert_eq!(beta_result["result"]["status"], json!("active"));
+    wait_until_indexed(&client, &url, &token, &["alpha", "beta"], &refresher).await;
 
     // All three sources must be resolvable on this same running
     // daemon, no matter which concurrent rebuild happened to finish
@@ -356,7 +408,7 @@ fn concurrent_refreshes_across_many_threads_never_lose_a_committed_source() {
         .expect("write base fixture file");
     }
     registry
-        .register("base", base.path())
+        .register_and_wait("base", base.path())
         .expect("register base");
     graph_refresh
         .refresh()
@@ -384,7 +436,7 @@ fn concurrent_refreshes_across_many_threads_never_lose_a_committed_source() {
             let name = format!("s{i}");
             std::thread::spawn(move || {
                 barrier.wait();
-                registry.register(&name, &root).expect("register");
+                registry.register_and_wait(&name, &root).expect("register");
                 graph_refresh.refresh().expect("refresh");
             })
         })
@@ -447,8 +499,12 @@ async fn non_markdown_prose_units_are_backlinks_of_a_markdown_target_and_resolve
     let registry = Arc::new(
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry"),
     );
-    registry.register("a", a.root()).expect("register a");
-    registry.register("b", b.root()).expect("register b");
+    registry
+        .register_and_wait("a", a.root())
+        .expect("register a");
+    registry
+        .register_and_wait("b", b.root())
+        .expect("register b");
 
     let graph_cache = Cache::open(&cache_path).expect("open cache for graph");
     let shared_graph = Arc::new(SharedGraph::new(

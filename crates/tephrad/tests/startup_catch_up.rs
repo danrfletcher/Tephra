@@ -167,8 +167,12 @@ impl World {
         {
             let registry = SourceRegistry::new(Cache::open(&cache_path).expect("open cache"))
                 .expect("registry");
-            registry.register("notes", notes.root()).expect("notes");
-            registry.register("tephra", tephra.root()).expect("tephra");
+            registry
+                .register_and_wait("notes", notes.root())
+                .expect("notes");
+            registry
+                .register_and_wait("tephra", tephra.root())
+                .expect("tephra");
         }
         World {
             notes,
@@ -1222,13 +1226,15 @@ fn fr4_after_a_schema_rebuild_nothing_is_paired_and_a_vanished_file_is_logged_on
     let weekly = w.text("Weekly Review.md");
 
     let (registry, engine) = w.registry();
-    registry.rescan_unfinished(|| false);
+    registry.rescan_unfinished_and_wait(|| false);
     let outcomes = registry.start_all(|| false);
 
+    // The resumed scan of `notes` (G4) started its watcher when it
+    // finished, so the boot finds it already watched.
     assert!(
         matches!(
             outcomes.iter().find(|(n, _)| n == "notes").unwrap().1,
-            BootOutcome::CaughtUp { paths: 0 }
+            BootOutcome::Watching
         ),
         "{outcomes:?}"
     );
@@ -1272,15 +1278,19 @@ fn an_unfinished_source_is_rescanned_first_and_never_paired() {
     let weekly = w.text("Weekly Review.md");
     let (registry, engine) = w.registry();
 
-    let rescanned = registry.rescan_unfinished(|| false);
+    let rescanned = registry.rescan_unfinished_and_wait(|| false);
     let outcomes = registry.start_all(|| false);
 
     assert_eq!(rescanned.len(), 1, "only the unfinished source");
     assert!(w.indexed("notes", "Plan.md") && !w.indexed("notes", "Training Plan.md"));
+    // The resumed source was watched by its own scan (G4); the others
+    // are caught up by the boot.
     assert!(
-        outcomes
-            .iter()
-            .all(|(_, o)| *o == BootOutcome::CaughtUp { paths: 0 }),
+        outcomes.iter().all(|(n, o)| if n == "notes" {
+            *o == BootOutcome::Watching
+        } else {
+            *o == BootOutcome::CaughtUp { paths: 0 }
+        }),
         "{outcomes:?}"
     );
     std::thread::sleep(NEGATIVE_WAIT);

@@ -475,7 +475,7 @@ fn a_new_source_with_the_old_parents_name_does_not_make_the_orphan_promoted_agai
     std::fs::write(elsewhere.path().join("O.md"), "# o\n").unwrap();
     std::fs::write(elsewhere.path().join("outer/Mine.md"), "# mine\n").unwrap();
     d.registry
-        .register("notes", elsewhere.path())
+        .register_and_wait("notes", elsewhere.path())
         .expect("register the new notes");
 
     let texts = |d: &Daemon| (d.text("outer/Top.md"), d.text("outer/inner/Deep.md"));
@@ -589,9 +589,11 @@ fn f10_register_still_refuses_nested_and_ancestor_roots_after_unpromote_and_repr
     promote(&d);
     let nested = d
         .registry
-        .register("nested", d.notes_root().join("crates/tephrad/src"));
+        .register_and_wait("nested", d.notes_root().join("crates/tephrad/src"));
     assert!(nested.is_err(), "inside the promoted source");
-    let ancestor = d.registry.register("anc", d.notes.root().parent().unwrap());
+    let ancestor = d
+        .registry
+        .register_and_wait("anc", d.notes.root().parent().unwrap());
     assert!(ancestor.is_err(), "above everything");
     d.close();
 }

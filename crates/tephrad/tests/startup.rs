@@ -130,6 +130,28 @@ impl TephradProcess {
         }
     }
 
+    /// Waits until the log holds `count` `scan_complete` lines. `source.register`
+    /// answers as soon as the scan is queued (it runs in the background), so
+    /// a test that stops the daemon and expects the index on disk waits for
+    /// the scan first; a SIGTERM cancels one still running.
+    fn wait_for_scans_complete(&self, count: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let done = self
+                .stderr_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.contains("scan_complete"))
+                .count();
+            if done >= count {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
     /// Polls the captured stderr lines for one containing `needle`, up
     /// to `timeout`. All of `tephrad`'s startup-stage logging goes to
     /// stderr regardless of level (see `init_tracing` in `main.rs`).
@@ -1743,6 +1765,11 @@ fn restart_with_an_unreadable_source_root_lists_it_as_permission_denied_and_keep
         vault.path().display()
     );
     assert!(rpc(&first, register).contains("units_written"));
+    assert!(
+        first.wait_for_scans_complete(1, Duration::from_secs(30)),
+        "the scan did not finish: {:?}",
+        first.captured_stderr_lines()
+    );
     assert!(rpc(&first, list_body.to_string()).contains("\"status\":\"active\""));
     assert_eq!(first.terminate_and_wait(Duration::from_secs(5)), Some(0));
 
@@ -1817,6 +1844,11 @@ fn a_restart_over_a_changed_tree_catches_up_after_listening_and_keeps_the_log_or
     let mut first = start_and_wait_listening(home.path(), &config_path);
     assert!(rpc(&first, register("notes", notes.path())).contains("units_written"));
     assert!(rpc(&first, register("repo", repo.path())).contains("units_written"));
+    assert!(
+        first.wait_for_scans_complete(2, Duration::from_secs(30)),
+        "the scans did not finish: {:?}",
+        first.captured_stderr_lines()
+    );
     assert_eq!(first.terminate_and_wait(Duration::from_secs(5)), Some(0));
 
     // While the daemon is down.

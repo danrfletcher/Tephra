@@ -29,6 +29,7 @@ fn source_add_sends_register_with_name_and_path_and_renders_stats() {
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: "/home/dan/Notes".to_string(),
+            no_wait: false,
         },
         false,
         &client,
@@ -58,6 +59,7 @@ fn source_add_json_flag_prints_raw_result_byte_for_byte() {
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: "/home/dan/Notes".to_string(),
+            no_wait: false,
         },
         true,
         &client,
@@ -81,6 +83,7 @@ fn source_add_duplicate_name_error_is_reported_clearly() {
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: "/home/dan/Notes".to_string(),
+            no_wait: false,
         },
         false,
         &client,
@@ -909,5 +912,109 @@ fn source_remove_other_refusals_still_read_as_errors() {
         outcome.stderr.starts_with("tephractl: could not delete"),
         "{}",
         outcome.stderr
+    );
+}
+
+// ---- PR-4 G2: a local source still being scanned ------------------------------
+
+fn list_local_indexing(command: &Command, json: bool) -> (commands::CommandOutcome, MockServer) {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_list_local_indexing"),
+    }]);
+    let client = client_for(&server);
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(command, json, &client, &mut stdin);
+    (outcome, server)
+}
+
+#[test]
+fn source_list_shows_indexing_done_total_for_a_scanning_local_row_byte_for_byte() {
+    let (outcome, server) = list_local_indexing(&Command::SourceList, false);
+
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        load_expected("source_list_local_indexing_rendered")
+    );
+    assert_eq!(outcome.stderr, "");
+    // The wire row said `active`: the client reads the counters, not a
+    // local `indexing` status.
+    let fixture = load_fixture("source_list_local_indexing");
+    assert_eq!(fixture["result"][1]["status"], "active");
+    assert_eq!(server.received()[0].body["method"], "source.list");
+}
+
+#[test]
+fn status_shows_the_same_indexing_row_under_the_daemon_address() {
+    let (outcome, server) = list_local_indexing(&Command::Status, false);
+
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(
+        outcome.stdout,
+        format!(
+            "Daemon address: {}\nDaemon uptime: unavailable (tephrad does not expose an uptime RPC method)\n{}",
+            server.addr,
+            load_expected("source_list_local_indexing_rendered")
+        )
+    );
+}
+
+#[test]
+fn source_list_json_of_a_scanning_row_is_the_daemons_answer_untouched() {
+    let (outcome, _server) = list_local_indexing(&Command::SourceList, true);
+
+    let fixture = load_fixture("source_list_local_indexing");
+    let expected = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&fixture["result"]).unwrap()
+    );
+    assert_eq!(outcome.stdout, expected);
+    assert!(outcome.stdout.contains("\"status\": \"active\""));
+    assert!(!outcome.stdout.contains("indexing\""));
+}
+
+#[test]
+fn a_local_row_that_is_not_scanning_prints_as_before_and_an_offline_one_keeps_its_marker() {
+    // No counters: the plain table, byte for byte. Counters on an `offline`
+    // row do not turn it into `indexing`.
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": [
+        {"name": "notes", "path": "/n", "status": "active", "last_scanned_at": 1},
+        {"name": "gone", "path": "/g", "status": "offline", "last_scanned_at": 1,
+         "index_done": 3, "index_total": 9},
+    ]});
+    let server = MockServer::start(vec![Behavior::Respond { status: 200, body }]);
+    let client = client_for(&server);
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(&Command::SourceList, false, &client, &mut stdin);
+
+    assert_eq!(
+        outcome.stdout,
+        "NAME                 STATUS    PATH\n\
+         notes                active    /n\n\
+         gone                 offline   /g (offline)\n"
+    );
+}
+
+#[test]
+fn a_scanning_local_row_sits_in_the_same_table_as_a_remote_one() {
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": [
+        {"name": "big", "path": "/data/big", "status": "active", "last_scanned_at": null,
+         "index_done": 5, "index_total": 9},
+        {"name": "g", "path": "github:o/r", "status": "indexing", "last_scanned_at": null,
+         "kind": "github", "repo": "o/r", "branch": "main", "cache": true,
+         "cache_bytes": 0, "git_bytes": 0, "index_done": 2, "index_total": 3},
+    ]});
+    let server = MockServer::start(vec![Behavior::Respond { status: 200, body }]);
+    let client = client_for(&server);
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(&Command::SourceList, false, &client, &mut stdin);
+
+    assert_eq!(
+        outcome.stdout,
+        "NAME                 STATUS       PATH\n\
+         big                  indexing 5/9 /data/big\n\
+         g                    indexing 2/3 github:o/r\n\
+         \x20                    branch main, cache on, cached 0 bytes, .git 0 bytes, last sync never\n"
     );
 }

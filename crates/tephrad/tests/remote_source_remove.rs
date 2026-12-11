@@ -1264,7 +1264,12 @@ fn after_a_removal_links_to_the_source_are_unresolved_its_backlinks_are_gone_and
     let into_repo = d.ok_when(
         "graph.get_backlinks",
         json!({ "id": "@g:README.md" }),
-        |r| r.as_array().is_some_and(|a| !a.is_empty()),
+        // The vault is indexed in the background (G1): wait for its note's
+        // link, not just for the repo's own.
+        |r| {
+            r.as_array()
+                .is_some_and(|a| a.iter().any(|e| e["from"] == json!("@vault:note.md")))
+        },
     );
     assert!(
         into_repo

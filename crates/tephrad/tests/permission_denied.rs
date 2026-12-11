@@ -70,7 +70,7 @@ fn unreadable_root_rescans_as_permission_denied_with_rows_kept_then_recovers() {
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("notes", fixture.root()).unwrap();
+    registry.register_and_wait("notes", fixture.root()).unwrap();
     assert_eq!(listed_status(&registry, "notes"), "active");
     assert_eq!(unit_count(&cache_path, "notes"), 2);
 
@@ -117,7 +117,7 @@ fn a_root_that_goes_missing_still_reports_offline_not_permission_denied() {
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("notes", fixture.root()).unwrap();
+    registry.register_and_wait("notes", fixture.root()).unwrap();
 
     fs::remove_dir_all(fixture.root()).unwrap();
     registry.rescan("notes").expect("rescan of a missing root");
@@ -136,7 +136,7 @@ fn startup_access_sweep_marks_an_unreadable_source_and_clears_it_when_readable()
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("notes", fixture.root()).unwrap();
+    registry.register_and_wait("notes", fixture.root()).unwrap();
 
     let root = fixture.root().to_path_buf();
     let _restore = RestoreMode(&root);
@@ -158,7 +158,7 @@ fn startup_access_sweep_leaves_a_missing_root_alone() {
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("notes", fixture.root()).unwrap();
+    registry.register_and_wait("notes", fixture.root()).unwrap();
     fs::remove_dir_all(fixture.root()).unwrap();
 
     let marked = registry.refresh_access().expect("sweep");
@@ -183,7 +183,7 @@ fn the_scan_itself_refuses_an_unreadable_root_and_leaves_every_row_in_place() {
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("notes", fixture.root()).unwrap();
+    registry.register_and_wait("notes", fixture.root()).unwrap();
 
     let cache = Cache::open(&cache_path).unwrap();
     let source_id = cache.get_source("notes").unwrap().unwrap().id;
@@ -225,7 +225,10 @@ fn register_of_an_unreadable_path_keeps_todays_message_without_the_privacy_line(
         PathProbe::NotReadable,
         "chmod 000 is EACCES, not the macOS privacy block"
     );
-    let err = registry.register("notes", &root).unwrap_err().to_string();
+    let err = registry
+        .register_and_wait("notes", &root)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("NotReadable"), "{err}");
     assert!(!err.contains("Full Disk Access"), "{err}");
 }

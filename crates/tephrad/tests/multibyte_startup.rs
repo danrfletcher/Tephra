@@ -289,7 +289,9 @@ fn a_non_utf8_file_name_is_skipped_as_before_and_the_rest_is_indexed() {
     let registry =
         tephrad::registry::SourceRegistry::new(tephra_cache::Cache::open(&cache_path).unwrap())
             .unwrap();
-    registry.register("notes", source.root()).expect("register");
+    registry
+        .register_and_wait("notes", source.root())
+        .expect("register");
 
     let cache = tephra_cache::Cache::open(&cache_path).unwrap();
     let row = cache.get_source("notes").unwrap().expect("source row");

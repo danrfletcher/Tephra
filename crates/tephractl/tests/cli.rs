@@ -70,3 +70,9 @@ mod source_add_drive;
 
 #[path = "cli/remote_reference.rs"]
 mod remote_reference;
+
+#[path = "cli/source_add_progress.rs"]
+mod source_add_progress;
+
+#[path = "cli/source_add_sigint.rs"]
+mod source_add_sigint;

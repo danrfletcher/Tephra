@@ -328,8 +328,12 @@ impl Daemon {
             registry.set_rename_fixer(engine.clone());
         }
         engine.set_sink(registry.clone());
-        registry.register("notes", notes.root()).expect("notes");
-        registry.register("other", other.root()).expect("other");
+        registry
+            .register_and_wait("notes", notes.root())
+            .expect("notes");
+        registry
+            .register_and_wait("other", other.root())
+            .expect("other");
         // A watcher that has only just started can miss an event made
         // at once (seen under load), so each source is first shown to
         // be live: a file is written until its event is seen.

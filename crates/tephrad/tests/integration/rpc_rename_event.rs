@@ -49,8 +49,8 @@ impl Rig {
         let dirs = tempfile::tempdir().unwrap();
         let cache_path = dirs.path().join("cache.db");
         let registry = Arc::new(SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap());
-        registry.register("notes", notes.root()).unwrap();
-        registry.register("other", other.root()).unwrap();
+        registry.register_and_wait("notes", notes.root()).unwrap();
+        registry.register_and_wait("other", other.root()).unwrap();
         let writer = Arc::new(FixWriter::with_parts(
             Arc::new(Mutex::new(())),
             Arc::new(RealFs),

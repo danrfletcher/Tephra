@@ -34,10 +34,10 @@ fn two_sources_register_and_scan_fully_independently() {
     let registry = SourceRegistry::new(cache).expect("new registry");
 
     let notes_stats = registry
-        .register("notes", notes_fixture.root())
+        .register_and_wait("notes", notes_fixture.root())
         .expect("register notes");
     let repo_stats = registry
-        .register("atlas-repo", repo_fixture.root())
+        .register_and_wait("atlas-repo", repo_fixture.root())
         .expect("register atlas-repo");
 
     // Each source's own scan sees only its own files — no shared
@@ -132,10 +132,11 @@ fn two_sources_register_concurrently_from_separate_threads() {
     let repo_root = repo_fixture.root().to_path_buf();
 
     let registry_for_notes = std::sync::Arc::clone(&registry);
-    let notes_handle = std::thread::spawn(move || registry_for_notes.register("notes", notes_root));
+    let notes_handle =
+        std::thread::spawn(move || registry_for_notes.register_and_wait("notes", notes_root));
     let registry_for_repo = std::sync::Arc::clone(&registry);
     let repo_handle =
-        std::thread::spawn(move || registry_for_repo.register("atlas-repo", repo_root));
+        std::thread::spawn(move || registry_for_repo.register_and_wait("atlas-repo", repo_root));
 
     let notes_result = notes_handle.join().expect("notes thread panicked");
     let repo_result = repo_handle.join().expect("repo thread panicked");
@@ -170,10 +171,10 @@ fn a_sources_root_disappearing_leaves_the_others_watcher_and_rows_untouched() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", notes_fixture.root())
+        .register_and_wait("notes", notes_fixture.root())
         .expect("register notes");
     registry
-        .register("atlas-repo", repo_fixture.root())
+        .register_and_wait("atlas-repo", repo_fixture.root())
         .expect("register atlas-repo");
 
     // Simulate notes's host crashing/unmounting: its root vanishes
@@ -236,10 +237,10 @@ fn removing_one_source_leaves_the_others_watcher_and_rows_untouched() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", notes_fixture.root())
+        .register_and_wait("notes", notes_fixture.root())
         .expect("register notes");
     registry
-        .register("atlas-repo", repo_fixture.root())
+        .register_and_wait("atlas-repo", repo_fixture.root())
         .expect("register atlas-repo");
 
     // "Crash/removal" of `notes`.
@@ -345,7 +346,7 @@ fn every_non_ignored_file_is_a_unit_with_its_kind_and_only_prose_and_code_have_r
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
 
     let stats = registry
-        .register("kinds", fixture.root())
+        .register_and_wait("kinds", fixture.root())
         .expect("register");
     assert_eq!(stats.units_written, fixtures::KINDS_EXPECTED.len());
     // Files under an ignored *directory* (`.venv`, `__pycache__`) are
@@ -461,7 +462,7 @@ fn a_scan_never_writes_into_a_source_file() {
         SourceRegistry::new(Cache::open(cache_dir.path().join("cache.db")).expect("open cache"))
             .expect("registry");
     registry
-        .register("kinds", fixture.root())
+        .register_and_wait("kinds", fixture.root())
         .expect("register");
     registry.rescan("kinds").expect("rescan");
     let after = snapshot(fixture.root());
@@ -484,7 +485,7 @@ fn a_real_scan_of_a_mixed_format_tree_gives_the_expected_rows_and_writes_nothing
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
     let stats = registry
-        .register("prose", fixture.root())
+        .register_and_wait("prose", fixture.root())
         .expect("register");
     assert_eq!(
         stats.units_written,
@@ -570,7 +571,9 @@ fn utf16_bom_prose_parses_the_same_as_its_utf8_copy() {
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("u", fixture.root()).expect("register");
+    registry
+        .register_and_wait("u", fixture.root())
+        .expect("register");
 
     let utf8 = fixtures::unit_rows(&cache_path, "u", "utf8.txt").unwrap();
     assert_eq!(utf8.kind, "prose");
@@ -599,7 +602,9 @@ fn prose_that_is_not_utf8_or_bom_utf16_is_not_parsed() {
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("l", fixture.root()).expect("register");
+    registry
+        .register_and_wait("l", fixture.root())
+        .expect("register");
 
     let ok = fixtures::unit_rows(&cache_path, "l", "ok.txt").unwrap();
     assert_eq!(ok.links.len(), 1);
@@ -622,7 +627,9 @@ fn an_empty_or_whitespace_only_prose_file_is_a_unit_with_no_rows_in_every_format
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("e", fixture.root()).expect("register");
+    registry
+        .register_and_wait("e", fixture.root())
+        .expect("register");
 
     for name in ["e.md", "e.txt", "e.org", "e.rst", "e.adoc"] {
         for path in [name.to_string(), format!("w-{name}")] {
@@ -664,7 +671,9 @@ fn malformed_prose_never_fails_the_scan() {
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    let stats = registry.register("m", fixture.root()).expect("register");
+    let stats = registry
+        .register_and_wait("m", fixture.root())
+        .expect("register");
     assert_eq!(stats.units_written, 8);
     assert!(fixtures::unit_rows(&cache_path, "m", "ok.txt").is_some());
     registry.unregister("m").expect("unregister");
@@ -708,8 +717,12 @@ fn the_same_id_in_two_files_of_one_source_gives_two_rows_and_a_third_source_is_n
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("repo", repo.root()).expect("register");
-    registry.register("third", other.root()).expect("register");
+    registry
+        .register_and_wait("repo", repo.root())
+        .expect("register");
+    registry
+        .register_and_wait("third", other.root())
+        .expect("register");
 
     assert_eq!(
         blocks_with_id_rows(&cache_path, "repo", "k3f9a2"),
@@ -751,7 +764,9 @@ fn two_ids_the_same_in_one_file_are_two_rows_and_a_rescan_does_not_double_them()
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("repo", repo.root()).expect("register");
+    registry
+        .register_and_wait("repo", repo.root())
+        .expect("register");
     let want = [("a.rs".to_string(), 2), ("a.rs".to_string(), 4)];
     assert_eq!(blocks_with_id_rows(&cache_path, "repo", "k3f9a2"), want);
     registry.rescan("repo").expect("rescan");
@@ -771,7 +786,9 @@ fn a_language_without_a_grammar_and_a_non_code_kind_get_no_symbols() {
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("repo", repo.root()).expect("register");
+    registry
+        .register_and_wait("repo", repo.root())
+        .expect("register");
     let cache = Cache::open(&cache_path).unwrap();
     let source_id = cache.get_source("repo").unwrap().unwrap().id;
     for (rel, kind, symbols) in [
@@ -808,7 +825,9 @@ fn a_half_written_code_file_never_fails_the_scan_and_keeps_the_symbols_before_th
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    let stats = registry.register("repo", repo.root()).expect("register");
+    let stats = registry
+        .register_and_wait("repo", repo.root())
+        .expect("register");
     assert_eq!(stats.units_written, 3);
     let cache = Cache::open(&cache_path).unwrap();
     let source_id = cache.get_source("repo").unwrap().unwrap().id;
@@ -865,8 +884,12 @@ fn two_sources_with_a_file_in_the_first() -> (
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("notes", notes.root()).expect("notes");
-    registry.register("other", other.root()).expect("other");
+    registry
+        .register_and_wait("notes", notes.root())
+        .expect("notes");
+    registry
+        .register_and_wait("other", other.root())
+        .expect("other");
     (notes, other, cache_dir, cache_path, registry)
 }
 

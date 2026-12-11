@@ -23,6 +23,7 @@ fn drive(name: &str, folder: &str) -> Command {
     Command::SourceAddDrive {
         name: name.to_string(),
         folder: folder.to_string(),
+        no_wait: false,
     }
 }
 
@@ -110,6 +111,7 @@ fn one_argument_after_drive_adds_a_local_source_named_drive() {
         Command::SourceAdd {
             name: "drive".to_string(),
             path: "/home/dan/drive-notes".to_string(),
+            no_wait: false,
         }
     );
     assert!(
@@ -136,6 +138,7 @@ fn other_names_and_the_github_form_are_untouched() {
         Command::SourceAdd {
             name: "drive-notes".to_string(),
             path: "/p".to_string(),
+            no_wait: false,
         }
     );
     assert!(matches!(
@@ -224,4 +227,92 @@ fn source_list_shows_indexing_progress_then_the_rate_limit_note_and_no_git_or_br
 fn the_usage_text_documents_the_drive_form() {
     assert!(cli::USAGE.contains("tephractl source add drive <name> <folder>"));
     assert!(cli::USAGE.contains("DRIVE SOURCES:"));
+}
+
+// ---- PR-4 G2: --no-wait and the watch --------------------------------------
+
+fn terminal_env() -> tephractl::progress::WatchEnv {
+    tephractl::progress::WatchEnv {
+        allow_watch: true,
+        stdout_is_terminal: true,
+        poll_interval: std::time::Duration::ZERO,
+        draw_target: indicatif::ProgressDrawTarget::hidden(),
+        interrupt: std::sync::Arc::new(tephractl::progress::NoInterrupt),
+        exit_on_interrupt: false,
+        unwatched: tephractl::progress::Unwatched::NoWaitLine,
+    }
+}
+
+#[test]
+fn drive_no_wait_prints_the_registered_line_after_one_add_call() {
+    let parsed = run(&["source", "add", "drive", "gdrive", "Notes", "--no-wait"]).unwrap();
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_add_drive_success"),
+    }]);
+    let client = RpcClient::new(server.addr.clone(), "test-token".to_string());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = tephractl::progress::run_source_add(
+        &parsed.command,
+        parsed.json,
+        &client,
+        terminal_env(),
+        &mut out,
+        &mut err,
+    );
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Registered source \"gdrive\" at drive:Notes — indexing in background (run tephractl source list)\n"
+    );
+    assert!(err.is_empty());
+    assert_eq!(server.call_count(), 1);
+    assert_eq!(server.received()[0].body["method"], "source.add_drive");
+}
+
+#[test]
+fn drive_watch_ends_with_a_completion_line_once_the_row_stops_indexing() {
+    let parsed = run(&["source", "add", "drive", "gdrive", "Notes"]).unwrap();
+    let row = |status: &str, done: u64| {
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": [{
+            "name": "gdrive", "path": "drive:Notes", "status": status,
+            "last_scanned_at": null, "kind": "drive", "repo": "Notes", "branch": null,
+            "cache": true, "cache_bytes": 0, "git_bytes": 0,
+            "index_done": done, "index_total": 4}]})
+    };
+    let server = MockServer::start(vec![
+        Behavior::Respond {
+            status: 200,
+            body: load_fixture("source_add_drive_success"),
+        },
+        Behavior::Respond {
+            status: 200,
+            body: row("indexing", 2),
+        },
+        Behavior::Respond {
+            status: 200,
+            body: row("active", 4),
+        },
+    ]);
+    let client = RpcClient::new(server.addr.clone(), "test-token".to_string());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = tephractl::progress::run_source_add(
+        &parsed.command,
+        parsed.json,
+        &client,
+        terminal_env(),
+        &mut out,
+        &mut err,
+    );
+
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.ends_with("Indexed source \"gdrive\": 4 files\n"),
+        "{out}"
+    );
+    assert_eq!(server.call_count(), 3);
 }

@@ -59,11 +59,20 @@ const EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// the very next `unit.resolve_link`/`graph.get_*` call on this same
 /// running daemon already sees the update — no restart required.
 const MUTATING_SOURCE_METHODS: &[&str] = &[
-    "source.register",
+    // `source.register` of a local folder is not here (G6): it returns
+    // before the folder is indexed, so there is nothing to rebuild yet. The
+    // `added` push it sends, and the one when its background scan
+    // finishes, reach the graph through the forwarder, off the reply path.
+    // A GitHub or Drive source is added by `source.add_github` /
+    // `source.add_drive` below.
     // PR-5: a GitHub source adds its listing, and its links, to the graph.
     "source.add_github",
     "source.add_drive",
-    "source.unregister",
+    // `source.unregister` is not here (G3, G16): it returns once the source
+    // is tombstoned, which every reader (the graph's rebuild included)
+    // skips; the `removed` push it sends reaches the graph through the
+    // forwarder, off the reply path, and the rows are deleted afterwards
+    // by the purge worker.
     "source.rescan",
     // FR22: a promote re-owns files and rewrites links; the push it sends
     // refreshes the graph too, but the reply must already see it.
@@ -654,6 +663,16 @@ async fn run_socket_loop(mut socket: WebSocket, state: Arc<AppState>, bearer: St
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// G3/G16: `source.unregister` replies once the source is tombstoned,
+    /// so it must not wait for a graph rebuild on the reply path; the
+    /// methods that still do are listed.
+    #[test]
+    fn unregister_does_not_rebuild_the_graph_before_it_replies() {
+        assert!(!MUTATING_SOURCE_METHODS.contains(&"source.unregister"));
+        assert!(MUTATING_SOURCE_METHODS.contains(&"source.rescan"));
+        assert!(MUTATING_SOURCE_METHODS.contains(&"source.promote"));
+    }
 
     /// Records, when it is dropped, how many connections the tracker
     /// still counted.

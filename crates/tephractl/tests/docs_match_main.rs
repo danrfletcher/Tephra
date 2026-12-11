@@ -555,3 +555,18 @@ fn neither_doc_says_remote_sources_are_unbuilt_read_only_or_credential_free() {
         "README.md Status lists remote sources as unbuilt: {status}"
     );
 }
+
+#[test]
+fn no_wait_is_in_the_usage_text_and_the_readme_for_all_three_add_forms() {
+    let readme = doc("README.md");
+    for form in [
+        "source add <name> <path> [--no-wait]",
+        "source add github <name> <owner/repo> [--branch <b>] [--no-wait]",
+        "source add drive <name> <folder> [--no-wait]",
+    ] {
+        assert!(tephractl::cli::USAGE.contains(form), "USAGE lacks {form}");
+        assert!(readme.contains(form), "README.md lacks {form}");
+    }
+    assert!(readme.contains("indexing done/total"));
+    assert!(readme.contains("Ctrl-C"));
+}
