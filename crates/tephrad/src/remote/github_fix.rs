@@ -17,7 +17,7 @@
 //!   whole commit wait), so Dan's working tree and commits are his (F3).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use tephra_cache::{Cache, STATUS_AUTH_REQUIRED, STATUS_OFFLINE, STATUS_SYNCING};
@@ -28,13 +28,14 @@ use tephra_remote::{Conditional, RemoteError};
 
 use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::fixes::remote::{
-    all_wait, by_file, commit_message, GithubFixPort, GithubJob, RowResult,
+    all_wait, by_file, commit_message, GithubFixPort, GithubJob, GithubRow, PinTip, RowResult,
 };
 use crate::refactor::apply_changes_to_content;
 use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
 use crate::remote::clone_state::{safe_branch, snapshot, Git};
 use crate::remote::clone_sync::is_git_clone;
 use crate::remote::poll::{offline_reason, POLL_INTERVAL};
+use crate::remote::write_guard::{self, AccountFile, Verdict};
 use crate::remote_github::{hhmm_utc, printable, RemoteHub, GITHUB_KIND};
 
 /// The mode of a file a commit may change the text of.
@@ -528,6 +529,172 @@ impl GithubFixer {
     }
 }
 
+/// The tips a whole-account job pinned, one per repo, as the rows say them
+/// (`owner/repo@tip,owner/repo@tip`). A job of one repo pins one tip; a job
+/// across repos makes one commit per repo, and a restart must find each by
+/// its own parent.
+fn parse_pins(pinned: Option<&str>) -> BTreeMap<String, String> {
+    pinned
+        .into_iter()
+        .flat_map(|p| p.split(','))
+        .filter_map(|one| one.split_once('@'))
+        .filter(|(repo, tip)| !repo.is_empty() && !tip.is_empty())
+        .map(|(repo, tip)| (repo.to_string(), tip.to_string()))
+        .collect()
+}
+
+fn join_pins(pins: &BTreeMap<String, String>) -> String {
+    pins.iter()
+        .map(|(repo, tip)| format!("{repo}@{tip}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl GithubFixer {
+    /// The commit of a job whose linking files are in a whole-account
+    /// source (PR-6, G4, E3): the files are grouped by the repo their paths
+    /// name, and each repo gets ONE commit of its own files only, with the
+    /// one message every commit of this rename has. A repo with no linking
+    /// file gets no commit and no request. A repo the account may not write
+    /// to (the guard reads it live, once) leaves its rows waiting as
+    /// `read_only` without a request of any other kind, and does not hold
+    /// the other repos back. Results are one per row, in the order of
+    /// `job.rows`.
+    fn commit_account(
+        &self,
+        reg: &Arc<SourceRegistry>,
+        cache: &Cache,
+        job: &GithubJob,
+    ) -> Vec<RowResult> {
+        let Ok(stored) = cache.remote_account_repos(&job.source) else {
+            return all_wait(job, "the cache could not be read", false);
+        };
+        let message = commit_message(&job.entry_old, &job.entry_new);
+        let mut results: Vec<Option<RowResult>> = vec![None; job.rows.len()];
+
+        // The repo of every row, from its path. A file in no stored repo
+        // (the repo left the account since the rename) is refused here,
+        // before any request.
+        let mut repos: BTreeMap<String, (AccountFile, Vec<usize>, Vec<GithubRow>)> =
+            BTreeMap::new();
+        for (i, row) in job.rows.iter().enumerate() {
+            match write_guard::split(&stored, &row.file_path) {
+                Ok(file) => {
+                    let mut in_repo = row.clone();
+                    in_repo.file_path = file.path.clone();
+                    let entry = repos
+                        .entry(file.full_name())
+                        .or_insert_with(|| (file, Vec::new(), Vec::new()));
+                    entry.1.push(i);
+                    entry.2.push(in_repo);
+                }
+                Err(why) => {
+                    results[i] = Some(RowResult::NothingToFix(format!(
+                        "{}: {why}",
+                        printable(&row.file_path)
+                    )));
+                }
+            }
+        }
+
+        let pins = Mutex::new(parse_pins(job.pinned_tip.as_deref()));
+        for (full, (file, at, rows)) in repos {
+            let pin = |tip: &str| {
+                let joined = {
+                    let mut p = pins.lock().unwrap_or_else(|e| e.into_inner());
+                    p.insert(full.clone(), tip.to_string());
+                    join_pins(&p)
+                };
+                (job.pin.0)(&joined);
+            };
+            let sub = GithubJob {
+                source: job.source.clone(),
+                entry_old: job.entry_old.clone(),
+                entry_new: job.entry_new.clone(),
+                rows,
+                resumed: job.resumed,
+                pinned_tip: pins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&full)
+                    .cloned(),
+                pin: PinTip(&pin),
+            };
+            let files: Vec<String> = at.iter().map(|&i| job.rows[i].file_path.clone()).collect();
+            let done = self.commit_repo(reg, cache, &sub, &file, &files, &message);
+            for (i, result) in at.into_iter().zip(done) {
+                results[i] = Some(result);
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| RowResult::NothingToFix("no change".to_string())))
+            .collect()
+    }
+
+    /// One repo's share of [`GithubFixer::commit_account`]. `files` are the
+    /// linking files as the source names them (the clone and the queue of
+    /// edits are looked at by those names); `job.rows` have their path in
+    /// the repo.
+    fn commit_repo(
+        &self,
+        reg: &Arc<SourceRegistry>,
+        cache: &Cache,
+        job: &GithubJob,
+        file: &AccountFile,
+        files: &[String],
+        message: &str,
+    ) -> Vec<RowResult> {
+        let (Ok(repo), Some(branch)) = (file.repo_ref(), file.repo.default_branch.clone()) else {
+            return all_wait(
+                job,
+                format!("{} has no default branch to commit to", file.full_name()),
+                false,
+            );
+        };
+        // Stopped between the commit and the record of it: found by its
+        // parent, as for a single repo (no request unless a run was cut).
+        match reg
+            .runtime
+            .block_on(self.already_made(job, &repo, &branch, message))
+        {
+            Ok(true) => {
+                return job
+                    .rows
+                    .iter()
+                    .map(|row| RowResult::Written {
+                        links: row.edges.len(),
+                    })
+                    .collect()
+            }
+            Ok(false) => {}
+            Err(Failed::Commit(e)) => return self.failure(job, &repo, &branch, &e),
+        }
+        // May the account write here NOW? One live read, before any
+        // request of the write itself (F6).
+        match reg
+            .runtime
+            .block_on(write_guard::check(&*self.hub.adapter, file))
+        {
+            Verdict::Allow => {}
+            Verdict::ReadOnly(why) => return all_wait(job, why.to_string(), false),
+            Verdict::Failed(e) => {
+                return self.failure(job, &repo, &branch, &CommitError::Remote(e));
+            }
+        }
+        if let Some(why) = self.held_by_the_clone(cache, &job.source, &branch, files) {
+            return all_wait(job, why, false);
+        }
+        match reg
+            .runtime
+            .block_on(self.read_and_commit(job, &repo, &branch, message))
+        {
+            Ok(results) => results,
+            Err(Failed::Commit(e)) => self.failure(job, &repo, &branch, &e),
+        }
+    }
+}
+
 impl GithubFixPort for GithubFixer {
     fn is_github(&self, source: &str) -> bool {
         let Some(reg) = self.registry() else {
@@ -572,6 +739,9 @@ impl GithubFixPort for GithubFixer {
         };
         if self.hub.is_removing(&job.source) {
             return all_wait(job, "the source is being removed", false);
+        }
+        if write_guard::is_whole_account(&row) {
+            return self.commit_account(&reg, &cache, job);
         }
         let (Ok(repo), Some(branch)) = (RepoRef::parse(&row.target), row.branch.clone()) else {
             return all_wait(job, "the source names no repository or branch", false);

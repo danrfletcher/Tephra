@@ -13,10 +13,15 @@
 //!   names it, and no Docs API call is made.
 //! - F12: a block ID reads through the API and drops the bytes: an uncached
 //!   file stays `remote` and the cache holds no more bytes than before.
+//! - The same for a WHOLE-ACCOUNT GitHub source (PR-6): every write is a
+//!   git-data call or a ref PATCH of the repo the file is in, history only
+//!   grows in each repo, a repo the account may not write to gets no write
+//!   request at all, and no `.git` appears.
 //! - F9: the test tokens are in no RPC answer, refusal, file of the data
 //!   directory (`cache.db` included).
 #![allow(dead_code)]
 
+mod account_rw_rig;
 mod fixtures;
 mod github_fix_rig;
 mod remote_support;
@@ -300,6 +305,78 @@ fn f2_f3_a_github_rename_fix_after_block_ids_is_still_only_modifications() {
 // ---------------------------------------------------------------------------
 // Drive
 // ---------------------------------------------------------------------------
+
+#[test]
+fn f2_f3_a_whole_account_run_of_block_ids_and_a_rename_fix_only_commits_to_writable_repos() {
+    use account_rw_rig::{Acct, ALPHA, BETA, COURSE, NEW, OLD};
+    let a = Acct::start_with(|gh| gh.set_archived(COURSE, true));
+    let before: BTreeMap<String, Vec<_>> = [ALPHA, BETA, COURSE]
+        .into_iter()
+        .map(|r| (r.to_string(), a.commits(r)))
+        .collect();
+    a.fake.gh.request_log().clear();
+
+    let mut replies = Vec::new();
+    replies.push(a.ensure(&format!("{ALPHA}/docs/guide.md"), 3));
+    replies.push(a.ensure(&format!("{BETA}/docs/guide.md"), 3));
+    replies.push(a.ensure(&format!("{COURSE}/docs/guide.md"), 3)); // read-only
+    assert!(replies[0].get("error").is_none() && replies[1].get("error").is_none());
+    assert!(replies[2].get("error").is_some(), "{}", replies[2]);
+    a.fake.gh.rename_files(ALPHA, "main", &[(OLD, NEW)]);
+    a.fake.gh.bump_pushed_at(ALPHA);
+    a.sync();
+    a.d.wait_for("both fixed", || {
+        (a.fix_commits(ALPHA).len() == 1 && a.fix_commits(BETA).len() == 1).then_some(())
+    });
+
+    // F2: only git-data POSTs and ref PATCHes, each of a writable repo.
+    let writes: Vec<LoggedRequest> = a
+        .fake
+        .gh
+        .request_log()
+        .all()
+        .into_iter()
+        .filter(|r| r.method != "GET")
+        .collect();
+    assert!(!writes.is_empty());
+    for w in &writes {
+        assert!(
+            w.method == "POST" || w.method == "PATCH",
+            "{} {}",
+            w.method,
+            w.path
+        );
+        let repo = [ALPHA, BETA]
+            .into_iter()
+            .find(|r| w.path.starts_with(&format!("/repos/{r}/git/")))
+            .unwrap_or_else(|| panic!("a write outside a writable repo: {} {}", w.method, w.path));
+        let tail = &w.path[format!("/repos/{repo}/git/").len()..];
+        match w.method.as_str() {
+            "POST" => assert!(["blobs", "trees", "commits"].contains(&tail), "{tail}"),
+            _ => assert_eq!(tail, "refs/heads/main"),
+        }
+    }
+    // The archived repo got no write of any kind, and is as it was.
+    assert_eq!(a.writes_to(COURSE), 0, "{:?}", a.writes());
+    assert_eq!(a.commits(COURSE), before[COURSE]);
+    // F3: in each repo the history only grew, each commit on the one before.
+    for repo in [ALPHA, BETA] {
+        let now = a.commits(repo);
+        assert_eq!(&now[..before[repo].len()], &before[repo][..], "{repo}");
+        for pair in now.windows(2) {
+            assert_eq!(
+                pair[1].parent.as_deref(),
+                Some(pair[0].sha.as_str()),
+                "{repo}"
+            );
+        }
+    }
+    // Nothing was kept (F12), no clone (F3), and no token anywhere (F9).
+    assert!(a.cached_files().is_empty(), "{:?}", a.cached_files());
+    assert!(!a.source_dir().join("clone").join(".git").exists());
+    no_token_in(&replies, TOKEN, &a.d.data_dir);
+    a.d.close();
+}
 
 fn drive(f: &tephra_remote::testing::FakeDrive) {
     f.add_folder("fld", "Atlas", None);

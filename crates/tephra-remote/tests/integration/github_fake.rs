@@ -50,6 +50,38 @@ async fn get_repo_reports_existence_and_default_branch() {
 }
 
 #[tokio::test]
+async fn get_repo_reads_the_push_right_and_the_archived_flag() {
+    let env = github_env("ghp_x").await;
+    let info = env.client.get_repo(&env.repo).await.unwrap();
+    assert!(info.can_push, "a repo the token can push to");
+    assert!(!info.archived);
+
+    env.fake.set_can_push("octo/hello", false);
+    let info = env.client.get_repo(&env.repo).await.unwrap();
+    assert!(!info.can_push);
+    assert!(!info.archived);
+
+    env.fake.set_can_push("octo/hello", true);
+    env.fake.set_archived("octo/hello", true);
+    let info = env.client.get_repo(&env.repo).await.unwrap();
+    assert!(info.can_push, "archived is its own flag");
+    assert!(info.archived);
+}
+
+#[tokio::test]
+async fn get_repo_without_permissions_defaults_to_no_push_right() {
+    let env = github_env("ghp_x").await;
+    env.fake.omit_repo_permissions("octo/hello", true);
+    let info = env.client.get_repo(&env.repo).await.unwrap();
+    assert!(
+        !info.can_push,
+        "no `permissions` object is no right to push"
+    );
+    assert!(!info.archived);
+    assert_eq!(info.default_branch, "main");
+}
+
+#[tokio::test]
 async fn list_tree_lists_files_and_directories_with_sizes_and_shas() {
     let env = github_env("ghp_x").await;
     let tree = env.client.list_tree(&env.repo, "main").await.unwrap();

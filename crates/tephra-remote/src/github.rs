@@ -94,13 +94,50 @@ pub struct GithubUser {
 }
 
 /// A repo that exists and is readable with the token.
+///
+/// `can_push` and `archived` are what GitHub says NOW about the token's
+/// right to write to the repo (ticket tephra-3, the write guard of PR-6).
+/// They default to the safe side when the answer omits them: no
+/// `permissions` object means no push right (`can_push` is `false`), so a
+/// guard that reads this never lets a write through on a missing field. An
+/// answer with no `archived` field is a repo that is not archived.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "RepoInfoWire")]
 pub struct RepoInfo {
     pub id: u64,
     pub full_name: String,
     pub default_branch: String,
-    #[serde(default)]
     pub private: bool,
+    /// `permissions.push`; `false` when the answer has no `permissions`.
+    pub can_push: bool,
+    /// The repo is archived (read-only on GitHub); `false` when absent.
+    pub archived: bool,
+}
+
+#[derive(Deserialize)]
+struct RepoInfoWire {
+    id: u64,
+    full_name: String,
+    default_branch: String,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    permissions: Option<PermissionsWire>,
+}
+
+impl From<RepoInfoWire> for RepoInfo {
+    fn from(w: RepoInfoWire) -> Self {
+        RepoInfo {
+            id: w.id,
+            full_name: w.full_name,
+            default_branch: w.default_branch,
+            private: w.private,
+            can_push: w.permissions.is_some_and(|p| p.push),
+            archived: w.archived,
+        }
+    }
 }
 
 /// How many repos one page of [`GithubAdapter::list_account_repos`] holds

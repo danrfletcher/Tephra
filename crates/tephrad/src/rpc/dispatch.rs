@@ -737,7 +737,14 @@ fn block_ensure_id(params: &Value, blocks: &dyn BlockBackend) -> DispatchResult 
         .map(|wire| serde_json::to_value(wire).expect("EnsureIdWire always serializes"))
         .map_err(|e| match e {
             crate::block_id::BlockIdError::InvalidParams(m) => invalid_params(m),
-            crate::block_id::BlockIdError::Refused(m) => (BLOCK_ERROR, m, None),
+            crate::block_id::BlockIdError::Refused(m) => {
+                // A write the account may not make says so in `data.reason`
+                // as well as in the text (`read_only`, PR-6).
+                let data = m
+                    .starts_with(crate::remote::reasons::READ_ONLY)
+                    .then(|| serde_json::json!({"reason": crate::remote::reasons::READ_ONLY}));
+                (BLOCK_ERROR, m, data)
+            }
         })
 }
 

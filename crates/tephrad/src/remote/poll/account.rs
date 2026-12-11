@@ -38,8 +38,14 @@
 //! their empty unit rows, in one transaction), and then read by the first
 //! index's tarball reader ([`crate::remote_github::IndexJob`], run silent:
 //! the poll announces). A repo with no commit (GitHub's 409) is an empty
-//! folder. A rename or a transfer is a removal of the old name and the
-//! addition of the new one: no link is fixed and no fix is logged (F9).
+//! folder. A rename or a transfer of a REPO is a removal of the old name and
+//! the addition of the new one: no link is fixed and no fix is logged (F9).
+//! A file renamed INSIDE a repo that is read again is told from the removal
+//! and the addition of one blob in that repo's own diff, and its links are
+//! fixed as for a single-repo source (G16, PR-6): the links to it in this
+//! repo and in the others of the account are fixed by one commit per repo.
+//! A poll that gets through (a 304 included) tries the fixes that wait for
+//! a sync once each (a repo that was read-only and is writable now).
 //!
 //! # When a repo cannot be read
 //!
@@ -369,15 +375,27 @@ impl PollJob {
         };
         let full = self.account.full_due(started);
         let mut run = Run::default();
+        // The newest fix log entry before this poll fixes its renames: a row
+        // this poll makes is not tried again by the same poll (E15).
+        let mark = self.log_mark().await;
         match self.account_poll(state, &scope, full, &mut run).await {
-            Ok(Done::NotModified) => self.settle(source, state, None).await,
+            Ok(Done::NotModified) => {
+                let step = self.settle(source, state, None).await;
+                self.retry_fixes(mark).await;
+                step
+            }
             Ok(Done::Applied { etag }) => {
                 if full {
                     self.account.full_finished(started);
                 } else if run.denied {
                     self.account.want_full();
                 }
-                self.finish_account(source, state, etag, run.changed).await
+                let step = self.finish_account(source, state, etag, run.changed).await;
+                // The fixes that wait for a sync (a repo that was read-only
+                // and may not be now, a branch that moved) are tried once
+                // each, as for a single repo (PR-6, E3).
+                self.retry_fixes(mark).await;
+                step
             }
             Err(halt) => {
                 if full {
@@ -603,6 +621,13 @@ impl PollJob {
             return Err(Halt::Quiet("the source is gone".to_string()));
         }
         self.drop_copies(&plan, &clone_root).await;
+        // The renames inside THIS repo are logged and fixed (G16, PR-6): a
+        // removed file and an added one of one blob. A file that left one
+        // repo and is in another is two removals and additions, never a
+        // pair, because each repo is looked at alone.
+        if known.is_some() {
+            self.fix_renames(&plan, &items).await;
+        }
         tracing::info!(
             source = %self.name,
             repo = %repo.full_name,

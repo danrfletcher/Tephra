@@ -186,6 +186,9 @@ struct Repo {
     archived: bool,
     /// `permissions.push` in the account list.
     can_push: bool,
+    /// The repo's own answer leaves out `permissions` (as GitHub does for a
+    /// request it does not know the token of).
+    omit_permissions: bool,
     /// `pushed_at` in the account list.
     pushed_at: Option<String>,
     /// Every route of the repo answers this status (a 403 is the SAML kind,
@@ -496,6 +499,7 @@ impl FakeGithub {
                 fork: false,
                 archived: false,
                 can_push: true,
+                omit_permissions: false,
                 pushed_at: Some("2026-01-01T00:00:00Z".to_string()),
                 fail: None,
                 tarball_fail: None,
@@ -523,6 +527,13 @@ impl FakeGithub {
     /// `permissions.push` of the repo in the account list.
     pub fn set_can_push(&self, full_name: &str, can_push: bool) {
         self.repo_mut(full_name, |r| r.can_push = can_push);
+    }
+
+    /// The repo's own answer (`GET /repos/{owner}/{repo}`) leaves out the
+    /// `permissions` object when `omit` is set. The account list is
+    /// untouched.
+    pub fn omit_repo_permissions(&self, full_name: &str, omit: bool) {
+        self.repo_mut(full_name, |r| r.omit_permissions = omit);
     }
 
     /// `pushed_at` of the repo in the account list.
@@ -1175,12 +1186,19 @@ async fn repo_info(
     headers: HeaderMap,
 ) -> Response {
     unwrap(with_repo(&shared, &owner, &repo, |r| {
-        let body = json!({
+        let mut body = json!({
             "id": r.id,
             "full_name": format!("{owner}/{repo}"),
             "default_branch": r.default_branch,
             "private": r.hidden,
+            "archived": r.archived,
+            "permissions": { "admin": false, "push": r.can_push, "pull": true },
         });
+        if r.omit_permissions {
+            if let Some(map) = body.as_object_mut() {
+                map.remove("permissions");
+            }
+        }
         Ok(etagged(
             &headers,
             "application/json",

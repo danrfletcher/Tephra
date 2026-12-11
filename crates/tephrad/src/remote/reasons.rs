@@ -5,8 +5,9 @@
 //! `docs/ARCHITECTURE.md` names: the fourteen reasons the add calls answer
 //! today, then [`READ_ONLY`] and [`ALREADY_COVERED`], which the
 //! whole-account sources (ticket tephra-3) answer: a second whole-account
-//! GitHub add for one login returns [`ALREADY_COVERED`]; no call returns
-//! [`READ_ONLY`] yet. `tests/remote_reason_codes.rs` checks every string against the
+//! GitHub add for one login returns [`ALREADY_COVERED`]; `block.ensure_id`
+//! and a link fix on a repo the account may not write to answer
+//! [`READ_ONLY`] (`remote/write_guard.rs`). `tests/remote_reason_codes.rs` checks every string against the
 //! refusal the real code path gives, and `tests/remote_rpc_reference.rs`
 //! checks that the paragraph names every one.
 //!
