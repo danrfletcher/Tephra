@@ -313,7 +313,7 @@ fn restart_after_a_kill_mid_scan_redoes_the_scan_from_the_top() {
 
     let source_id = {
         let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-        registry.register("kinds", fixture.root()).unwrap();
+        registry.register_and_wait("kinds", fixture.root()).unwrap();
         let id = registry.list().unwrap()[0].id;
         // Nothing unfinished after a clean register: a restart now is a no-op.
         assert!(registry.rescan_unfinished(|| false).is_empty());
@@ -383,7 +383,7 @@ fn an_unfinished_source_whose_root_vanished_goes_offline_and_stays_unfinished() 
     let root = fixture.root().canonicalize().unwrap();
     {
         let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-        registry.register("v", &root).unwrap();
+        registry.register_and_wait("v", &root).unwrap();
     }
     Cache::open(&cache_path)
         .unwrap()

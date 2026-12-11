@@ -104,6 +104,9 @@ struct TestDaemon {
     addr: std::net::SocketAddr,
     token: String,
     _cache_dir: tempfile::TempDir,
+    /// Rebuilds the graph: this harness runs no forwarder, which does it in
+    /// the daemon when a background scan finishes (G1).
+    refresh: GraphRefresh,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -147,6 +150,7 @@ impl TestDaemon {
         let initial_graph = UnitGraph::build_from_cache(&graph_cache).expect("build initial graph");
         let shared_graph = Arc::new(SharedGraph::new(initial_graph));
         let graph_refresh = GraphRefresh::new(shared_graph.clone(), cache_path.clone());
+        let refresh = graph_refresh.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -175,11 +179,45 @@ impl TestDaemon {
             addr,
             token,
             _cache_dir: cache_dir,
+            refresh,
             server,
         }
     }
 
+    /// A local `source.register` returns before the folder is indexed (G1):
+    /// this waits for its scan, then rebuilds the graph, so the tests that
+    /// read the index right after registering still see it.
     async fn call(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let name = params["name"].as_str().map(str::to_string);
+        let reply = self.call_raw(method, params).await;
+        if let (true, Some(name), true) = (
+            method == "source.register",
+            name,
+            reply.get("error").is_none(),
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let list = self.call_raw("source.list", json!({})).await;
+                let busy = list["result"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|r| r["name"] == name.as_str() && r.get("index_total").is_some())
+                });
+                if !busy {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{name} was not indexed in time");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let refresh = self.refresh.clone();
+            tokio::task::spawn_blocking(move || refresh.refresh())
+                .await
+                .unwrap()
+                .expect("refresh the graph");
+        }
+        reply
+    }
+
+    async fn call_raw(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
         let client = reqwest::Client::new();
         let url = format!("http://{}/rpc", self.addr);
         client

@@ -351,6 +351,9 @@ impl SourceBackend for SlowSources {
             links_written: 0,
             tags_written: 0,
             blocks_written: 0,
+            status: None,
+            index_done: None,
+            index_total: None,
         })
     }
 

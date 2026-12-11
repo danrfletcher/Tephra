@@ -65,7 +65,7 @@ fn start_inner(doc: FakeDoc, notes: &[(&str, &str)], extra: impl FnOnce(&FakeDri
             std::fs::write(dir.path().join(rel), text).expect("a note");
         }
         dd.d.registry
-            .register("notes", dir.path())
+            .register_and_wait("notes", dir.path())
             .expect("the local source `notes`");
         dir
     });

@@ -19,6 +19,7 @@ pub mod fix;
 pub mod fixes;
 pub mod forward;
 pub mod ignore;
+pub mod local_scan;
 pub mod refactor;
 pub mod registry;
 pub mod remote;

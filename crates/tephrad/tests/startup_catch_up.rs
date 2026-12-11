@@ -167,8 +167,12 @@ impl World {
         {
             let registry = SourceRegistry::new(Cache::open(&cache_path).expect("open cache"))
                 .expect("registry");
-            registry.register("notes", notes.root()).expect("notes");
-            registry.register("tephra", tephra.root()).expect("tephra");
+            registry
+                .register_and_wait("notes", notes.root())
+                .expect("notes");
+            registry
+                .register_and_wait("tephra", tephra.root())
+                .expect("tephra");
         }
         World {
             notes,

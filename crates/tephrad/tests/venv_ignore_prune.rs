@@ -191,7 +191,9 @@ fn a_fresh_scan_skips_venv_at_any_depth_and_keeps_the_look_alikes() {
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
 
-    let stats = registry.register("fresh", src.root()).expect("register");
+    let stats = registry
+        .register_and_wait("fresh", src.root())
+        .expect("register");
 
     let paths = cached_paths(&cache_path, "fresh");
     assert_venv_free(&paths);
@@ -275,7 +277,9 @@ fn tombstoning_and_batch_deleting_a_scanned_source_leaves_its_files_alone() {
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("gone", src.root()).expect("register");
+    registry
+        .register_and_wait("gone", src.root())
+        .expect("register");
     drop(registry);
 
     let cache = Cache::open(&cache_path).unwrap();

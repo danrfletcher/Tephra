@@ -61,11 +61,11 @@ fn e12_oversized_code_files_are_recorded_without_links_and_without_a_memory_blow
     let cache_dir = tempfile::tempdir().unwrap();
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    registry.register("notes", vault.root()).unwrap();
+    registry.register_and_wait("notes", vault.root()).unwrap();
 
     let baseline = peak_rss_bytes();
     let started = Instant::now();
-    registry.register("tephra", repo.root()).unwrap();
+    registry.register_and_wait("tephra", repo.root()).unwrap();
     let elapsed = started.elapsed();
     let peak = peak_rss_bytes();
 

@@ -443,8 +443,12 @@ fn world() -> World {
     let registry = Arc::new(
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry"),
     );
-    registry.register("notes", notes.root()).expect("notes");
-    registry.register("docs", docs.root()).expect("docs");
+    registry
+        .register_and_wait("notes", notes.root())
+        .expect("notes");
+    registry
+        .register_and_wait("docs", docs.root())
+        .expect("docs");
     World {
         notes,
         docs,

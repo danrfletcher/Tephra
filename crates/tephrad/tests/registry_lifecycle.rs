@@ -33,7 +33,7 @@ fn list_reflects_real_registered_sources_not_a_fixture_array() {
     );
 
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     let sources = registry.list().expect("list");
@@ -66,7 +66,7 @@ fn rescan_transitions_through_stale_back_to_active_and_rewrites_rows() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     // Add a new file directly, bypassing the watcher (no wait/sleep
@@ -109,7 +109,7 @@ fn rescan_on_a_missing_root_marks_the_source_offline_without_erroring() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     std::fs::remove_dir_all(fixture.root()).expect("remove_dir_all");
@@ -139,7 +139,7 @@ fn unregister_is_idempotent_when_called_twice() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     registry.unregister("notes").expect("first unregister");
@@ -186,15 +186,15 @@ fn register_after_promote_still_refuses_nested_and_ancestor_roots() {
     let before = d.registry.list().unwrap().len();
     assert!(d
         .registry
-        .register("n", d.notes.root().join("proj/sub"))
+        .register_and_wait("n", d.notes.root().join("proj/sub"))
         .is_err());
     assert!(d
         .registry
-        .register("n", d.notes.root().join("proj"))
+        .register_and_wait("n", d.notes.root().join("proj"))
         .is_err());
     assert!(d
         .registry
-        .register("n", d.notes.root().parent().unwrap())
+        .register_and_wait("n", d.notes.root().parent().unwrap())
         .is_err());
     assert_eq!(
         d.registry.list().unwrap().len(),

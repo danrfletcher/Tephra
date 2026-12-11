@@ -59,7 +59,12 @@ const EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// the very next `unit.resolve_link`/`graph.get_*` call on this same
 /// running daemon already sees the update — no restart required.
 const MUTATING_SOURCE_METHODS: &[&str] = &[
-    "source.register",
+    // `source.register` of a local folder is not here (G6): it returns
+    // before the folder is indexed, so there is nothing to rebuild yet. The
+    // `added` push it sends, and the one when its background scan
+    // finishes, reach the graph through the forwarder, off the reply path.
+    // A GitHub or Drive source is added by `source.add_github` /
+    // `source.add_drive` below.
     // PR-5: a GitHub source adds its listing, and its links, to the graph.
     "source.add_github",
     "source.add_drive",

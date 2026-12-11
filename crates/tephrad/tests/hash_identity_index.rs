@@ -267,7 +267,7 @@ fn the_real_watcher_refreshes_the_hash_of_only_the_file_that_changed() {
     let cache_path = cache_dir.path().join("cache.db");
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
     let mut events = registry.subscribe();
-    registry.register("notes", fixture.root()).unwrap();
+    registry.register_and_wait("notes", fixture.root()).unwrap();
 
     // The OS reports the fixture's own creation late under load, as a batch
     // that upserts a.md and b.md again (the rows get new ids). Take that as

@@ -222,6 +222,31 @@ pub struct ScanStatsWire {
     pub links_written: usize,
     pub tags_written: usize,
     pub blocks_written: usize,
+    /// Set by `source.register` of a local source only (G1), which
+    /// returns before the folder is indexed: `active` for a source whose
+    /// initial scan was queued, with `index_done`/`index_total` its
+    /// progress at that moment. Left out of every other result, so a
+    /// `source.rescan` reply keeps its wire shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_done: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_total: Option<usize>,
+}
+
+impl ScanStatsWire {
+    /// What `source.register` of a local source answers: the zeroed stats
+    /// of a scan that has not run yet, `status: "active"` and no file
+    /// processed.
+    pub fn registered() -> Self {
+        ScanStatsWire {
+            status: Some("active"),
+            index_done: Some(0),
+            index_total: Some(0),
+            ..ScanStatsWire::default()
+        }
+    }
 }
 
 impl From<ScanStats> for ScanStatsWire {
@@ -233,6 +258,9 @@ impl From<ScanStats> for ScanStatsWire {
             links_written: s.links_written,
             tags_written: s.tags_written,
             blocks_written: s.blocks_written,
+            status: None,
+            index_done: None,
+            index_total: None,
         }
     }
 }
@@ -246,6 +274,15 @@ pub struct SourceRowWire {
     pub path: String,
     pub status: String,
     pub last_scanned_at: Option<i64>,
+    /// A local source's progress while its initial scan has not finished
+    /// (G6), named as a remote row names it: files processed and files
+    /// to process. Left out of a row that is not being indexed (and of
+    /// every remote row, whose own `index_done`/`index_total` come with
+    /// `remote`), and `status` stays `active` while they are present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_done: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_total: Option<usize>,
     /// The remote half of a row: present for a remote source only, and left
     /// out of the JSON for a local one, so a local row keeps its wire shape
     /// byte for byte.
@@ -313,6 +350,8 @@ impl From<SourceRow> for SourceRowWire {
             path: r.path,
             status: status_str(r.status).to_string(),
             last_scanned_at: r.last_scanned_at,
+            index_done: None,
+            index_total: None,
             remote: None,
         }
     }
@@ -320,11 +359,17 @@ impl From<SourceRow> for SourceRowWire {
 
 impl From<SourceListing> for SourceRowWire {
     /// `source.list`'s row: the stored row, with `status` overridden by
-    /// the runtime `permission_denied` value when it applies (E13).
+    /// the runtime `permission_denied` value when it applies (E13), and
+    /// the live indexing progress of a local source whose initial scan
+    /// has not finished (G6; its `status` stays `active`).
     fn from(l: SourceListing) -> Self {
         let status = l.status_str().to_string();
         let mut wire = SourceRowWire::from(l.row);
         wire.status = status;
+        if let Some((done, total)) = l.indexing {
+            wire.index_done = Some(done);
+            wire.index_total = Some(total);
+        }
         if let Some(remote) = l.remote {
             wire.path = format!("{}:{}", remote.kind, remote.repo);
             wire.status = remote.status;
@@ -573,13 +618,15 @@ pub enum UnregisterError {
 
 impl SourceBackend for SourceRegistry {
     fn register(&self, name: &str, root: &str) -> Result<ScanStatsWire, String> {
+        // The folder is indexed in the background (G1): the answer is the
+        // zeroed stats of a scan that has not run yet.
         SourceRegistry::register(self, name, root)
-            .map(ScanStatsWire::from)
+            .map(|_| ScanStatsWire::registered())
             .map_err(registry_err_to_string)
     }
     fn register_checked(&self, name: &str, root: &str) -> Result<ScanStatsWire, PromoteRpcError> {
         SourceRegistry::register(self, name, root)
-            .map(ScanStatsWire::from)
+            .map(|_| ScanStatsWire::registered())
             .map_err(|e| match e {
                 RegistryError::Validation(v) => PromoteRpcError::Refused {
                     reason: v.reason(),
@@ -1195,6 +1242,10 @@ impl FixBackend for FixService {
                 reason: e.reason(),
                 message: e.to_string(),
             }),
+            Err(e @ RegistryError::Indexing { .. }) => Err(PromoteRpcError::Refused {
+                reason: RegistryError::indexing_reason(),
+                message: e.to_string(),
+            }),
             Err(e) => Err(PromoteRpcError::Failed(e.to_string())),
         }
     }
@@ -1214,6 +1265,10 @@ impl FixBackend for FixService {
                 RegistryError::Rename(r) => PromoteRpcError::Refused {
                     reason: r.reason(),
                     message: r.to_string(),
+                },
+                e @ RegistryError::Indexing { .. } => PromoteRpcError::Refused {
+                    reason: RegistryError::indexing_reason(),
+                    message: e.to_string(),
                 },
                 e => PromoteRpcError::Failed(e.to_string()),
             })
@@ -1237,6 +1292,10 @@ fn unpromote_rpc_error(e: RegistryError) -> PromoteRpcError {
         RegistryError::Unpromote(u) => PromoteRpcError::Refused {
             reason: u.reason(),
             message: u.to_string(),
+        },
+        e @ RegistryError::Indexing { .. } => PromoteRpcError::Refused {
+            reason: RegistryError::indexing_reason(),
+            message: e.to_string(),
         },
         e => PromoteRpcError::Failed(e.to_string()),
     }

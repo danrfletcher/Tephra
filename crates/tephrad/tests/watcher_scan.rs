@@ -43,7 +43,7 @@ fn registering_a_vault_source_runs_the_initial_scan_with_expected_rows() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     let stats = registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     // Exactly `one.md` and `two.md` are seen and parsed; the
@@ -78,8 +78,11 @@ fn editing_a_tracked_file_debounces_and_updates_only_that_files_row() {
     let registry = SourceRegistry::new(cache).expect("new registry");
     let mut events = registry.subscribe();
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
+    // The scan's own completion `source_changed` (G1) was sent before
+    // `register_and_wait` returned: it is not the edit's event.
+    while events.try_recv().is_ok() {}
 
     // Edit one.md: drop its wikilink and tag, add a new one instead,
     // so the row's post-edit content is unambiguously distinguishable
@@ -208,7 +211,7 @@ fn creating_a_new_file_in_a_tracked_source_adds_its_row() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     fixture.write("three.md", "# Three\n\nBrand new file with a #fresh tag.\n");
@@ -262,7 +265,7 @@ fn deleting_a_tracked_file_removes_its_row_without_touching_others() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     fixture.remove("two.md");
@@ -301,7 +304,7 @@ fn rescan_after_a_tephraignore_edit_picks_up_the_new_rules_not_a_cached_file_lis
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     let initial = registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
     assert_eq!(
         initial.files_seen, 2,
@@ -353,7 +356,7 @@ fn a_rescans_new_ignore_rules_are_honored_by_the_live_watcher_afterwards() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     let initial = registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
     assert_eq!(
         initial.files_seen, 3,
@@ -456,7 +459,7 @@ fn a_watched_root_removed_out_from_under_the_watcher_marks_the_source_offline() 
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     // Remove the entire watched root out from under the running
@@ -493,7 +496,7 @@ fn moving_a_directory_into_a_tracked_source_indexes_its_files() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     // Build the directory to be moved in *outside* the watched root,
@@ -688,7 +691,7 @@ fn moving_a_directory_out_of_a_tracked_source_removes_its_files_rows() {
 
     let registry = SourceRegistry::new(cache).expect("new registry");
     registry
-        .register("notes", fixture.root())
+        .register_and_wait("notes", fixture.root())
         .expect("register");
 
     let verify_cache = Cache::open(&cache_path).expect("reopen cache");
@@ -799,7 +802,7 @@ fn the_watcher_path_classifies_every_kind_like_the_full_scan_and_flips_a_changed
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
     registry
-        .register("kinds", target.root())
+        .register_and_wait("kinds", target.root())
         .expect("register empty");
 
     let expected: std::collections::BTreeMap<&str, &str> =
@@ -827,7 +830,7 @@ fn the_watcher_path_classifies_every_kind_like_the_full_scan_and_flips_a_changed
     let scan_registry =
         SourceRegistry::new(Cache::open(&scan_path).expect("open")).expect("registry");
     scan_registry
-        .register("kinds", template.root())
+        .register_and_wait("kinds", template.root())
         .expect("register full");
     let via_scan = kinds_in_cache(&scan_path, "kinds");
     assert_eq!(kinds_in_cache(&cache_path, "kinds"), via_scan);
@@ -907,7 +910,7 @@ fn an_org_edit_and_an_rst_delete_through_the_watcher_update_links_headings_and_b
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
     registry
-        .register("prose", fixture.root())
+        .register_and_wait("prose", fixture.root())
         .expect("register");
     let rows = |rel: &str| fixtures::unit_rows(&cache_path, "prose", rel);
 
@@ -1020,7 +1023,9 @@ fn a_txt_that_gains_a_nul_byte_through_the_watcher_loses_its_rows() {
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("n", fixture.root()).expect("register");
+    registry
+        .register_and_wait("n", fixture.root())
+        .expect("register");
     assert_eq!(
         fixtures::unit_rows(&cache_path, "n", "n.txt")
             .unwrap()
@@ -1079,7 +1084,9 @@ fn editing_and_deleting_a_rs_file_through_the_watcher_replaces_then_removes_its_
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("repo", fixture.root()).expect("register");
+    registry
+        .register_and_wait("repo", fixture.root())
+        .expect("register");
     let symbols = |rel: &str| symbols_in_cache(&cache_path, "repo", rel);
     let names = |rel: &str| {
         symbols(rel)
@@ -1181,7 +1188,9 @@ fn the_watcher_keeps_the_block_index_in_step_with_an_edit_a_delete_and_a_rename(
     let cache_path = cache_dir.path().join("cache.db");
     let registry =
         SourceRegistry::new(Cache::open(&cache_path).expect("open cache")).expect("registry");
-    registry.register("n", fixture.root()).expect("register");
+    registry
+        .register_and_wait("n", fixture.root())
+        .expect("register");
     let cache = Cache::open(&cache_path).expect("reopen cache");
     let wait = |what: &str, check: &dyn Fn() -> bool| {
         assert!(wait_until(Duration::from_secs(20), check), "{what}");
@@ -1245,7 +1254,7 @@ fn a_boot_started_watcher_is_paused_resumed_and_stopped_like_a_registered_one() 
     let cache_path = cache_dir.path().join("cache.db");
     {
         let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-        registry.register("notes", fixture.root()).unwrap();
+        registry.register_and_wait("notes", fixture.root()).unwrap();
     }
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
     assert!(
