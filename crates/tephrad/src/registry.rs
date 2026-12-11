@@ -30,6 +30,7 @@ use tephra_cache::{Cache, CacheError, SourceRow, SourceStatus};
 use crate::catch_up::{self, BootHooks};
 use crate::ignore::IgnoreRules;
 use crate::local_scan::{JobOutcome, ScanJob, ScanPool};
+use crate::purge::{self, PurgeBatchHook, PurgeLimits, PurgeOutcome, PurgeQueue};
 use crate::rename_detect::{self, RenameFixer, RenamePool, SourceRenames};
 use crate::scan::{self, ScanError, ScanStats};
 use crate::watcher::{self, WatchError, WatcherHandle};
@@ -1089,6 +1090,7 @@ impl ScanCtx {
             done: &job.done,
             total: &job.total,
             on_chunk: Some(&on_chunk),
+            incremental: job.incremental,
         };
         let stats =
             match scan::scan_source_controlled(&cache, job.source_id, &job.root, &ignore, &ctl) {
@@ -1127,6 +1129,17 @@ impl ScanCtx {
         let recorded = {
             let cache = self.watch.cache.lock().unwrap();
             retry_cache_on_busy(&self.watch.gate, || {
+                // A scan resumed for a source stored `offline` or `stale`
+                // (its root is back, since the scan walked it) ends with
+                // the source `active`, as a rescan does.
+                if let Some(row) = cache.get_source(&job.name)? {
+                    if row.status == SourceStatus::Offline {
+                        cache.transition_source_status(&job.name, SourceStatus::Stale)?;
+                    }
+                    if row.status != SourceStatus::Active {
+                        cache.transition_source_status(&job.name, SourceStatus::Active)?;
+                    }
+                }
                 cache.set_last_scanned(&job.name, now_unix())
             })
         };
@@ -1160,6 +1173,13 @@ impl ScanCtx {
             blocks_written = stats.blocks_written,
             "scan_complete"
         );
+        if job.incremental {
+            tracing::info!(
+                source = %job.name,
+                units_written = stats.units_written,
+                "interrupted scan redone"
+            );
+        }
         let _ = self.watch.events_tx.send(DaemonEvent::SourceChanged {
             source: job.name.clone(),
             paths: Vec::new(),
@@ -1376,6 +1396,13 @@ pub struct SourceRegistry {
     /// The bounded pool of workers that run those scans.
     scans: ScanPool,
     scan_hook: Arc<RwLock<Option<ScanChunkHook>>>,
+    /// The one worker that deletes the rows of tombstoned sources in
+    /// small batches after `source.unregister` returned (G3).
+    purge: PurgeQueue,
+    /// A test seam: called after every purge batch. Never set by the daemon.
+    purge_hook: Arc<RwLock<Option<PurgeBatchHook>>>,
+    /// How big a purge batch is and how long the worker pauses after one.
+    purge_limits: Arc<Mutex<PurgeLimits>>,
     /// Every writer that pauses the watchers around its own writes
     /// (`link.apply_refactor`, `block.ensure_id`) goes through this one
     /// count, see [`SourceRegistry::pause_for_write`].
@@ -1399,20 +1426,11 @@ pub struct SourceRegistry {
 }
 
 impl Drop for SourceRegistry {
-    /// Stops the background scans before the registry's own state goes:
-    /// every unfinished scan is told to stop at its next file, and the
-    /// workers are joined, so no scan outlives the registry and writes
-    /// into a cache that is being closed.
+    /// Stops the background scans and purges before the registry's own
+    /// state goes ([`SourceRegistry::shutdown_background`]), so nothing
+    /// outlives the registry and writes into a cache that is being closed.
     fn drop(&mut self) {
-        for job in self
-            .scan_jobs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-        {
-            job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.scans.shutdown();
+        self.shutdown_background();
     }
 }
 
@@ -1491,6 +1509,29 @@ pub enum BootOutcome {
     Failed(String),
     /// A shutdown arrived first: nothing was written for it.
     Stopped,
+    /// Skipped: its initial or resumed scan is still running. That scan
+    /// walks the source and starts its watcher when it finishes, so there
+    /// is nothing to compare and nothing to watch yet.
+    Indexing,
+}
+
+/// What [`SourceRegistry::rescan_unfinished`] did with one source whose
+/// last scan never finished.
+#[derive(Clone)]
+pub enum ResumedScan {
+    /// Queued on the background scan pool; the job carries its progress and
+    /// can be waited for.
+    Queued(Arc<ScanJob>),
+    /// Not queued: it already has a scan in flight, or it was removed
+    /// meanwhile.
+    AlreadyIndexing,
+    /// Not queued: its root is missing; the source is `offline`, its rows
+    /// kept, its scan still unfinished.
+    Offline,
+    /// Not queued: the OS will not list its root; its rows are kept.
+    PermissionDenied,
+    /// Not queued: its ignore rules could not be read.
+    Failed(String),
 }
 
 /// The writers currently holding the watchers paused, and the paths
@@ -1589,6 +1630,25 @@ impl SourceRegistry {
             hook: Arc::clone(&scan_hook),
         };
         let scans = ScanPool::new(Arc::new(move |job| scan_ctx.run(job)));
+        let purge_hook: Arc<RwLock<Option<PurgeBatchHook>>> = Arc::new(RwLock::new(None));
+        let purge_limits = Arc::new(Mutex::new(PurgeLimits::default()));
+        let purge = {
+            let cache_path = cache_path.clone();
+            let gate = Arc::clone(&gate);
+            let hook = Arc::clone(&purge_hook);
+            let limits = Arc::clone(&purge_limits);
+            PurgeQueue::new(Arc::new(move |source_id, stop| {
+                // The purge has its own connection, like a scan, so it
+                // never takes the shared `cache` lock a request may hold.
+                let cache = match Cache::open(&cache_path) {
+                    Ok(cache) => cache,
+                    Err(e) => return PurgeOutcome::GaveUp(e.to_string()),
+                };
+                let limits = *limits.lock().unwrap_or_else(|p| p.into_inner());
+                let hook = hook.read().unwrap_or_else(|p| p.into_inner()).clone();
+                purge::purge_tombstone(&cache, &gate, source_id, limits, stop, hook.as_ref())
+            }))
+        };
         Ok(SourceRegistry {
             cache,
             cache_path,
@@ -1602,6 +1662,9 @@ impl SourceRegistry {
             scan_jobs,
             scans,
             scan_hook,
+            purge,
+            purge_hook,
+            purge_limits,
             write_pause: Mutex::new(WritePause::default()),
             rename_fixer,
             renames,
@@ -2603,13 +2666,32 @@ impl SourceRegistry {
         }
     }
 
-    /// `source.unregister` (G1): stops the watcher task (if one is
-    /// running — it may not be, e.g. for a source whose watcher
-    /// failed to start) and removes the source's rows from the cache.
-    /// Idempotent: calling this twice on an already-removed source
-    /// returns `Ok(())` both times rather than erroring. Only a call that
-    /// really removed a registered source announces it (G16): one `removed`
-    /// event, and none for an unknown name, since nothing changed.
+    /// `source.unregister` (G1, G3): removes a source from every client's
+    /// view at once and returns; its rows are deleted afterwards, in the
+    /// background. For a local source, in order:
+    ///
+    /// 1. its background scan, if it has one, is cancelled and waited for
+    ///    (an open chunk rolled back), so no chunk of it can be written
+    ///    after the next step;
+    /// 2. its watcher is stopped, its rename-guard entries and its
+    ///    permission-denied mark are dropped;
+    /// 3. the `sources` row is tombstoned in ONE short transaction
+    ///    ([`Cache::tombstone_source`]): every reader skips it from then on,
+    ///    and its name and root are free for a new source that same
+    ///    instant;
+    /// 4. ONE `removed` push is sent (G16; the forwarder rebuilds the
+    ///    graph and broadcasts `graph:changed` off the reply path);
+    /// 5. its id is queued on the purge worker, which deletes the
+    ///    tombstoned source's rows in batches ([`crate::purge`]). A restart
+    ///    before it is done resumes it ([`SourceRegistry::resume_purges`]).
+    ///
+    /// Nothing here walks or deletes the source's rows, so the call does
+    /// not depend on the source's size. Idempotent: an unknown name, or one
+    /// already unregistered, returns `Ok(())` and sends nothing, since
+    /// nothing changed. Files on disk are never touched.
+    ///
+    /// A promoted source is turned back into a folder of its parent by the
+    /// caller first (`unregister_promoted`, run by the RPC layer).
     ///
     /// A remote source with work the remote does not have is refused
     /// ([`RegistryError::UnsentWork`]); [`SourceRegistry::unregister_with`]
@@ -2641,7 +2723,7 @@ impl SourceRegistry {
         }
         // A local source still being indexed: its scan is cancelled and
         // waited for first, so no chunk of it can be written after the
-        // rows are gone.
+        // source is tombstoned.
         self.cancel_scan(name);
         if let Some(running) = self.running.lock().unwrap().remove(name) {
             running.handle.stop();
@@ -2651,16 +2733,91 @@ impl SourceRegistry {
         }
         self.renames.remove_source(name);
         self.set_permission_denied(name, false);
-        let existed = {
+        let tombstoned = {
             let cache = self.cache.lock().unwrap();
-            let existed = cache.get_source(name)?.is_some();
-            retry_cache_on_busy(&self.gate, || cache.delete_source(name))?;
-            existed
+            retry_cache_on_busy(&self.gate, || cache.tombstone_source(name))?
         };
-        if existed {
+        // Only a call that really removed a registered source announces it
+        // and queues a purge; a second call finds nothing to tombstone.
+        if let Some(source_id) = tombstoned {
+            tracing::info!(source = %name, source_id, "source_unregistered");
             self.announce_sources_changed(vec![SourceChange::new(SourceChangeKind::Removed, name)]);
+            self.purge.enqueue(source_id);
         }
         Ok(())
+    }
+
+    /// Queues the purge of every tombstoned source still in the cache
+    /// (E3): what a start does after a restart interrupted the batched
+    /// deletion of a source that `source.unregister` had already removed.
+    /// Returns how many it queued. Returns at once; the worker does the
+    /// deleting.
+    pub fn resume_purges(&self) -> Result<usize, RegistryError> {
+        let ids = Cache::open_read_only(&self.cache_path)?.list_tombstoned_sources()?;
+        let mut queued = 0;
+        for id in ids {
+            if self.purge.enqueue(id) {
+                queued += 1;
+            }
+        }
+        if queued > 0 {
+            tracing::info!(
+                sources = queued,
+                "resuming the removal of unregistered sources"
+            );
+        }
+        Ok(queued)
+    }
+
+    /// How many tombstoned sources wait for, or are in, their purge.
+    pub fn purges_pending(&self) -> usize {
+        self.purge.pending()
+    }
+
+    /// Waits until the purge worker has nothing queued or running, or
+    /// `timeout` passes; `true` when it is idle. For callers (and tests)
+    /// that need the rows to be gone.
+    pub fn wait_for_purges(&self, timeout: std::time::Duration) -> bool {
+        self.purge.wait_idle(timeout)
+    }
+
+    /// Installs (or, with `None`, removes) the hook called after every
+    /// purge batch with the source id and the batch's unit count. A test
+    /// seam; the daemon never sets one.
+    pub fn set_purge_batch_hook(&self, hook: Option<PurgeBatchHook>) {
+        *self.purge_hook.write().unwrap_or_else(|p| p.into_inner()) = hook;
+    }
+
+    /// Replaces the purge's batch size and its pause between batches
+    /// ([`PurgeLimits`]). A test seam; the daemon keeps the defaults.
+    pub fn set_purge_limits(&self, limits: PurgeLimits) {
+        *self.purge_limits.lock().unwrap_or_else(|p| p.into_inner()) = limits;
+    }
+
+    /// The start of a shutdown (G4): tells every background worker to stop
+    /// at its next file or batch, without waiting. A scan stopped this way
+    /// stays recorded as unfinished and a purge stays tombstoned, so the
+    /// next start resumes both. Nothing queued afterwards starts.
+    pub fn begin_shutdown(&self) {
+        for job in self
+            .scan_jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+        {
+            job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.purge.request_stop();
+    }
+
+    /// [`SourceRegistry::begin_shutdown`], then joins the scan workers and
+    /// the purge worker, so none outlives the caller. Safe to call twice
+    /// (the daemon calls it before it leaves its runtime; `drop` calls it
+    /// again).
+    pub fn shutdown_background(&self) {
+        self.begin_shutdown();
+        self.scans.shutdown();
+        self.purge.shutdown();
     }
 
     /// The one way a change to the source list reaches clients (G16): sends
@@ -2934,6 +3091,10 @@ impl SourceRegistry {
             }
             if self.running.lock().unwrap().contains_key(&row.name) {
                 outcomes.push((row.name, BootOutcome::Watching));
+                continue;
+            }
+            if self.is_indexing(&row.name) {
+                outcomes.push((row.name, BootOutcome::Indexing));
                 continue;
             }
             let root = PathBuf::from(&row.path);
@@ -3388,26 +3549,30 @@ impl SourceRegistry {
         }
     }
 
-    /// E11: rescans from the top every source whose last scan started
-    /// and never finished (the daemon was killed mid-scan, or a schema
-    /// rebuild emptied it). Called once at startup. There is no resume
-    /// logic: [`SourceRegistry::rescan`] clears the source's rows and
-    /// re-walks it, so the result has no duplicate `(source_id,
-    /// rel_path)` rows and the same unit count as a clean scan.
+    /// E11, G4: resumes, in the background, every source whose last scan
+    /// started and never finished (the daemon was killed mid-scan, or a
+    /// schema rebuild emptied it). Called once at startup, and it only
+    /// QUEUES: each such source becomes an incremental job on the same
+    /// bounded scan pool a `source.register` uses, so the call returns at
+    /// once and no slow scan delays the others
+    /// ([`SourceRegistry::start_all`] skips a source that is still
+    /// indexing; its scan starts its watcher when it finishes).
     ///
-    /// Each source is rescanned in turn; `should_stop` is checked
-    /// before each one so a shutdown doesn't wait for sources that
-    /// haven't started (their scan stays unfinished and is redone next
-    /// start). A scan already running is not interrupted. A source
-    /// whose root is missing is handled by `rescan` (it goes
-    /// `offline`) and stays unfinished until a real scan completes.
-    /// One failed source never stops the others; every outcome is
-    /// returned. Each successful rescan also emits a `source_changed`
-    /// event so the in-memory graph is refreshed and clients are told.
-    pub fn rescan_unfinished(
-        &self,
-        should_stop: impl Fn() -> bool,
-    ) -> Vec<(String, Result<ScanStats, RegistryError>)> {
+    /// The job re-walks the source from file 0, keeps the rows of files
+    /// whose size and modification time still match, writes the rest and,
+    /// once the walk is over, deletes in batches the rows of files that
+    /// are gone or ignored now (a `venv/` tree indexed before `venv` was a
+    /// default ignore). It never clears the source in one transaction
+    /// ([`scan::ScanControl::incremental`]). Its progress shows in
+    /// `source.list` as `index_done`/`index_total`.
+    ///
+    /// A source whose root can't be listed is marked `permission_denied`
+    /// and one whose root is missing goes `offline`; neither is queued, and
+    /// both stay unfinished. A remote source is not queued here.
+    /// `should_stop` is checked before each source, so a shutdown leaves
+    /// the rest unfinished for the next start. One failed source never
+    /// stops the others; each source's outcome is returned, in order.
+    pub fn rescan_unfinished(&self, should_stop: impl Fn() -> bool) -> Vec<(String, ResumedScan)> {
         self.complete_promotes();
         let unfinished = {
             let cache = self.cache.lock().unwrap();
@@ -3422,9 +3587,12 @@ impl SourceRegistry {
 
         let mut outcomes = Vec::new();
         for row in unfinished {
+            if row.is_remote() {
+                continue;
+            }
             if should_stop() {
                 tracing::info!(
-                    "shutdown requested; leaving the remaining unfinished scans for the next start"
+                    "stop requested; leaving the remaining unfinished scans for the next start"
                 );
                 break;
             }
@@ -3432,25 +3600,88 @@ impl SourceRegistry {
                 source = %row.name,
                 source_id = row.id,
                 root = %row.path,
-                "scan did not finish last time; rescanning from the top"
+                "scan did not finish last time; resuming it from the top"
             );
-            let result = self.rescan(&row.name);
-            match &result {
-                Ok(stats) => {
-                    tracing::info!(
-                        source = %row.name,
-                        units_written = stats.units_written,
-                        "interrupted scan redone"
-                    );
-                    self.send_source_changed(&row.name, Vec::new(), Vec::new());
-                }
-                Err(e) => {
-                    tracing::warn!(source = %row.name, error = %e, "failed to redo an interrupted scan");
-                }
-            }
-            outcomes.push((row.name, result));
+            let resumed = self.resume_scan(&row);
+            outcomes.push((row.name, resumed));
         }
         outcomes
+    }
+
+    fn resume_scan(&self, row: &SourceRow) -> ResumedScan {
+        let root = PathBuf::from(&row.path);
+        let probe = probe_path(&root);
+        if probe.is_permission_denied() {
+            tracing::warn!(
+                source = %row.name,
+                root = %root.display(),
+                "source root can't be read (permission denied); its scan stays unfinished"
+            );
+            self.set_permission_denied(&row.name, true);
+            return ResumedScan::PermissionDenied;
+        }
+        if probe != PathProbe::Ok {
+            self.mark_offline(row);
+            return ResumedScan::Offline;
+        }
+        self.set_permission_denied(&row.name, false);
+        let ignore_rules = match self.load_rules(&row.name, &root) {
+            Ok(rules) => Arc::new(RwLock::new(rules)),
+            Err(e) => {
+                tracing::warn!(source = %row.name, error = %e, "could not read the source's ignore rules; its scan stays unfinished");
+                return ResumedScan::Failed(e.to_string());
+            }
+        };
+        let job = ScanJob::resuming(&row.name, row.id, root, ignore_rules);
+        {
+            let cache = self.cache.lock().unwrap();
+            // Still the live source under that name (a `source.unregister`
+            // may have removed it since the list was read); the job is
+            // entered while the cache lock is held, as `register` does.
+            match cache.get_source(&row.name) {
+                Ok(Some(live)) if live.id == row.id => {}
+                _ => return ResumedScan::AlreadyIndexing,
+            }
+            let mut jobs = self.scan_jobs.lock().unwrap_or_else(|p| p.into_inner());
+            if jobs.contains_key(&row.name) {
+                return ResumedScan::AlreadyIndexing;
+            }
+            jobs.insert(row.name.clone(), Arc::clone(&job));
+        }
+        self.scans.submit(Arc::clone(&job));
+        ResumedScan::Queued(job)
+    }
+
+    /// [`SourceRegistry::rescan_unfinished`], then waits for every queued
+    /// scan and returns its stats: for the tests that read the index right
+    /// after the resume. A scan that failed or was cancelled is an `Err`;
+    /// a source that was not queued (offline, `permission_denied`, already
+    /// indexing) is `Ok` with empty stats.
+    pub fn rescan_unfinished_and_wait(
+        &self,
+        should_stop: impl Fn() -> bool,
+    ) -> Vec<(String, Result<ScanStats, RegistryError>)> {
+        self.rescan_unfinished(should_stop)
+            .into_iter()
+            .map(|(name, resumed)| {
+                let result = match resumed {
+                    ResumedScan::Queued(job) => match job.wait() {
+                        JobOutcome::Done(stats) => Ok(stats),
+                        JobOutcome::Failed(why) => {
+                            Err(RegistryError::Io(std::io::Error::other(why)))
+                        }
+                        JobOutcome::Cancelled => Err(RegistryError::Io(std::io::Error::other(
+                            "the scan was cancelled",
+                        ))),
+                    },
+                    ResumedScan::Failed(why) => Err(RegistryError::Io(std::io::Error::other(why))),
+                    ResumedScan::AlreadyIndexing
+                    | ResumedScan::Offline
+                    | ResumedScan::PermissionDenied => Ok(ScanStats::default()),
+                };
+                (name, result)
+            })
+            .collect()
     }
 
     /// `source.rescan` (G1): forces a full re-walk of one source,
@@ -3908,6 +4139,8 @@ fn root_exists(root: &str, rel: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     fn source(name: &str, root: &str) -> Source {
         Source {
@@ -5193,5 +5426,211 @@ mod tests {
             rx.try_recv().is_err(),
             "a push for a source being unregistered"
         );
+    }
+
+    // ---- PR-3: unregister tombstones, purge, resumed scans ------------
+
+    fn count_rows(cache_dir: &Path, table: &str) -> i64 {
+        Cache::open_read_only(cache_dir.join("cache.db"))
+            .unwrap()
+            .table_row_count(table)
+            .unwrap()
+    }
+
+    /// G3, F3: `unregister` takes the source out of every reader at once,
+    /// sends ONE `removed`, and the purge worker then deletes its rows in
+    /// batches of at most the configured limit: 25 units in batches of 10
+    /// are three transactions (10, 10, 5), and the loop ends with the
+    /// `sources` row gone. The files on disk are never touched.
+    #[test]
+    fn unregister_hides_the_source_at_once_and_the_purge_deletes_in_bounded_batches() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let owned: Vec<(String, String)> = (0..25)
+            .map(|i| (format!("n{i}.md"), format!("# N{i}\n\n[[n0]] #t{i}\n")))
+            .collect();
+        let files: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let src = source_dir(&files);
+        let registry = registry_in(cache_dir.path());
+        registry.register_and_wait("notes", src.path()).unwrap();
+        assert_eq!(count_rows(cache_dir.path(), "units"), 25);
+        assert!(count_rows(cache_dir.path(), "links") > 0);
+
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&batches);
+        registry.set_purge_batch_hook(Some(Arc::new(move |_id, n| {
+            seen.lock().unwrap().push(n);
+        })));
+        registry.set_purge_limits(PurgeLimits {
+            batch: 10,
+            pause: Duration::from_millis(1),
+        });
+        let mut rx = registry.subscribe();
+        while rx.try_recv().is_ok() {}
+
+        registry.unregister("notes").unwrap();
+        assert!(registry.list().unwrap().is_empty(), "hidden at once");
+        assert_eq!(
+            list_events(&mut rx),
+            vec![vec![SourceChange::new(SourceChangeKind::Removed, "notes")]]
+        );
+
+        assert!(registry.wait_for_purges(Duration::from_secs(30)));
+        assert_eq!(*batches.lock().unwrap(), vec![10, 10, 5]);
+        for table in ["units", "links", "tags", "blocks", "sources"] {
+            assert_eq!(count_rows(cache_dir.path(), table), 0, "{table}");
+        }
+        assert!(Cache::open_read_only(cache_dir.path().join("cache.db"))
+            .unwrap()
+            .list_tombstoned_sources()
+            .unwrap()
+            .is_empty());
+        for (rel, text) in &files {
+            assert_eq!(
+                &std::fs::read_to_string(src.path().join(rel)).unwrap(),
+                text
+            );
+        }
+    }
+
+    /// An unknown name, and a name already unregistered, are `Ok` and send
+    /// nothing; a source with no unit at all is purged down to its own row.
+    #[test]
+    fn unregister_is_idempotent_and_an_empty_source_leaves_nothing_behind() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src = source_dir(&[]);
+        let registry = registry_in(cache_dir.path());
+        registry.register_and_wait("empty", src.path()).unwrap();
+        assert_eq!(count_rows(cache_dir.path(), "units"), 0);
+        let mut rx = registry.subscribe();
+        while rx.try_recv().is_ok() {}
+
+        registry.unregister("nobody").unwrap();
+        assert!(list_events(&mut rx).is_empty());
+
+        registry.unregister("empty").unwrap();
+        assert_eq!(list_events(&mut rx).len(), 1);
+        registry.unregister("empty").unwrap();
+        assert!(list_events(&mut rx).is_empty(), "no second push");
+
+        assert!(registry.wait_for_purges(Duration::from_secs(30)));
+        assert_eq!(count_rows(cache_dir.path(), "sources"), 0);
+        assert_eq!(registry.purges_pending(), 0);
+    }
+
+    /// E9, mid-scan race: `unregister` while a background scan is held
+    /// between two chunks cancels the scan and waits for it, so nothing is
+    /// written after the tombstone, and the purge leaves no row behind.
+    #[test]
+    fn unregister_cancels_a_scan_in_flight_and_leaves_no_orphan_row() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        for i in 0..1200 {
+            std::fs::write(src.path().join(format!("f{i}.md")), format!("# F{i}\n")).unwrap();
+        }
+        let registry = Arc::new(registry_in(cache_dir.path()));
+        let release = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(AtomicBool::new(false));
+        {
+            let release = Arc::clone(&release);
+            let held = Arc::clone(&held);
+            registry.set_scan_chunk_hook(Some(Arc::new(move |_name, _done| {
+                held.store(true, std::sync::atomic::Ordering::SeqCst);
+                let until = std::time::Instant::now() + Duration::from_secs(20);
+                while !release.load(std::sync::atomic::Ordering::SeqCst)
+                    && std::time::Instant::now() < until
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })));
+        }
+        registry.register("big", src.path()).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !held.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < until, "the scan never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(registry.is_indexing("big"));
+
+        let remover = {
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || registry.unregister("big"))
+        };
+        // The scan is cancelled and waited for: the call can only end once
+        // the held chunk boundary is released.
+        std::thread::sleep(Duration::from_millis(100));
+        release.store(true, std::sync::atomic::Ordering::SeqCst);
+        remover.join().unwrap().unwrap();
+
+        assert!(!registry.is_indexing("big"));
+        assert!(registry.list().unwrap().is_empty());
+        assert!(registry.wait_for_purges(Duration::from_secs(30)));
+        for table in ["units", "sources", "scan_state"] {
+            assert_eq!(count_rows(cache_dir.path(), table), 0, "{table}");
+        }
+    }
+
+    /// G4, E11: `rescan_unfinished` queues an incremental job and returns;
+    /// the job keeps the row of a file that has not changed (same row id,
+    /// not written again), rewrites the changed and the new file, and
+    /// deletes the row of the file that is gone, with no clear of the
+    /// whole source.
+    #[test]
+    fn rescan_unfinished_queues_an_incremental_job_that_reuses_unchanged_rows() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src = source_dir(&[
+            ("keep.md", "# Keep\n"),
+            ("edit.md", "# Edit\n"),
+            ("gone.md", "# Gone\n"),
+        ]);
+        let cache_path = cache_dir.path().join("cache.db");
+        let row_id = |rel: &str| -> Option<i64> {
+            Cache::open_read_only(&cache_path)
+                .unwrap()
+                .connection()
+                .query_row("SELECT id FROM units WHERE rel_path = ?1", [rel], |r| {
+                    r.get(0)
+                })
+                .ok()
+        };
+        let keep_id = {
+            let registry = registry_in(cache_dir.path());
+            registry.register_and_wait("notes", src.path()).unwrap();
+            let id = registry.list().unwrap()[0].id;
+            Cache::open(&cache_path)
+                .unwrap()
+                .mark_scan_started(id)
+                .unwrap();
+            row_id("keep.md").unwrap()
+        };
+        std::fs::write(
+            src.path().join("edit.md"),
+            "# Edit, and longer than before\n",
+        )
+        .unwrap();
+        std::fs::write(src.path().join("new.md"), "# New\n").unwrap();
+        std::fs::remove_file(src.path().join("gone.md")).unwrap();
+
+        let registry = registry_in(cache_dir.path());
+        let resumed = registry.rescan_unfinished(|| false);
+        assert_eq!(resumed.len(), 1);
+        let ResumedScan::Queued(job) = &resumed[0].1 else {
+            panic!("the unfinished source was not queued");
+        };
+        let JobOutcome::Done(stats) = job.wait() else {
+            panic!("the resumed scan did not finish");
+        };
+        assert_eq!(stats.units_written, 2, "the changed file and the new one");
+        assert_eq!(row_id("keep.md"), Some(keep_id), "unchanged: same row");
+        assert!(row_id("edit.md").is_some() && row_id("new.md").is_some());
+        assert_eq!(row_id("gone.md"), None, "pruned");
+        assert!(Cache::open(&cache_path)
+            .unwrap()
+            .sources_with_unfinished_scan()
+            .unwrap()
+            .is_empty());
+        assert!(!registry.is_indexing("notes"));
     }
 }

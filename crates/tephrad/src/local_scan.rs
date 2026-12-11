@@ -62,6 +62,10 @@ pub struct ScanJob {
     /// `source.unregister` and shutdown, checked by the walk before
     /// every file.
     pub cancel: AtomicBool,
+    /// `true` for a scan resumed after a restart: the source already holds
+    /// rows from the run that was cut short, and the walk reuses the ones
+    /// whose file has not changed and prunes the rest (G4).
+    pub incremental: bool,
     /// Files processed so far.
     pub done: AtomicUsize,
     /// Files the scan expects to process (the pre-count, raised by the
@@ -79,12 +83,33 @@ impl ScanJob {
         root: PathBuf,
         ignore_rules: Arc<RwLock<IgnoreRules>>,
     ) -> Arc<Self> {
+        Self::with_mode(name, source_id, root, ignore_rules, false)
+    }
+
+    /// A job that resumes an interrupted scan: see [`ScanJob::incremental`].
+    pub fn resuming(
+        name: &str,
+        source_id: i64,
+        root: PathBuf,
+        ignore_rules: Arc<RwLock<IgnoreRules>>,
+    ) -> Arc<Self> {
+        Self::with_mode(name, source_id, root, ignore_rules, true)
+    }
+
+    fn with_mode(
+        name: &str,
+        source_id: i64,
+        root: PathBuf,
+        ignore_rules: Arc<RwLock<IgnoreRules>>,
+        incremental: bool,
+    ) -> Arc<Self> {
         Arc::new(ScanJob {
             name: name.to_string(),
             source_id,
             root,
             ignore_rules,
             cancel: AtomicBool::new(false),
+            incremental,
             done: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
             state: Mutex::new(JobState::Queued),

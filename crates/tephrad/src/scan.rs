@@ -285,6 +285,13 @@ pub struct ScanControl<'a> {
     /// Called after every chunk commit with the files done so far. A test
     /// seam (it can hold the scan between chunks); a no-op in the daemon.
     pub on_chunk: Option<&'a dyn Fn(usize)>,
+    /// `true` for a scan resumed after a restart (G4): the source already
+    /// has rows from the run that was cut short, so the walk starts from
+    /// file 0 but reuses a row whose size and modification time still
+    /// match the file, and, once it has finished, deletes (in batches)
+    /// the rows of files it did not meet (gone, or now ignored such as a
+    /// `venv/` tree) instead of clearing the source first.
+    pub incremental: bool,
 }
 
 impl ScanControl<'_> {
@@ -1274,6 +1281,108 @@ fn delete_existing_unit(cache: &Cache, source_id: i64, rel_path: &str) -> Result
     }
 }
 
+/// One cached row of a source whose scan is being resumed.
+struct ResumeRow {
+    id: i64,
+    size: Option<i64>,
+    mtime: Option<i64>,
+    /// A provisional row restored across a rebuild: always indexed again.
+    provisional: bool,
+}
+
+/// What an incremental walk (a scan resumed after a restart, G4) knows
+/// about the rows the interrupted run already wrote.
+struct ResumeState {
+    /// The cached rows of the source the walk has not met yet, by
+    /// `rel_path`. A file the walk meets and finds unchanged leaves it;
+    /// what is left at the end is gone from disk or ignored now.
+    unmet: HashMap<String, ResumeRow>,
+    /// Set when the walk could not list something below the root: a row
+    /// it did not meet may still be on disk, so none is pruned.
+    incomplete: bool,
+}
+
+/// How many rows one pruning transaction deletes (F3).
+const PRUNE_CHUNK_SIZE: usize = 250;
+
+fn load_resume_state(cache: &Cache, source_id: i64) -> Result<ResumeState, ScanError> {
+    let mut stmt = cache.connection().prepare(
+        "SELECT id, rel_path, size, mtime, needs_rescan FROM units WHERE source_id = ?1",
+    )?;
+    let rows = stmt.query_map([source_id], |r| {
+        Ok((
+            r.get::<_, String>(1)?,
+            ResumeRow {
+                id: r.get(0)?,
+                size: r.get(2)?,
+                mtime: r.get(3)?,
+                provisional: r.get(4)?,
+            },
+        ))
+    })?;
+    let mut unmet = HashMap::new();
+    for row in rows {
+        let (path, row) = row?;
+        unmet.insert(path, row);
+    }
+    Ok(ResumeState {
+        unmet,
+        incomplete: false,
+    })
+}
+
+/// Whether the file at `abs` still has the size and modification time its
+/// cached `row` was indexed with (so it need not be read again).
+fn unchanged_since(row: &ResumeRow, abs: &Path) -> bool {
+    if row.provisional || row.size.is_none() {
+        return false;
+    }
+    match fs::symlink_metadata(abs) {
+        Ok(m) if m.file_type().is_symlink() => return false,
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    match fs::metadata(abs) {
+        Ok(m) => i64::try_from(m.len()).ok() == row.size && metadata_mtime(&m) == row.mtime,
+        Err(_) => false,
+    }
+}
+
+/// Deletes the rows an incremental walk did not meet, in transactions of
+/// [`PRUNE_CHUNK_SIZE`] rows with a pause between them (F3), stopping at
+/// the next chunk once `ctl` is cancelled. Nothing is deleted when the
+/// walk could not list part of the tree.
+fn prune_unmet(
+    cache: &Cache,
+    gate: &WriterGate,
+    resume: ResumeState,
+    ctl: &ScanControl<'_>,
+) -> Result<usize, ScanError> {
+    if resume.incomplete {
+        if !resume.unmet.is_empty() {
+            tracing::warn!(
+                rows = resume.unmet.len(),
+                "the resumed walk could not list part of the tree; keeping the rows it did not meet"
+            );
+        }
+        return Ok(0);
+    }
+    let ids: Vec<i64> = resume.unmet.into_values().map(|r| r.id).collect();
+    for chunk in ids.chunks(PRUNE_CHUNK_SIZE) {
+        if ctl.cancelled() {
+            return Err(ScanError::Cancelled);
+        }
+        let (permit, tx) = open_chunk(cache, gate)?;
+        for id in chunk {
+            cache.delete_unit(*id)?;
+        }
+        tx.commit()?;
+        drop(permit);
+        std::thread::sleep(CHUNK_YIELD);
+    }
+    Ok(ids.len())
+}
+
 /// Shared walk core for [`scan_source`] and [`rescan_source`]: walks
 /// `root` (streaming — see the module doc and E1), applying `ignore`
 /// before descending into any directory so an ignored subtree's files
@@ -1317,6 +1426,7 @@ fn walk_and_write(
     first_chunk: (WriterGateGuard<'_>, Transaction<'_>),
     dup: Option<DupSource<'_>>,
     ctl: Option<&ScanControl<'_>>,
+    mut resume: Option<&mut ResumeState>,
 ) -> Result<ScanStats, ScanError> {
     let mut stats = ScanStats::default();
     let (mut permit, mut tx) = (Some(first_chunk.0), Some(first_chunk.1));
@@ -1363,6 +1473,9 @@ fn walk_and_write(
                     )));
                 }
                 tracing::warn!(error = %e, "failed to walk a directory entry during scan; skipping");
+                if let Some(resume) = resume.as_deref_mut() {
+                    resume.incomplete = true;
+                }
                 continue;
             }
         };
@@ -1411,6 +1524,20 @@ fn walk_and_write(
         if ignore.is_ignored(rel) {
             stats.files_ignored += 1;
             continue;
+        }
+        // A resumed scan (G4) leaves a file alone whose cached row still
+        // has its size and modification time; it is counted as done.
+        if let Some(resume) = resume.as_deref_mut() {
+            if let Some(row) =
+                to_rel_string(root, entry.path()).and_then(|rel| resume.unmet.remove(&rel))
+            {
+                if unchanged_since(&row, entry.path()) {
+                    if let Some(ctl) = ctl {
+                        ctl.file_done();
+                    }
+                    continue;
+                }
+            }
         }
         let ctx = dup.and_then(|d| {
             let cached = d.cached.get(&to_rel_string(root, entry.path())?)?;
@@ -1612,6 +1739,7 @@ pub fn scan_source(
         first_chunk,
         None,
         None,
+        None,
     )?;
     record_scan_finished(cache, &gate, source_id)?;
     Ok(stats)
@@ -1622,7 +1750,12 @@ pub fn scan_source(
 /// `ctl`'s token is set ([`ScanError::Cancelled`]), moves `ctl`'s progress
 /// counters as it goes, pauses briefly after each chunk, and fails when
 /// the root went away or became unreadable during the walk (instead of
-/// finishing "empty", E13) before it records the scan as finished.
+/// finishing "empty", E13) before it records the scan as finished. With
+/// `ctl.incremental` (a scan resumed after a restart) it keeps the rows the
+/// interrupted run wrote for files that have not changed and deletes, in
+/// batches, the rows of files it no longer meets (see
+/// [`ScanControl::incremental`]), never clearing the source in one
+/// transaction.
 pub fn scan_source_controlled(
     cache: &Cache,
     source_id: i64,
@@ -1632,6 +1765,11 @@ pub fn scan_source_controlled(
 ) -> Result<ScanStats, ScanError> {
     let gate = writer_gate::for_path(cache.path());
     record_scan_started(cache, &gate, source_id)?;
+    let mut resume = if ctl.incremental {
+        Some(load_resume_state(cache, source_id)?)
+    } else {
+        None
+    };
     let first_chunk = open_chunk(cache, &gate)?;
     let stats = walk_and_write(
         cache,
@@ -1642,6 +1780,7 @@ pub fn scan_source_controlled(
         first_chunk,
         None,
         Some(ctl),
+        resume.as_mut(),
     )?;
     // The walk skips an unreadable subfolder and goes on, so a root that
     // vanished or was locked after its first listing would read as a
@@ -1649,6 +1788,16 @@ pub fn scan_source_controlled(
     check_root_listable(root)?;
     if ctl.cancelled() {
         return Err(ScanError::Cancelled);
+    }
+    if let Some(resume) = resume {
+        let pruned = prune_unmet(cache, &gate, resume, ctl)?;
+        if pruned > 0 {
+            tracing::info!(
+                source_id,
+                pruned,
+                "the resumed scan removed rows of files that are gone or ignored now"
+            );
+        }
     }
     record_scan_finished(cache, &gate, source_id)?;
     Ok(stats)
@@ -1787,6 +1936,7 @@ pub fn rescan_source_with(
             cached: &cached,
             deferred: &deferred,
         }),
+        None,
         None,
     )?;
     // A file whose rename could not be written during the walk (another

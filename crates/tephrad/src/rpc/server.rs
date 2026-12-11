@@ -68,7 +68,11 @@ const MUTATING_SOURCE_METHODS: &[&str] = &[
     // PR-5: a GitHub source adds its listing, and its links, to the graph.
     "source.add_github",
     "source.add_drive",
-    "source.unregister",
+    // `source.unregister` is not here (G3, G16): it returns once the source
+    // is tombstoned, which every reader (the graph's rebuild included)
+    // skips; the `removed` push it sends reaches the graph through the
+    // forwarder, off the reply path, and the rows are deleted afterwards
+    // by the purge worker.
     "source.rescan",
     // FR22: a promote re-owns files and rewrites links; the push it sends
     // refreshes the graph too, but the reply must already see it.
@@ -659,6 +663,16 @@ async fn run_socket_loop(mut socket: WebSocket, state: Arc<AppState>, bearer: St
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// G3/G16: `source.unregister` replies once the source is tombstoned,
+    /// so it must not wait for a graph rebuild on the reply path; the
+    /// methods that still do are listed.
+    #[test]
+    fn unregister_does_not_rebuild_the_graph_before_it_replies() {
+        assert!(!MUTATING_SOURCE_METHODS.contains(&"source.unregister"));
+        assert!(MUTATING_SOURCE_METHODS.contains(&"source.rescan"));
+        assert!(MUTATING_SOURCE_METHODS.contains(&"source.promote"));
+    }
 
     /// Records, when it is dropped, how many connections the tracker
     /// still counted.

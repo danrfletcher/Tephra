@@ -20,6 +20,7 @@ pub mod fixes;
 pub mod forward;
 pub mod ignore;
 pub mod local_scan;
+pub mod purge;
 pub mod refactor;
 pub mod registry;
 pub mod remote;
