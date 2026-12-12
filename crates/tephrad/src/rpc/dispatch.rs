@@ -14,6 +14,8 @@
 use serde_json::Value;
 use tephra_cache::{InFileScope, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT};
 
+use crate::remote_drive::DriveScope;
+use crate::remote_github::GithubScope;
 use crate::rpc::auth::Authenticated;
 use crate::rpc::backend::{
     BlockBackend, FixBackend, GraphBackend, RefactorBackend, SearchError, SourceBackend,
@@ -180,34 +182,101 @@ fn source_register(params: &Value, sources: &dyn SourceBackend) -> DispatchResul
         .map_err(source_refusal)
 }
 
-/// `source.add_github {name, repo, branch?}` (PR-5): one repository on one
-/// branch. A refusal is a `SOURCE_ERROR` with the stable `data.reason`.
+/// An optional non-empty string param: absent or `null` is `None`, a
+/// non-empty string is `Some`, anything else (an empty string too) is
+/// invalid params naming the key.
+fn optional_string<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, DispatchError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.is_empty() => Ok(Some(text.as_str())),
+        Some(_) => Err(invalid_params(format!(
+            "\"{key}\" must be a non-empty string when given"
+        ))),
+    }
+}
+
+/// An optional boolean switch: absent is on (`true`), a boolean is itself,
+/// anything else (`null` and a string included) is invalid params naming
+/// the key.
+fn optional_switch(params: &Value, key: &str) -> Result<bool, DispatchError> {
+    match params.get(key) {
+        None => Ok(true),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(_) => Err(invalid_params(format!(
+            "\"{key}\" must be the boolean true or false"
+        ))),
+    }
+}
+
+/// `source.add_github {name, repo?, branch?, include_orgs?, include_forks?}`
+/// (PR-5, whole account: tephra-3): one repository on one branch, or with
+/// `repo` left out the whole account. A refusal is a `SOURCE_ERROR` with the
+/// stable `data.reason` (a whole-account call that passes its checks lists
+/// the account; a second one for one login is `already_covered`).
+///
+/// The shape is checked before the registry hears of it, so a call that
+/// breaks it registers nothing and reaches no one: a `branch` needs a
+/// `repo`, and a switch turned off (`false`) needs the repo left out (a
+/// switch left on, or given as `true`, says nothing and is accepted). Each
+/// is invalid params, the same rule the CLI applies first.
 fn source_add_github(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
     let name = require_str(params, "name")?;
-    let repo = require_str(params, "repo")?;
-    let branch = match params.get("branch") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(b)) => Some(b.as_str()),
-        Some(_) => {
-            return Err((
-                INVALID_PARAMS,
-                "\"branch\" must be a string".to_string(),
-                None,
-            ))
-        }
+    let repo = optional_string(params, "repo")?;
+    let branch = optional_string(params, "branch")?;
+    let scope = GithubScope {
+        include_orgs: optional_switch(params, "include_orgs")?,
+        include_forks: optional_switch(params, "include_forks")?,
     };
+    if repo.is_none() && branch.is_some() {
+        return Err(invalid_params(
+            "\"branch\" needs \"repo\": a branch belongs to one repository".to_string(),
+        ));
+    }
+    if repo.is_some() && scope != GithubScope::default() {
+        let off = [
+            (!scope.include_orgs).then_some("include_orgs"),
+            (!scope.include_forks).then_some("include_forks"),
+        ];
+        let off: Vec<&str> = off.into_iter().flatten().collect();
+        return Err(invalid_params(format!(
+            "{} only applies to a whole account: leave \"repo\" out",
+            off.join(" and ")
+        )));
+    }
     sources
-        .register_github(name, repo, branch)
+        .register_github(name, repo, branch, scope)
         .map_err(source_refusal)
 }
 
-/// `source.add_drive {name, folder}` (PR-10): one picked Drive folder (a
-/// path, an id or a URL). A refusal is a `SOURCE_ERROR` with the stable
-/// `data.reason`.
+/// `source.add_drive {name, folder?, include_shared_drives?,
+/// include_shared_with_me?}` (PR-10, whole Drive: tephra-3): one picked
+/// Drive folder (a path, an id or a URL; in My Drive, a Shared Drive or
+/// shared with the account), or with `folder` left out the whole Drive: My
+/// Drive, the Shared Drives and Shared with me, the last two unless their
+/// switch is off. A refusal is a `SOURCE_ERROR` with the stable
+/// `data.reason`. A switch turned off with a `folder` is invalid params, as
+/// the CLI refuses it.
 fn source_add_drive(params: &Value, sources: &dyn SourceBackend) -> DispatchResult {
     let name = require_str(params, "name")?;
-    let folder = require_str(params, "folder")?;
-    sources.register_drive(name, folder).map_err(source_refusal)
+    let folder = optional_string(params, "folder")?;
+    let scope = DriveScope {
+        include_shared_drives: optional_switch(params, "include_shared_drives")?,
+        include_shared_with_me: optional_switch(params, "include_shared_with_me")?,
+    };
+    if folder.is_some() && scope != DriveScope::default() {
+        let off = [
+            (!scope.include_shared_drives).then_some("include_shared_drives"),
+            (!scope.include_shared_with_me).then_some("include_shared_with_me"),
+        ];
+        let off: Vec<&str> = off.into_iter().flatten().collect();
+        return Err(invalid_params(format!(
+            "{} only applies to the whole Drive: leave \"folder\" out",
+            off.join(" and ")
+        )));
+    }
+    sources
+        .register_drive(name, folder, scope)
+        .map_err(source_refusal)
 }
 
 /// A refusal or failure of a source call as a dispatch error: always a
@@ -299,12 +368,34 @@ fn source_rescan(params: &Value, sources: &dyn SourceBackend) -> DispatchResult 
         .map_err(|e| (SOURCE_ERROR, e, None))
 }
 
-/// `source.promote {name, root}` (G11): both non-empty strings. A refusal
-/// is a `SOURCE_ERROR` whose `data.reason` is the stable reason (E13).
+/// `source.promote` (G11, PR-9). Two shapes, never mixed:
+///
+/// - `{name, root}`: a folder of a local source (G11);
+/// - `{name, source, folder}`: a repo or a Drive folder of a whole-account
+///   source.
+///
+/// Neither, both, or half of the remote pair is `invalid_params` and
+/// nothing is read or written. A refusal is a `SOURCE_ERROR` whose
+/// `data.reason` is the stable reason (E13).
 fn source_promote(params: &Value, fixes: &dyn FixBackend) -> DispatchResult {
     use crate::rpc::backend::PromoteRpcError;
 
     let name = require_str(params, "name")?;
+    let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+    let (root, remote) = (has("root"), has("source") || has("folder"));
+    if root && remote {
+        return Err(invalid_params(
+            "give either \"root\" (a local folder) or \"source\" and \"folder\" (a repo or Drive folder), not both",
+        ));
+    }
+    if remote {
+        let source = require_str(params, "source")?;
+        let folder = require_str(params, "folder")?;
+        return fixes
+            .promote_remote(name, source, folder)
+            .map(|done| serde_json::to_value(done).expect("RemotePromoteWire always serializes"))
+            .map_err(source_refusal);
+    }
     let root = require_str(params, "root")?;
     match fixes.promote(name, root) {
         Ok(done) => Ok(serde_json::to_value(done).expect("PromoteWire always serializes")),
@@ -669,7 +760,14 @@ fn block_ensure_id(params: &Value, blocks: &dyn BlockBackend) -> DispatchResult 
         .map(|wire| serde_json::to_value(wire).expect("EnsureIdWire always serializes"))
         .map_err(|e| match e {
             crate::block_id::BlockIdError::InvalidParams(m) => invalid_params(m),
-            crate::block_id::BlockIdError::Refused(m) => (BLOCK_ERROR, m, None),
+            crate::block_id::BlockIdError::Refused(m) => {
+                // A write the account may not make says so in `data.reason`
+                // as well as in the text (`read_only`, PR-6).
+                let data = m
+                    .starts_with(crate::remote::reasons::READ_ONLY)
+                    .then(|| serde_json::json!({"reason": crate::remote::reasons::READ_ONLY}));
+                (BLOCK_ERROR, m, data)
+            }
         })
 }
 

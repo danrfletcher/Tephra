@@ -466,9 +466,59 @@ pub fn render_source_promoted(result: &Value) -> String {
     out
 }
 
-/// `source unpromote` success (G12): the source folded back, where it
-/// went and what it took. A line is added only when some linking file is
-/// still waiting for a retry or a person.
+/// `source promote @<parent>:<folder>` success (PR-9): the new source, what
+/// it was, what moved, and one line for each link that was not rewritten
+/// (`skipped`: a read-only repo, a view-only file or an offline source). Those
+/// links stay pending and a later retry writes them.
+pub fn render_source_promoted_remote(result: &Value) -> String {
+    let name = str_field(result, "name");
+    let parent = str_field(result, "parent");
+    let folder = str_field(result, "folder");
+    let kind = str_field(result, "kind");
+    let count = |key: &str| result.get(key).and_then(Value::as_i64).unwrap_or(0);
+    let mut out =
+        format!("Promoted \"{folder}\" of \"{parent}\" to the {kind} source \"{name}\"\n");
+    out.push_str(&format!(
+        "  files moved: {}, files with links rewritten: {}\n",
+        count("units_moved"),
+        count("files_changed"),
+    ));
+    let skipped = result
+        .get("skipped")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !skipped.is_empty() {
+        out.push_str(&format!(
+            "  {} link file(s) not rewritten; they stay pending and are written when they can be:\n",
+            skipped.len()
+        ));
+        for s in &skipped {
+            out.push_str(&format!(
+                "    @{}:{} - {}\n",
+                str_field(s, "source"),
+                str_field(s, "path"),
+                str_field(s, "reason"),
+            ));
+        }
+    }
+    let waiting = count("deferred") - skipped.len() as i64;
+    if waiting > 0 {
+        out.push_str(&format!(
+            "  {waiting} file(s) still need a link fix; see `tephractl fixes`\n"
+        ));
+    }
+    out
+}
+
+/// `source unpromote` success (G12, PR-11): the source folded back, where it
+/// went and what it took. A promoted repo or Drive folder adds the three
+/// fields of its reply: the path of the clone that was kept (`kept_clone_path`,
+/// only when there was one), each notice (`notices`: the parent's branch won)
+/// and one line for each link file not rewritten (`skipped`, as in a
+/// promote). A line for waiting link fixes is added only when some linking
+/// file is still waiting for a retry or a person and is not one of those.
+/// A local source's reply has none of the three and renders as before.
 pub fn render_source_unpromoted(result: &Value) -> String {
     let name = str_field(result, "name");
     let parent = str_field(result, "parent");
@@ -482,10 +532,39 @@ pub fn render_source_unpromoted(result: &Value) -> String {
         count("units_moved"),
         count("files_changed"),
     ));
-    let deferred = count("deferred");
-    if deferred > 0 {
+    if let Some(path) = result.get("kept_clone_path").and_then(Value::as_str) {
         out.push_str(&format!(
-            "  {deferred} file(s) still need a link fix; see `tephractl fixes`\n"
+            "  clone kept at {path} (moved as it was; Tephra no longer manages it)\n"
+        ));
+    }
+    if let Some(notices) = result.get("notices").and_then(Value::as_array) {
+        for notice in notices.iter().filter_map(Value::as_str) {
+            out.push_str(&format!("  note: {notice}\n"));
+        }
+    }
+    let skipped = result
+        .get("skipped")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !skipped.is_empty() {
+        out.push_str(&format!(
+            "  {} link file(s) not rewritten; they stay pending and are written when they can be:\n",
+            skipped.len()
+        ));
+        for s in &skipped {
+            out.push_str(&format!(
+                "    @{}:{} - {}\n",
+                str_field(s, "source"),
+                str_field(s, "path"),
+                str_field(s, "reason"),
+            ));
+        }
+    }
+    let waiting = count("deferred") - skipped.len() as i64;
+    if waiting > 0 {
+        out.push_str(&format!(
+            "  {waiting} file(s) still need a link fix; see `tephractl fixes`\n"
         ));
     }
     out
@@ -624,7 +703,10 @@ pub fn behind_line(name: &str, behind: u64, fixes: u64) -> String {
 /// source still being scanned shows `indexing done/total`: see
 /// [`local_status`]). A source
 /// with a `kind` (GitHub) shows `indexing done/total` as its status, its
-/// `github:owner/repo` as the path and one detail line under it, then (when
+/// `github:owner/repo` as the path and one detail line under it (a whole
+/// account or whole Drive source, which carries a `scope`, shows
+/// `github (all repos)` as the path and its count, cache and last sync on
+/// the detail line, with no branch and no `.git`), then (when
 /// the source has a git clone) `<name>: N changes not pushed` and
 /// `<name>: behind by N` (`behind by N (Tephra fix)` when every one of the
 /// N commits is a link fix Tephra made, `behind by N (F Tephra fix)` when F
@@ -717,6 +799,18 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
             continue;
         }
         let status = remote_status(row);
+        // A whole-account source row (it carries `scope`) shows its scope
+        // where a single source shows `<kind>:<target>`, and has no branch
+        // and no clone to describe.
+        let scope = row.get("scope").and_then(Value::as_str);
+        let path = match scope {
+            Some(scope) => format!(
+                "{} ({})",
+                printable(str_field(row, "kind")),
+                printable(scope)
+            ),
+            None => path,
+        };
         out.push_str(&format!("{name:<20} {status:<status_width$} {path}\n"));
         let drive = str_field(row, "kind") == "drive";
         let branch = row
@@ -733,19 +827,40 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
             .get("last_scanned_at")
             .and_then(Value::as_i64)
             .map_or_else(|| "never".to_string(), format_time);
-        if drive {
+        if scope.is_some() {
+            // A whole source has its count (repos or folders), and no branch
+            // and no `.git`: it has no clone.
+            let (count, noun) = if drive {
+                (bytes("folder_count"), "folder")
+            } else {
+                (bytes("repo_count"), "repo")
+            };
+            let plural = if count == 1 { "" } else { "s" };
+            out.push_str(&format!(
+                "{:<20} {count} {noun}{plural}, cache {cache}, cached {} bytes, last sync {synced}\n",
+                "",
+                bytes("cache_bytes"),
+            ));
+        } else if drive {
             // A Drive folder has no branch and no clone.
             out.push_str(&format!(
                 "{:<20} cache {cache}, cached {} bytes, last sync {synced}\n",
                 "",
                 bytes("cache_bytes"),
             ));
-        } else {
+        } else if let Some(git) = row.get("git_bytes").and_then(Value::as_u64) {
             out.push_str(&format!(
-                "{:<20} branch {branch}, cache {cache}, cached {} bytes, .git {} bytes, last sync {synced}\n",
+                "{:<20} branch {branch}, cache {cache}, cached {} bytes, .git {git} bytes, last sync {synced}\n",
                 "",
                 bytes("cache_bytes"),
-                bytes("git_bytes"),
+            ));
+        } else {
+            // A folder of a repo has no clone slot: the daemon sends no
+            // `git_bytes`, so no `.git` figure is shown.
+            out.push_str(&format!(
+                "{:<20} branch {branch}, cache {cache}, cached {} bytes, last sync {synced}\n",
+                "",
+                bytes("cache_bytes"),
             ));
         }
         // The clone's own work (G13, G15): nothing is printed for 0.
@@ -793,9 +908,62 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
     out
 }
 
+/// What a whole-account or whole-Drive add did with the single sources it
+/// covers (PR-12): one line for each source it took in as a promoted child,
+/// and one for each that stayed standalone, with why.
+fn render_adoption(result: &Value) -> String {
+    let mut out = String::new();
+    if let Some(adopted) = result.get("adopted").and_then(Value::as_array) {
+        if !adopted.is_empty() {
+            out.push_str(&format!(
+                "  {} existing {} adopted as promoted {} (nothing moved, no link rewritten):\n",
+                adopted.len(),
+                if adopted.len() == 1 {
+                    "source"
+                } else {
+                    "sources"
+                },
+                if adopted.len() == 1 {
+                    "child"
+                } else {
+                    "children"
+                },
+            ));
+            for one in adopted {
+                let branch = one
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .map(|b| format!(" @ {}", printable(b)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "    {}: {}{}\n",
+                    printable(str_field(one, "source")),
+                    printable(str_field(one, "folder")),
+                    branch
+                ));
+            }
+        }
+    }
+    if let Some(left) = result.get("not_adopted").and_then(Value::as_array) {
+        for one in left {
+            out.push_str(&format!(
+                "  left standalone: {} ({}: {})\n",
+                printable(str_field(one, "source")),
+                printable(str_field(one, "reason")),
+                printable(str_field(one, "message"))
+            ));
+        }
+    }
+    out
+}
+
 /// `source add github` success: what was listed, at which commit, and that
-/// the text index carries on in the background.
+/// the text index carries on in the background. An add of a repo a whole
+/// source already covers is the promote of it, and says so.
 pub fn render_github_source_added(result: &Value) -> String {
+    if let Some(promoted) = result.get("promoted").filter(|p| p.is_object()) {
+        return render_source_promoted_remote(promoted);
+    }
     let name = printable(str_field(result, "name"));
     let repo = printable(str_field(result, "repo"));
     let branch = printable(str_field(result, "branch"));
@@ -810,10 +978,35 @@ pub fn render_github_source_added(result: &Value) -> String {
     } else {
         format!("commit {commit}")
     };
-    let mut out = format!("Registered GitHub source \"{name}\": {repo} @ {branch} ({at})\n");
+    // A whole-account source is on no one branch or commit: it names how
+    // many repos it listed, and which ones it had to skip.
+    let mut out = match result.get("repos").and_then(Value::as_u64) {
+        Some(repos) => format!(
+            "Registered GitHub source \"{name}\": {repos} {}\n",
+            if repos == 1 { "repo" } else { "repos" }
+        ),
+        None => format!("Registered GitHub source \"{name}\": {repo} @ {branch} ({at})\n"),
+    };
     out.push_str(&format!(
         "  {files} files listed, all remote, 0 bytes cached; nothing is written to disk\n"
     ));
+    if let Some(skipped) = result.get("skipped").and_then(Value::as_array) {
+        if !skipped.is_empty() {
+            out.push_str(&format!(
+                "  {} {} skipped (needs_attention):\n",
+                skipped.len(),
+                if skipped.len() == 1 { "repo" } else { "repos" }
+            ));
+            for one in skipped {
+                out.push_str(&format!(
+                    "    {}: {}\n",
+                    printable(str_field(one, "repo")),
+                    printable(str_field(one, "reason"))
+                ));
+            }
+        }
+    }
+    out.push_str(&render_adoption(result));
     if total == 0 {
         out.push_str("  no text files to index\n");
     } else {
@@ -827,6 +1020,9 @@ pub fn render_github_source_added(result: &Value) -> String {
 /// `source add drive` success: the folder, what was listed, and that the
 /// text index carries on in the background.
 pub fn render_drive_source_added(result: &Value) -> String {
+    if let Some(promoted) = result.get("promoted").filter(|p| p.is_object()) {
+        return render_source_promoted_remote(promoted);
+    }
     let name = printable(str_field(result, "name"));
     let folder = printable(str_field(result, "folder_name"));
     let files = result.get("files").and_then(Value::as_u64).unwrap_or(0);
@@ -838,6 +1034,7 @@ pub fn render_drive_source_added(result: &Value) -> String {
     out.push_str(&format!(
         "  {files} files listed, all remote, 0 bytes cached; nothing is written to disk\n"
     ));
+    out.push_str(&render_adoption(result));
     if total == 0 {
         out.push_str("  no text files to index\n");
     } else {
@@ -1502,6 +1699,35 @@ pub fn render_cache_flag(result: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_whole_account_add_names_its_repos_and_each_one_it_skipped_with_its_reason() {
+        let reply = json!({
+            "name": "gh", "kind": "github", "repo": "@account", "branch": "", "commit": "",
+            "files": 204, "status": "indexing", "index_done": 0, "index_total": 0,
+            "repos": 205,
+            "skipped": [
+                {"repo": "org/a", "status": "needs_attention", "reason": "GitHub answered 403"},
+                {"repo": "org/b\u{1b}[31m", "status": "needs_attention", "reason": "GitHub answered 404"}
+            ]
+        });
+        let shown = render_github_source_added(&reply);
+        assert_eq!(
+            shown,
+            "Registered GitHub source \"gh\": 205 repos\n  \
+             204 files listed, all remote, 0 bytes cached; nothing is written to disk\n  \
+             2 repos skipped (needs_attention):\n    \
+             org/a: GitHub answered 403\n    \
+             org/b?[31m: GitHub answered 404\n  \
+             no text files to index\n"
+        );
+        // One repo's reply has no `repos` and is unchanged.
+        let one = render_github_source_added(&json!({
+            "name": "g", "repo": "o/r", "branch": "main", "commit": "abcdef0123",
+            "files": 1, "index_total": 1
+        }));
+        assert!(one.starts_with("Registered GitHub source \"g\": o/r @ main (commit abcdef0)\n"));
+    }
 
     #[test]
     fn the_behind_line_names_a_tephra_fix_whenever_one_is_among_the_commits() {

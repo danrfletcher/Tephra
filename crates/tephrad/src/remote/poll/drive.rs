@@ -21,6 +21,13 @@
 //! compared: metadata only, and only when the folder is not the one the last
 //! listing saw.
 //!
+//! The source's own folder in the bin, or gone from the account (the feed
+//! says it was removed, or a listing cannot find it), is `needs_attention`
+//! with the reason: no change of that poll is applied and the feed position
+//! stays, so nothing is removed and the folder coming back is read as one
+//! ordinary poll (E7). The whole Drive has no one folder and has no such
+//! state.
+//!
 //! A token Drive no longer accepts (400 or 404, after a long time away) is a
 //! lost cursor: a fresh start token is taken FIRST, the tree is listed again,
 //! and every text file is read again from scratch.
@@ -33,7 +40,7 @@ use tephra_cache::{
     is_kept_deleted, is_text_item_kind, pin_covers, Cache, CacheError, NewFixLog, PollState,
     RemoteItemRow, RemotePin, RemoteSourceRow, ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_NOT_PUSHED,
     ITEM_STATE_PENDING_UPLOAD, ITEM_STATE_REMOTE, STATUS_ACTIVE, STATUS_AUTH_REQUIRED,
-    STATUS_OFFLINE, STATUS_SYNCING,
+    STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_remote::drive::{Change, DriveFile};
 use tephra_remote::RemoteError;
@@ -45,10 +52,10 @@ use crate::registry::DaemonEvent;
 use crate::remote::safe_path::safe_segment;
 use crate::remote_drive::{
     self, assign_paths, build_items, download_capped, list_tree, offline_reason, paths_by_file_id,
-    rate_limit_reason, DriveItem, Listed, Tree, REASON_NOT_FOUND, REASON_PERMISSION_DENIED,
-    REASON_TOKEN, REASON_TOO_LARGE,
+    rate_limit_reason, shared_drive_of, DriveItem, Listed, Tree, REASON_NOT_FOUND,
+    REASON_PERMISSION_DENIED, REASON_TOKEN, REASON_TOO_LARGE,
 };
-use crate::remote_github::{now_secs, IndexJob};
+use crate::remote_github::{now_secs, printable, IndexJob};
 
 /// Folders of the tree by id (the path of each below the root), as the last
 /// listing saw them. `None` until a listing has been made since the daemon
@@ -68,7 +75,7 @@ struct PlanItem {
 }
 
 #[derive(Default)]
-struct DrivePlan {
+pub(super) struct DrivePlan {
     upserts: Vec<PlanItem>,
     /// The paths of files that are gone.
     removed: Vec<String>,
@@ -89,6 +96,18 @@ enum Read {
     Unread,
 }
 
+/// Why the changes feed could not be read to its end.
+pub(super) enum FeedStop {
+    /// Drive no longer accepts the page token.
+    Stale,
+    Failed(RemoteError),
+}
+
+/// Whether `source` is the whole Drive (target `@drive`).
+pub(super) fn is_whole(source: &RemoteSourceRow) -> bool {
+    source.target == crate::remote_drive::WHOLE_DRIVE_TARGET
+}
+
 /// Whether `e` from the feed says the page token is no longer good.
 fn is_stale_token(e: &RemoteError) -> bool {
     matches!(
@@ -97,8 +116,42 @@ fn is_stale_token(e: &RemoteError) -> bool {
     )
 }
 
+/// What happened to the folder of a one-folder source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootLoss {
+    /// In the bin.
+    Trashed,
+    /// Deleted, or no longer shared with this account.
+    Gone,
+}
+
+/// What the feed says last about the source's own folder: it is in the bin,
+/// or it is gone. `None` when the feed does not mention it or it is fine.
+fn root_loss(changes: &[Change], root: &str) -> Option<RootLoss> {
+    let last = changes.iter().rev().find(|c| c.file_id == root)?;
+    match &last.file {
+        Some(file) if !last.removed => file.trashed.then_some(RootLoss::Trashed),
+        _ => Some(RootLoss::Gone),
+    }
+}
+
+/// The reason shown for a source whose folder is lost. Names the source and
+/// says plainly that nothing was removed.
+fn root_lost_reason(source: &str, loss: RootLoss) -> String {
+    match loss {
+        RootLoss::Trashed => format!(
+            "the folder of \"{}\" is in the Drive bin: restore it to keep it current; nothing was removed",
+            printable(source)
+        ),
+        RootLoss::Gone => format!(
+            "Drive no longer shows the folder of \"{}\": it may be deleted or no longer shared with this account; nothing was removed",
+            printable(source)
+        ),
+    }
+}
+
 /// The last change of each file, in the order the files first appear.
-fn latest_per_file(changes: Vec<Change>) -> Vec<Change> {
+pub(super) fn latest_per_file(changes: Vec<Change>) -> Vec<Change> {
     let mut order: Vec<String> = Vec::new();
     let mut last: HashMap<String, Change> = HashMap::new();
     for c in changes {
@@ -118,6 +171,9 @@ fn latest_per_file(changes: Vec<Change>) -> Vec<Change> {
 /// last listing did not know it.
 struct Resolver<'a> {
     adapter: &'a dyn tephra_remote::drive::DriveAdapter,
+    /// The folders are read the wide way (`supportsAllDrives`): the source's
+    /// folder is in a Shared Drive, where the plain read finds nothing.
+    wide: bool,
     root: &'a str,
     known: Option<&'a HashMap<String, String>>,
     memo: HashMap<String, Option<String>>,
@@ -132,7 +188,12 @@ impl<'a> Resolver<'a> {
         if let Some(m) = self.meta.get(id) {
             return Ok(m.clone());
         }
-        let got = match self.adapter.get_file(id).await {
+        let read = if self.wide {
+            self.adapter.get_file_anywhere(id).await
+        } else {
+            self.adapter.get_file(id).await
+        };
+        let got = match read {
             Ok(file) => Some(file),
             Err(RemoteError::NotFound | RemoteError::PermissionDenied) => None,
             Err(e) => return Err(e),
@@ -205,17 +266,51 @@ impl<'a> Resolver<'a> {
 }
 
 /// What the feed says, as files to bring in line and files that are gone.
-struct Wanted {
-    listed: Vec<Listed>,
-    removed_ids: HashSet<String>,
+pub(super) struct Wanted {
+    pub(super) listed: Vec<Listed>,
+    pub(super) removed_ids: HashSet<String>,
     /// `listed` is the whole tree: whatever is not in it is gone.
-    full: bool,
+    pub(super) full: bool,
+    /// With `full`, only the rows whose path starts with one of these are
+    /// gone when they are not in `listed` (a whole-Drive source lists some
+    /// of its roots); empty: every row.
+    pub(super) prefixes: Vec<String>,
+    /// The path a file must have, by id, whatever its folder says (the
+    /// files that are top items of `Shared with me/`).
+    pub(super) fixed: HashMap<String, String>,
     /// The folders of the tree, when it was listed now.
-    folders: Option<HashMap<String, String>>,
+    pub(super) folders: Option<HashMap<String, String>>,
+}
+
+/// The path of each of `listed`: the files in `fixed` have the path they
+/// are given there, the rest [`assign_paths`]'s.
+fn paths_for(
+    listed: &[Listed],
+    fixed: &HashMap<String, String>,
+    existing: &HashMap<String, String>,
+    mut occupied: HashSet<String>,
+) -> Vec<String> {
+    if fixed.is_empty() {
+        return assign_paths(listed, existing, &occupied);
+    }
+    occupied.extend(fixed.values().map(|p| p.to_lowercase()));
+    let rest: Vec<Listed> = listed
+        .iter()
+        .filter(|l| !fixed.contains_key(&l.file.id))
+        .cloned()
+        .collect();
+    let mut assigned = assign_paths(&rest, existing, &occupied).into_iter();
+    listed
+        .iter()
+        .map(|l| match fixed.get(&l.file.id) {
+            Some(path) => path.clone(),
+            None => assigned.next().unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// The difference between the rows and what is wanted. Pure.
-fn diff(rows: &[RemoteItemRow], wanted: &Wanted) -> DrivePlan {
+pub(super) fn diff(rows: &[RemoteItemRow], wanted: &Wanted) -> DrivePlan {
     let by_id: HashMap<&str, &RemoteItemRow> = rows
         .iter()
         .filter_map(|r| r.file_id.as_deref().map(|id| (id, r)))
@@ -227,7 +322,13 @@ fn diff(rows: &[RemoteItemRow], wanted: &Wanted) -> DrivePlan {
         let Some(id) = r.file_id.as_deref() else {
             continue;
         };
-        let gone = wanted.removed_ids.contains(id) || (wanted.full && !in_listing.contains(id));
+        let in_scope = wanted.prefixes.is_empty()
+            || wanted
+                .prefixes
+                .iter()
+                .any(|p| r.path.starts_with(p.as_str()));
+        let gone = wanted.removed_ids.contains(id)
+            || (wanted.full && in_scope && !in_listing.contains(id));
         if gone {
             plan.removed.push(r.path.clone());
             leaving.insert(id);
@@ -236,7 +337,7 @@ fn diff(rows: &[RemoteItemRow], wanted: &Wanted) -> DrivePlan {
     let except: HashSet<&str> = in_listing.iter().copied().chain(leaving).collect();
     let occupied = remote_drive::occupied_paths(rows, &except);
     let existing = paths_by_file_id(rows);
-    let paths = assign_paths(&wanted.listed, &existing, &occupied);
+    let paths = paths_for(&wanted.listed, &wanted.fixed, &existing, occupied);
     for item in build_items(&wanted.listed, paths) {
         let read_it = is_text_item_kind(item.kind)
             && !item.size.is_some_and(|s| s as u64 > MAX_INDEXED_BYTES);
@@ -473,31 +574,32 @@ fn apply_plan(
 impl PollJob {
     /// One poll of a Drive source whose first index is finished.
     pub(super) async fn poll_drive(&self, source: &RemoteSourceRow, state: &PollState) -> Step {
+        // The whole Drive has several roots and its own rules.
+        if is_whole(source) {
+            return self.poll_whole_drive(source, state).await;
+        }
         let Some(token) = state.commit.clone() else {
             // A lost cursor: nothing is trusted, read it all again.
             return self.recover_drive(source).await;
         };
 
-        // 1. Every page of the feed, before anything is kept.
-        let mut changes: Vec<Change> = Vec::new();
-        let mut page_token = token.clone();
-        let new_start = loop {
-            match self.hub.drive.list_changes(&page_token).await {
-                Ok(page) => {
-                    changes.extend(page.changes);
-                    match (page.next_page_token, page.new_start_page_token) {
-                        (Some(next), _) => page_token = next,
-                        (None, Some(start)) => break start,
-                        (None, None) => {
-                            let e = RemoteError::BadResponse("the changes feed has no next token");
-                            return self.fail_drive(source, e).await;
-                        }
-                    }
-                }
-                Err(e) if is_stale_token(&e) => return self.recover_drive(source).await,
-                Err(e) => return self.fail_drive(source, e).await,
-            }
+        // 1. Every page of the feed, before anything is kept. A source whose
+        // folder is in a Shared Drive follows the feed that has the Shared
+        // Drives in it; any other source the plain one.
+        let drive = shared_drive_of(source);
+        let (changes, new_start) = match self.drain_feed(&token, drive.is_some()).await {
+            Ok(feed) => feed,
+            Err(FeedStop::Stale) => return self.recover_drive(source).await,
+            Err(FeedStop::Failed(e)) => return self.fail_drive(source, e).await,
         };
+
+        // The folder itself in the bin, or gone from this account (deleted,
+        // or no longer shared): the source needs attention and NOTHING is
+        // applied, so no file is removed for it (E7). The token stays where
+        // it was, so the folder coming back is read as one ordinary poll.
+        if let Some(loss) = root_loss(&changes, &source.target) {
+            return self.root_lost(source, loss).await;
+        }
 
         // 2. What the changes mean for this source's folder.
         let wanted = match self.wanted_from(source, changes).await {
@@ -513,7 +615,62 @@ impl PollJob {
             }
         };
         let plan = diff(&rows, &wanted);
+        let folders = wanted.folders;
+        self.finish_drive_poll(source, plan, new_start, move |job| {
+            if let Some(folders) = folders {
+                *job.folders.lock().unwrap_or_else(|p| p.into_inner()) = Some(folders);
+            }
+        })
+        .await
+    }
 
+    /// Every page of the changes feed from `token`: the changes, and the
+    /// token the next poll starts from. `wide` asks for the feed that has
+    /// the Shared Drives in it.
+    pub(super) async fn drain_feed(
+        &self,
+        token: &str,
+        wide: bool,
+    ) -> Result<(Vec<Change>, String), FeedStop> {
+        let mut changes: Vec<Change> = Vec::new();
+        let mut page_token = token.to_string();
+        loop {
+            let page = if wide {
+                self.hub.drive.list_changes_anywhere(&page_token).await
+            } else {
+                self.hub.drive.list_changes(&page_token).await
+            };
+            match page {
+                Ok(page) => {
+                    changes.extend(page.changes);
+                    match (page.next_page_token, page.new_start_page_token) {
+                        (Some(next), _) => page_token = next,
+                        (None, Some(start)) => return Ok((changes, start)),
+                        (None, None) => {
+                            return Err(FeedStop::Failed(RemoteError::BadResponse(
+                                "the changes feed has no next token",
+                            )))
+                        }
+                    }
+                }
+                Err(e) if is_stale_token(&e) => return Err(FeedStop::Stale),
+                Err(e) => return Err(FeedStop::Failed(e)),
+            }
+        }
+    }
+
+    /// Reads what `plan` adds or edits, writes it in ONE transaction with
+    /// `new_start`, and then settles: the clients are told, the renames are
+    /// fixed, and a file that could not be read before is read again.
+    /// `after_commit` runs once the transaction has committed (what the
+    /// poller remembers).
+    pub(super) async fn finish_drive_poll(
+        &self,
+        source: &RemoteSourceRow,
+        plan: DrivePlan,
+        new_start: String,
+        after_commit: impl FnOnce(&PollJob),
+    ) -> Step {
         // 3. The text of every added or edited file. Nothing is written
         // yet: a failure here leaves the token and the index as they were.
         let mut reads: HashMap<String, Read> = HashMap::new();
@@ -555,8 +712,10 @@ impl PollJob {
         let cache_dir = self.hub.cache_dir(&self.name);
         let committed = {
             let (plan, reads, new_start) = (plan.clone(), reads.clone(), new_start.clone());
+            let seen = self.seen_promoted();
             self.db(move |c, n| {
                 let tx = c.connection().unchecked_transaction()?;
+                super::drive_whole::promoted_unchanged(c, n, &seen)?;
                 let Some(copies) = apply_plan(c, n, &plan, &reads, now, &cache_dir, log_renames)?
                 else {
                     return Ok(None);
@@ -583,9 +742,7 @@ impl PollJob {
                 return Step::Next(None);
             }
         }
-        if let Some(folders) = wanted.folders {
-            *self.folders.lock().unwrap_or_else(|p| p.into_inner()) = Some(folders);
-        }
+        after_commit(self);
         tracing::info!(
             source = %self.name,
             changed = plan.upserts.len(),
@@ -650,7 +807,7 @@ impl PollJob {
         .await;
     }
 
-    fn new_index_job(&self) -> IndexJob {
+    pub(super) fn new_index_job(&self) -> IndexJob {
         IndexJob::new(
             &self.name,
             self.cache_path.clone(),
@@ -692,6 +849,7 @@ impl PollJob {
         changes: Vec<Change>,
     ) -> Result<Wanted, RemoteError> {
         let root = source.target.clone();
+        let drive = shared_drive_of(source);
         let known_folders = self
             .folders
             .lock()
@@ -705,6 +863,7 @@ impl PollJob {
 
         let mut resolver = Resolver {
             adapter: &*self.hub.drive,
+            wide: drive.is_some(),
             root: &root,
             known: known_folders.as_ref(),
             memo: HashMap::new(),
@@ -735,8 +894,11 @@ impl PollJob {
                     continue;
                 }
             };
+            // The wide feed is the account's, with every Shared Drive in it:
+            // a file of another drive is not below this source's folder.
+            let elsewhere = drive.is_some() && file.drive_id.as_deref() != drive;
             if file.is_folder() {
-                let now_dir = if file.trashed {
+                let now_dir = if file.trashed || elsewhere {
                     None
                 } else {
                     resolver
@@ -753,7 +915,7 @@ impl PollJob {
                 }
                 continue;
             }
-            let dir = if file.trashed {
+            let dir = if file.trashed || elsewhere {
                 None
             } else {
                 resolver.dir_for(&file.parents).await?
@@ -769,11 +931,13 @@ impl PollJob {
             }
         }
         if relist {
-            let Tree { files, folders } = list_tree(&*self.hub.drive, &root).await?;
+            let Tree { files, folders } = list_tree(&*self.hub.drive, drive, &root).await?;
             return Ok(Wanted {
                 listed: files,
                 removed_ids: HashSet::new(),
                 full: true,
+                prefixes: Vec::new(),
+                fixed: HashMap::new(),
                 folders: Some(folders),
             });
         }
@@ -781,6 +945,8 @@ impl PollJob {
             listed,
             removed_ids,
             full: false,
+            prefixes: Vec::new(),
+            fixed: HashMap::new(),
             folders: None,
         })
     }
@@ -790,29 +956,85 @@ impl PollJob {
     /// token is taken first, the tree is listed again, the rows are brought
     /// in line with it and every text file is read again from scratch.
     pub(super) async fn recover_drive(&self, source: &RemoteSourceRow) -> Step {
-        let token = match self.hub.drive.start_page_token().await {
+        if is_whole(source) {
+            return self.recover_whole_drive(source).await;
+        }
+        let drive = shared_drive_of(source);
+        let token = match if drive.is_some() {
+            self.hub.drive.start_page_token_anywhere().await
+        } else {
+            self.hub.drive.start_page_token().await
+        } {
             Ok(token) => token,
             Err(e) => return self.fail_drive(source, e).await,
         };
-        let Tree { files, folders } = match list_tree(&*self.hub.drive, &source.target).await {
+        let Tree { files, folders } = match list_tree(&*self.hub.drive, drive, &source.target).await
+        {
             Ok(tree) => tree,
             Err(e) => return self.fail_drive(source, e).await,
         };
-        let wanted = Arc::new(Wanted {
+        let wanted = Wanted {
             listed: files,
             removed_ids: HashSet::new(),
             full: true,
+            prefixes: Vec::new(),
+            fixed: HashMap::new(),
             folders: None,
-        });
+        };
+        self.start_index_over(token, wanted, move |job| {
+            *job.folders.lock().unwrap_or_else(|p| p.into_inner()) = Some(folders);
+        })
+        .await
+    }
+
+    /// The end of a recovery, for one root or the whole Drive: the rows are
+    /// brought in line with `wanted` (a full listing), every unit is made
+    /// again with no content, the fresh `token` is kept, and the index reads
+    /// every text file again from scratch.
+    pub(super) async fn start_index_over(
+        &self,
+        token: String,
+        wanted: Wanted,
+        after_commit: impl FnOnce(&PollJob),
+    ) -> Step {
+        self.start_index_over_adopting(token, wanted, Vec::new(), after_commit)
+            .await
+    }
+
+    /// [`PollJob::start_index_over`] that also writes `adopt`, the
+    /// single-folder sources a whole-Drive source whose add was cut off now
+    /// takes in (PR-12), in the transaction that stores the listing: the
+    /// source ends with its listing and every adoption, never one without
+    /// the other. A single source removed since the plan was made fails the
+    /// pass whole (nothing is written; the next poll plans again).
+    pub(super) async fn start_index_over_adopting(
+        &self,
+        token: String,
+        wanted: Wanted,
+        adopt: Vec<tephra_cache::AdoptedRoot>,
+        after_commit: impl FnOnce(&PollJob),
+    ) -> Step {
+        let wanted = Arc::new(wanted);
         let now = now_secs(&*self.hub.clock);
         let cache_dir = self.hub.cache_dir(&self.name);
         let done = {
             let wanted = wanted.clone();
             let token = token.clone();
+            let seen = self.seen_promoted();
             self.db(move |c, n| {
                 let rows = c.remote_items(n)?;
                 let plan = diff(&rows, &wanted);
                 let tx = c.connection().unchecked_transaction()?;
+                super::drive_whole::promoted_unchanged(c, n, &seen)?;
+                for root in &adopt {
+                    if !c.remote_source_exists(&root.source)? {
+                        return Err(CacheError::Io(std::io::Error::other(
+                            "a single source was removed while the whole Drive was adopting it; \
+                             the pass is discarded",
+                        )));
+                    }
+                }
+                c.insert_adopted_roots(n, &adopt)?;
                 let Some(copies) = apply_plan(c, n, &plan, &HashMap::new(), now, &cache_dir, true)?
                 else {
                     return Ok(false);
@@ -839,7 +1061,7 @@ impl PollJob {
                 return Step::Next(None);
             }
         }
-        *self.folders.lock().unwrap_or_else(|p| p.into_inner()) = Some(folders);
+        after_commit(self);
         tracing::warn!(source = %self.name, "the Drive feed position was lost; indexing from scratch");
         self.announce();
         self.new_index_job().run().await;
@@ -848,7 +1070,7 @@ impl PollJob {
 
     /// Records what a failed request means for the source. Never removes an
     /// item, and never writes anything an unchanged status would not.
-    async fn fail_drive(&self, source: &RemoteSourceRow, error: RemoteError) -> Step {
+    pub(super) async fn fail_drive(&self, source: &RemoteSourceRow, error: RemoteError) -> Step {
         let mut retry_at = None;
         let (status, reason) = match error {
             e @ (RemoteError::Unreachable(_) | RemoteError::Server { .. }) => {
@@ -859,11 +1081,38 @@ impl PollJob {
                 (STATUS_SYNCING, rate_limit_reason("polling", at))
             }
             RemoteError::AuthRejected => (STATUS_AUTH_REQUIRED, REASON_TOKEN.to_string()),
+            // The folder of a one-folder source that Drive no longer finds
+            // or lets this account read (the whole Drive has no one folder).
+            RemoteError::NotFound | RemoteError::PermissionDenied if !is_whole(source) => (
+                STATUS_NEEDS_ATTENTION,
+                root_lost_reason(&self.name, RootLoss::Gone),
+            ),
             other => (
                 STATUS_SYNCING,
                 format!("a poll did not finish ({other}); trying again"),
             ),
         };
+        self.write_drive_status(source, status, reason, retry_at)
+            .await
+    }
+
+    /// The folder of a one-folder source is in the bin or gone from the
+    /// account: `needs_attention` with the reason, and no change applied.
+    async fn root_lost(&self, source: &RemoteSourceRow, loss: RootLoss) -> Step {
+        let reason = root_lost_reason(&self.name, loss);
+        self.write_drive_status(source, STATUS_NEEDS_ATTENTION, reason, None)
+            .await
+    }
+
+    /// Writes a status and reason unless the source already shows exactly
+    /// them, and tells the clients when it changed.
+    async fn write_drive_status(
+        &self,
+        source: &RemoteSourceRow,
+        status: &'static str,
+        reason: String,
+        retry_at: Option<std::time::SystemTime>,
+    ) -> Step {
         let unchanged =
             source.status == status && source.status_reason.as_deref() == Some(reason.as_str());
         if !unchanged {

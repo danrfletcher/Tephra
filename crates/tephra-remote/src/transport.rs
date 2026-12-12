@@ -11,7 +11,9 @@
 //!    the way: no restart needed.
 //! 3. If a rate limit is still running, answer `RateLimited` with no
 //!    request (E1).
-//! 4. Send the request, once. Redirects are never followed.
+//! 4. Send the request, once. Redirects are never followed, with ONE
+//!    exception: [`Core::stream_via_redirect`] (a repo tarball) follows a
+//!    single redirect to the download host, without the token.
 //! 5. Map the answer. A 401 latches the token; a 403 or 429 is classified
 //!    by [`crate::rate_limit`]; any 2xx (or a 304 to a conditional
 //!    request) clears the limit and the latch.
@@ -219,8 +221,10 @@ impl Core {
         options: AdapterOptions,
     ) -> Core {
         let mut builder = reqwest::Client::builder()
-            // E13: a redirect is reported, never followed, so the
-            // Authorization header cannot go to another location.
+            // E13: a redirect is reported, never followed by the client
+            // itself, so the Authorization header cannot go to another
+            // location. The one redirect that is followed (a tarball's) is
+            // followed by hand in `stream_via_redirect`, without the token.
             .redirect(reqwest::redirect::Policy::none())
             .timeout(options.request_timeout)
             .read_timeout(options.request_timeout)
@@ -324,12 +328,22 @@ impl Core {
 
     async fn exchange(&self, request: Request, streaming: bool) -> Result<Answer, RemoteError> {
         let pre = self.preflight()?;
-        let bearer = pre.bearer.clone();
+        let builder = self.request_builder(&request, &pre, streaming)?;
         let conditional = request.if_none_match.is_some();
+        self.dispatch(builder, pre, streaming, conditional).await
+    }
+
+    /// The GET of `request` with the token in its sensitive header.
+    fn request_builder(
+        &self,
+        request: &Request,
+        pre: &Preflight,
+        streaming: bool,
+    ) -> Result<reqwest::RequestBuilder, RemoteError> {
         let mut builder = self
             .client
-            .get(self.url(&request))
-            .header(AUTHORIZATION, bearer);
+            .get(self.url(request))
+            .header(AUTHORIZATION, pre.bearer.clone());
         if let Some(accept) = request.accept {
             builder = builder.header(ACCEPT, accept);
         }
@@ -347,8 +361,101 @@ impl Core {
                 concat!("tephra-remote/", env!("CARGO_PKG_VERSION")),
             );
         }
+        Ok(builder)
+    }
 
-        self.dispatch(builder, pre, streaming, conditional).await
+    /// A GET whose answer is a redirect to a download host (a repo
+    /// tarball): the one place a redirect is followed, and only once.
+    ///
+    /// The first request is a normal one and carries the token. When it
+    /// answers 302, 303 or 307, the `Location` must be an `https` URL on
+    /// `codeload.github.com` (or, when the adapter's base URL is loopback,
+    /// an `http` or `https` URL on a loopback host), with no user info.
+    /// The second request goes there WITHOUT an `Authorization` header and
+    /// is never followed on: a second redirect is refused. The `Location`
+    /// is a signed, short-lived URL and is treated as a secret: it is
+    /// never logged, never put in an error, and not kept.
+    ///
+    /// Every other answer to the first request is mapped as for
+    /// [`Core::stream`].
+    pub(crate) async fn stream_via_redirect(
+        &self,
+        request: Request,
+    ) -> Result<BodyStream, RemoteError> {
+        let pre = self.preflight()?;
+        let builder = self.request_builder(&request, &pre, true)?;
+        let first = builder.send().await.map_err(|e| {
+            let cause = classify_transport(&e);
+            tracing::debug!(cause = cause.as_str(), "request did not complete");
+            RemoteError::Unreachable(cause)
+        })?;
+        let status = first.status().as_u16();
+        if !matches!(status, 302 | 303 | 307) {
+            return match self.map_response(first, pre, true, false).await? {
+                Answer::Stream(body) => Ok(body),
+                Answer::Whole(reply) => Ok(BodyStream::from_bytes(reply.body)),
+            };
+        }
+        let target = first
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| reqwest::Url::parse(v).ok())
+            .filter(|url| self.download_host_allowed(url))
+            .ok_or(RemoteError::BadResponse("tarball redirect target"))?;
+        drop(first);
+
+        // The second hop: no token, no credential of any kind.
+        let second = self
+            .client
+            .get(target)
+            .timeout(STREAM_TOTAL_TIMEOUT)
+            .header(
+                USER_AGENT,
+                concat!("tephra-remote/", env!("CARGO_PKG_VERSION")),
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                let cause = classify_transport(&e);
+                tracing::debug!(cause = cause.as_str(), "download did not complete");
+                RemoteError::Unreachable(cause)
+            })?;
+        match second.status().as_u16() {
+            200..=299 => {
+                self.succeeded();
+                Ok(BodyStream {
+                    length: second.content_length(),
+                    inner: Inner::Http(second),
+                })
+            }
+            300..=399 => Err(RemoteError::BadResponse("tarball redirect")),
+            // The signed URL was refused or has run out. The token was not
+            // sent, so none of this is about the token.
+            401 | 403 => Err(RemoteError::PermissionDenied),
+            404 | 410 => Err(RemoteError::NotFound),
+            status @ 500..=599 => Err(RemoteError::Server { status }),
+            status => Err(RemoteError::Unexpected { status }),
+        }
+    }
+
+    /// Whether a redirect may be followed to `url`: see
+    /// [`Core::stream_via_redirect`].
+    fn download_host_allowed(&self, url: &reqwest::Url) -> bool {
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if url.scheme() == "https" && url.port().is_none() && host == "codeload.github.com" {
+            return true;
+        }
+        // A loopback base is a fake: its download host is loopback too, on
+        // any port.
+        crate::api_url::is_loopback_url(&self.base)
+            && matches!(url.scheme(), "http" | "https")
+            && crate::api_url::is_loopback_url(&format!("http://{host}/"))
     }
 
     /// The one write path of the crate (PR-11): the caller (only
@@ -380,12 +487,24 @@ impl Core {
         streaming: bool,
         conditional: bool,
     ) -> Result<Answer, RemoteError> {
-        let Preflight { token, now, .. } = pre;
         let response = builder.send().await.map_err(|e| {
             let cause = classify_transport(&e);
             tracing::debug!(cause = cause.as_str(), "request did not complete");
             RemoteError::Unreachable(cause)
         })?;
+        self.map_response(response, pre, streaming, conditional)
+            .await
+    }
+
+    /// Step 5 of the call: maps the answer.
+    async fn map_response(
+        &self,
+        response: reqwest::Response,
+        pre: Preflight,
+        streaming: bool,
+        conditional: bool,
+    ) -> Result<Answer, RemoteError> {
+        let Preflight { token, now, .. } = pre;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
 

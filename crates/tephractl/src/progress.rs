@@ -202,12 +202,20 @@ enum Form<'a> {
     Local {
         path: &'a str,
     },
+    /// `repo` is `None` for a whole-account add; the switches are true
+    /// unless turned off (`--no-orgs`, `--no-forks`).
     Github {
-        repo: &'a str,
+        repo: Option<&'a str>,
         branch: Option<&'a str>,
+        include_orgs: bool,
+        include_forks: bool,
     },
+    /// `folder` is `None` for a whole-Drive add; the switches are true
+    /// unless turned off (`--no-shared-drives`, `--no-shared-with-me`).
     Drive {
-        folder: &'a str,
+        folder: Option<&'a str>,
+        include_shared_drives: bool,
+        include_shared_with_me: bool,
     },
 }
 
@@ -233,20 +241,34 @@ pub fn run_source_add(
             name,
             repo,
             branch,
+            include_orgs,
+            include_forks,
             no_wait,
         } => (
             name.as_str(),
             *no_wait,
             Form::Github {
-                repo,
+                repo: repo.as_deref(),
                 branch: branch.as_deref(),
+                include_orgs: *include_orgs,
+                include_forks: *include_forks,
             },
         ),
         Command::SourceAddDrive {
             name,
             folder,
+            include_shared_drives,
+            include_shared_with_me,
             no_wait,
-        } => (name.as_str(), *no_wait, Form::Drive { folder }),
+        } => (
+            name.as_str(),
+            *no_wait,
+            Form::Drive {
+                folder: folder.as_deref(),
+                include_shared_drives: *include_shared_drives,
+                include_shared_with_me: *include_shared_with_me,
+            },
+        ),
         _ => return 2,
     };
 
@@ -254,15 +276,46 @@ pub fn run_source_add(
         // Wire param is "root" (`tephrad::rpc::dispatch::source_register`),
         // not "path".
         Form::Local { path } => client.call("source.register", json!({"name": name, "root": path})),
-        Form::Github { repo, branch } => {
-            let mut params = json!({"name": name, "repo": repo});
+        // The params hold `name`, then only what the person gave: `repo`
+        // and `branch` when there are some, and a switch key only when the
+        // switch was turned off (`false`).
+        Form::Github {
+            repo,
+            branch,
+            include_orgs,
+            include_forks,
+        } => {
+            let mut params = json!({"name": name});
+            if let Some(repo) = repo {
+                params["repo"] = json!(repo);
+            }
             if let Some(branch) = branch {
                 params["branch"] = json!(branch);
             }
+            if !include_orgs {
+                params["include_orgs"] = json!(false);
+            }
+            if !include_forks {
+                params["include_forks"] = json!(false);
+            }
             client.call("source.add_github", params)
         }
-        Form::Drive { folder } => {
-            client.call("source.add_drive", json!({"name": name, "folder": folder}))
+        Form::Drive {
+            folder,
+            include_shared_drives,
+            include_shared_with_me,
+        } => {
+            let mut params = json!({"name": name});
+            if let Some(folder) = folder {
+                params["folder"] = json!(folder);
+            }
+            if !include_shared_drives {
+                params["include_shared_drives"] = json!(false);
+            }
+            if !include_shared_with_me {
+                params["include_shared_with_me"] = json!(false);
+            }
+            client.call("source.add_drive", params)
         }
     };
     let result = match call {
@@ -295,6 +348,15 @@ pub fn run_source_add(
                 render::render_github_source_added(&result)
             }
             (Form::Drive { .. }, Unwatched::Rendered) => render::render_drive_source_added(&result),
+            // A whole-account add, or one that adopted or promoted
+            // something, has more to say than the one line (the repos it
+            // skipped, the sources it took in): print all of it.
+            (Form::Github { .. }, _) if has_notes(&form, &result) => {
+                render::render_github_source_added(&result)
+            }
+            (Form::Drive { .. }, _) if has_notes(&form, &result) => {
+                render::render_drive_source_added(&result)
+            }
             _ => render::render_source_added_no_wait(name, &location(&form, &result)),
         };
         let _ = write!(out, "{text}");
@@ -303,8 +365,12 @@ pub fn run_source_add(
 
     let header = match &form {
         Form::Local { path } => render::registered_line(name, path),
-        Form::Github { .. } => first_line(&render::render_github_source_added(&result)),
-        Form::Drive { .. } => first_line(&render::render_drive_source_added(&result)),
+        Form::Github { .. } => {
+            header_text(&form, &result, render::render_github_source_added(&result))
+        }
+        Form::Drive { .. } => {
+            header_text(&form, &result, render::render_drive_source_added(&result))
+        }
     };
     let _ = writeln!(out, "{header}");
     let _ = out.flush();
@@ -316,15 +382,61 @@ pub fn run_source_add(
 fn location(form: &Form, result: &Value) -> String {
     match form {
         Form::Local { path } => (*path).to_string(),
-        Form::Github { repo, .. } => format!("github:{}", render::printable_text(repo)),
-        Form::Drive { folder } => {
+        Form::Github {
+            repo: Some(repo), ..
+        } => format!("github:{}", render::printable_text(repo)),
+        Form::Github { repo: None, .. } => "github:all repos".to_string(),
+        Form::Drive {
+            folder: Some(folder),
+            ..
+        } => {
             let shown = result
                 .get("folder_name")
                 .and_then(Value::as_str)
                 .unwrap_or(folder);
             format!("drive:{}", render::printable_text(shown))
         }
+        Form::Drive { folder: None, .. } => "drive:all of Drive".to_string(),
     }
+}
+
+/// True when a remote add's answer carries more than the one line the
+/// no-wait and watched views print: a whole-account or whole-Drive add, a
+/// list of skipped repos, sources adopted or left standalone (PR-12), or a
+/// covered add that became a promote.
+fn has_notes(form: &Form, result: &Value) -> bool {
+    let whole = matches!(
+        form,
+        Form::Github { repo: None, .. } | Form::Drive { folder: None, .. }
+    );
+    let some = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty())
+    };
+    whole
+        || some("skipped")
+        || some("adopted")
+        || some("not_adopted")
+        || result.get("promoted").is_some_and(Value::is_object)
+}
+
+/// What the watched view prints above the bar: the first line of the
+/// rendered answer, or, when [`has_notes`], all of it except the closing
+/// "indexing N text files in the background" line (the bar says that).
+fn header_text(form: &Form, result: &Value, rendered: String) -> String {
+    if !has_notes(form, result) {
+        return first_line(&rendered);
+    }
+    let mut lines: Vec<&str> = rendered.lines().collect();
+    if lines
+        .last()
+        .is_some_and(|l| l.starts_with("  indexing ") || l.starts_with("  no text files"))
+    {
+        lines.pop();
+    }
+    lines.join("\n")
 }
 
 fn first_line(text: &str) -> String {

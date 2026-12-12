@@ -1,0 +1,6 @@
+Unpromoted the source "tephra" (its files are "danrfletcher/Tephra" in "gh" again)
+  files moved: 31, files with links rewritten: 3
+  clone kept at /Users/dan/.local/share/tephra/remote/gh/kept-clones/Tephra (moved as it was; Tephra no longer manages it)
+  note: "tephra" tracked the branch "dev" but the default branch of the repo is "main": "gh" follows "main" from now on
+  1 link file(s) not rewritten; they stay pending and are written when they can be:
+    @gh:northcoders/course/notes/setup-ref.md - read_only: northcoders/course is archived

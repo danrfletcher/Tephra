@@ -13,7 +13,28 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use remote_support::catalog::{scenarios, Sample};
-use remote_support::{files_under, GOOGLE_TOKEN, TOKEN};
+use remote_support::{exec_sql, files_under, GOOGLE_TOKEN, TOKEN};
+
+/// The login string the three whole-account tables are seeded with. The
+/// scan below must find these bytes in the data dir (the rows are in the
+/// database or its WAL), so a pass proves the scan covers the new tables.
+const ACCOUNT: &str = "danrfletcher-whole-account-probe";
+
+/// One row in each of `remote_source_options`, `remote_account_repos` and
+/// `remote_promoted_roots` of the run's own cache, with `account` a login
+/// as plain text, as the whole-account sources will store it.
+fn seed_whole_account_rows(cache_path: &std::path::Path) {
+    exec_sql(
+        cache_path,
+        &format!(
+            "INSERT INTO remote_source_options (source, account) VALUES ('probe', '{ACCOUNT}');
+             INSERT INTO remote_account_repos (source, owner, repo, default_branch, head_sha, pushed_at, can_push, archived, fork)
+                VALUES ('probe', '{ACCOUNT}', 'atlas', 'main', 'e69de29b', '2026-12-01T00:00:00Z', 1, 0, 0);
+             INSERT INTO remote_promoted_roots (source, parent_source, prefix, drive_folder_id)
+                VALUES ('probe-child', 'probe', '{ACCOUNT}/atlas', NULL);"
+        ),
+    );
+}
 
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -92,18 +113,27 @@ fn no_credential_is_in_an_answer_a_push_a_log_line_or_a_file_of_the_data_dir() {
                 &mut found,
             );
         }
+        // The new tables hold rows before the scan, so it covers them.
+        seed_whole_account_rows(&run.world.d.cache_path);
         let root = run.world.d.data_dir.clone();
+        let mut account_seen = false;
         for rel in files_under(&root) {
             let Ok(bytes) = std::fs::read(root.join(&rel)) else {
                 continue;
             };
             files_seen += 1;
+            account_seen |= contains(&bytes, ACCOUNT.as_bytes());
             leaks_in(
                 &format!("[{}] data dir file {}", scenario.name, rel.display()),
                 &bytes,
                 &mut found,
             );
         }
+        assert!(
+            account_seen,
+            "[{}] the rows of the whole-account tables are not in a scanned file",
+            scenario.name
+        );
         run.world.close();
     }
 

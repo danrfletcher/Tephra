@@ -2204,6 +2204,7 @@ name = "tephra-remote"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "futures-util",
  "httpdate",
  "libc",
@@ -2273,6 +2274,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "unicode-normalization",
  "walkdir",

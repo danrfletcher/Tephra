@@ -129,6 +129,11 @@ pub fn execute_with_terminal<R: BufRead, W: Write>(
         | Command::SourceAddDrive { .. }
         | Command::SourceAddGithub { .. } => source_add(command, json, client),
         Command::SourcePromote { name, path } => source_promote(name, path, json, client),
+        Command::SourcePromoteRemote {
+            name,
+            source,
+            folder,
+        } => source_promote_remote(name, source, folder, json, client),
         Command::SourceUnpromote { name } => source_unpromote(name, json, client),
         Command::SourceRename { old, new } => source_rename(old, new, json, client),
         Command::SourceRemove { name, force } => source_remove(name, *force, json, client),
@@ -254,6 +259,39 @@ fn source_promote(name: &str, path: &str, json: bool, client: &RpcClient) -> Com
         Ok(result) => CommandOutcome::ok(json_or(
             &result,
             || render::render_source_promoted(&result),
+            json,
+        )),
+        Err(RpcCallError::Rpc { message, data, .. }) => {
+            let reason = data
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str);
+            CommandOutcome::err(match reason {
+                Some(reason) => format!("{message} (reason: {reason})"),
+                None => message,
+            })
+        }
+        Err(e) => CommandOutcome::err(describe_error(&e)),
+    }
+}
+
+/// `source promote <name> @<parent>:<folder>` (PR-9): one `source.promote`
+/// call with `{name, source, folder}`. A refusal prints the daemon's message
+/// and its stable `reason` and exits 1; nothing has changed then. Links the
+/// daemon did not rewrite are listed, one line each, and the command still
+/// exits 0: the promote was made.
+fn source_promote_remote(
+    name: &str,
+    source: &str,
+    folder: &str,
+    json: bool,
+    client: &RpcClient,
+) -> CommandOutcome {
+    let params = json!({"name": name, "source": source, "folder": folder});
+    match client.call("source.promote", params) {
+        Ok(result) => CommandOutcome::ok(json_or(
+            &result,
+            || render::render_source_promoted_remote(&result),
             json,
         )),
         Err(RpcCallError::Rpc { message, data, .. }) => {

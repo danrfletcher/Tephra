@@ -5,8 +5,12 @@
 //! `rpc_promote.rs`; it lives at the top level because it drives the
 //! `fix_world` daemon, which `tests/integration.rs` does not link.
 
+#![allow(dead_code)]
+
+mod account_rw_rig;
 mod fix_world;
 mod fixtures;
+mod remote_support;
 
 use std::time::Duration;
 
@@ -146,4 +150,77 @@ fn source_unregister_of_a_promoted_source_is_an_unpromote_and_of_a_plain_one_is_
     let listed = client.request("source.list", json!({}));
     assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
     d.close();
+}
+
+// ---- a remote child: the same refusals and the added fields ---------------
+
+mod remote_child {
+    use super::*;
+    use crate::account_rw_rig::{Acct, ALPHA, SRC};
+    use crate::remote_support::seed_queued_upload;
+
+    const CHILD: &str = "alpha-src";
+
+    fn promoted() -> Acct {
+        let a = Acct::start();
+        let r = a.d.rpc(
+            "source.promote",
+            json!({"name": CHILD, "source": SRC, "folder": ALPHA}),
+        );
+        assert!(r.get("error").is_none(), "{r}");
+        a
+    }
+
+    fn assert_refusal(frame: &Value, reason: &str) {
+        assert_eq!(frame["error"]["code"], SOURCE_ERROR, "{frame}");
+        assert_eq!(frame["error"]["data"]["reason"], reason, "{frame}");
+        assert!(
+            frame["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn a_remote_refusal_carries_the_same_reason_over_http_and_websocket() {
+        let a = promoted();
+        seed_queued_upload(&a.d.cache_path, CHILD, "README.md");
+        let mut ws = a.d.connect();
+        let over_http = a.d.rpc("source.unpromote", json!({"name": CHILD}));
+        let over_ws = ws.reply("source.unpromote", json!({"name": CHILD}));
+        assert_refusal(&over_http, "queued_uploads");
+        assert_refusal(&over_ws, "queued_uploads");
+        assert_eq!(
+            over_http["error"]["message"], over_ws["error"]["message"],
+            "one message on both transports"
+        );
+        // The parent is not a child of anything: the same reason as a local one.
+        let parent_http = a.d.rpc("source.unpromote", json!({"name": SRC}));
+        let parent_ws = ws.reply("source.unpromote", json!({"name": SRC}));
+        assert_refusal(&parent_http, "not_promoted");
+        assert_refusal(&parent_ws, "not_promoted");
+        a.d.close();
+    }
+
+    #[test]
+    fn a_remote_success_adds_kept_clone_path_notices_and_skipped_to_the_reply() {
+        let a = promoted();
+        let mut ws = a.d.connect();
+        let result = ws.request("source.unpromote", json!({"name": CHILD}));
+        for key in [
+            "name",
+            "parent",
+            "folder",
+            "units_moved",
+            "files_changed",
+            "status",
+        ] {
+            assert!(result.get(key).is_some(), "{key}: {result}");
+        }
+        assert_eq!(result["kept_clone_path"], Value::Null, "{result}");
+        assert_eq!(result["notices"], json!([]), "{result}");
+        assert_eq!(result["skipped"], json!([]), "{result}");
+        a.d.close();
+    }
 }

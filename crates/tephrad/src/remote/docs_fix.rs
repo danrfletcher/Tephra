@@ -89,13 +89,19 @@ impl GithubFixer {
         let drive = &*self.hub.drive;
 
         // The Doc is where the index read it (E3, E15).
-        let head = match reg.runtime.block_on(drive.get_file(&file_id)) {
+        let head = match reg
+            .runtime
+            .block_on(crate::remote::drive_write::head_for_write(drive, &file_id))
+        {
             Ok(head) => head,
             Err(RemoteError::NotFound) => {
                 return Err(RowResult::NothingToFix("the Doc is gone on Drive".into()))
             }
             Err(e) => return Ok(Tried::Failed(e)),
         };
+        if let Some(why) = crate::remote::drive_write::view_only_refusal(&head) {
+            return Err(wait(why, false));
+        }
         if head.trashed {
             return Err(RowResult::NothingToFix(
                 "the Doc is in the Drive trash".into(),

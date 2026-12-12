@@ -220,10 +220,7 @@ impl GithubFixer {
         let ran = self.registry().map(|reg| {
             reg.runtime.block_on(async {
                 let drive = &*self.hub.drive;
-                let head = match drive.get_file(&file_id).await {
-                    Ok(head) => head,
-                    Err(e) => return Err(e),
-                };
+                let head = crate::remote::drive_write::head_for_write(drive, &file_id).await?;
                 Ok((head, ()))
             })
         });
@@ -235,6 +232,11 @@ impl GithubFixer {
             Some(Err(e)) => return Ok(Tried::Failed(e)),
             None => return Err(wait("the daemon is stopping", false)),
         };
+        // A file the account may only view is not written to: the row waits,
+        // as a repo with no push right does, and nothing is sent.
+        if let Some(why) = crate::remote::drive_write::view_only_refusal(&head) {
+            return Err(wait(why, false));
+        }
         if head.trashed {
             return Err(RowResult::NothingToFix(
                 "the file is in the Drive trash".into(),
@@ -326,7 +328,8 @@ impl GithubFixer {
 
         // The check right before the bytes go (E3).
         let sent: Result<Option<(String, Landing)>, RemoteError> = reg.runtime.block_on(async {
-            let again = self.hub.drive.get_file(&file_id).await?;
+            let again =
+                crate::remote::drive_write::head_for_write(&*self.hub.drive, &file_id).await?;
             if again.trashed || again.revision() != Some(recorded.as_str()) {
                 return Ok(None);
             }

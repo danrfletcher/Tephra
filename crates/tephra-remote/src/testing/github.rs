@@ -1,9 +1,10 @@
 //! The fake GitHub server: the REST routes [`crate::github::GithubClient`]
 //! uses, over an in-memory set of repos.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use axum::body::{Body, Bytes};
 use axum::extract::{Json, Path, Query, State};
 use axum::http::{header, HeaderMap};
 use axum::response::Response;
@@ -11,7 +12,10 @@ use axum::routing::{get, patch, post};
 use axum::Router;
 use serde_json::json;
 
-use super::{etagged, fake_sha, json_response, serve, with_header, Common, Flavor, Served};
+use super::{
+    etagged, fake_sha, gzip, gzip_unfinished, json_response, serve, with_header, AuthMode, Common,
+    Flavor, RequestLog, Served, TarBuilder,
+};
 use crate::clock::{Clock, SystemClock};
 
 /// How the fake rate-limits, in GitHub's styles.
@@ -97,7 +101,26 @@ struct Branch {
     /// Pushes made by someone else just before the next ref update of this
     /// branch is looked at: a branch tip that moved under a fix.
     before_ref_update: Vec<(String, Vec<u8>)>,
+    /// The tree at each of the last commits, by commit sha: what a tarball
+    /// of an older commit serves after the branch has moved on.
+    history: BTreeMap<String, Snap>,
 }
+
+/// A branch's tree at one commit.
+#[derive(Clone)]
+struct Snap {
+    files: BTreeMap<String, Vec<u8>>,
+    modes: BTreeMap<String, String>,
+    submodules: BTreeMap<String, String>,
+}
+
+/// How many commits back a branch keeps its tree for a tarball.
+const HISTORY_KEPT: usize = 8;
+
+/// The signature the redirect to the download host carries. It stands for
+/// the secret in a real signed URL: a test looks for it everywhere it must
+/// not be.
+pub const CODELOAD_MARKER: &str = "SECRET-MARK";
 
 /// One commit of a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +180,29 @@ struct Repo {
     /// A repo with no commit: GitHub answers 409 to the tree and commit
     /// routes, though the repo itself exists.
     empty: bool,
+    /// Shown by the account list as a fork.
+    fork: bool,
+    /// Shown by the account list as archived.
+    archived: bool,
+    /// `permissions.push` in the account list.
+    can_push: bool,
+    /// The repo's own answer leaves out `permissions` (as GitHub does for a
+    /// request it does not know the token of).
+    omit_permissions: bool,
+    /// `pushed_at` in the account list.
+    pushed_at: Option<String>,
+    /// Every route of the repo answers this status (a 403 is the SAML kind,
+    /// a 451 the blocked kind), though the account list still names it.
+    fail: Option<u16>,
+    /// The tarball route answers this status for this repo (the listing and
+    /// every other route are untouched).
+    tarball_fail: Option<u16>,
+    /// A recursive tree of this repo longer than this is cut and says
+    /// `truncated` (the fake-wide limit applies when this is `None`).
+    tree_limit: Option<usize>,
+    /// Every tree listing of this repo, one level or recursive, is cut and
+    /// says `truncated`: a tree that cannot be completed.
+    unlistable: bool,
 }
 
 struct State_ {
@@ -166,6 +212,27 @@ struct State_ {
     /// A recursive tree longer than this is cut and says `truncated`.
     tree_limit: Option<usize>,
     created: Created,
+    /// Owners the account list shows as organisations (any other owner is a
+    /// user).
+    org_owners: BTreeSet<String>,
+    /// How long a tree read takes before it answers.
+    tree_delay: std::time::Duration,
+    /// Tree reads being answered now, and the most there ever were.
+    trees_in_flight: usize,
+    max_trees_in_flight: usize,
+    /// Where the download host is (`http://127.0.0.1:port`).
+    codeload_base: String,
+    /// Locations the next tarball requests are sent to instead of the
+    /// download host, in turn.
+    tarball_redirect: VecDeque<String>,
+    /// How long a tarball download takes before it starts to answer.
+    tarball_delay: std::time::Duration,
+    /// Downloads being answered now, and the most there ever were.
+    tarballs_in_flight: usize,
+    max_tarballs_in_flight: usize,
+    /// For the next downloads, in turn: the body is cut after this many
+    /// entries (past the pax header and the root directory).
+    cut_next: VecDeque<usize>,
 }
 
 impl Branch {
@@ -178,6 +245,7 @@ impl Branch {
             log: Vec::new(),
             protection: None,
             before_ref_update: Vec::new(),
+            history: BTreeMap::new(),
         };
         b.record("initial", Vec::new());
         b
@@ -193,7 +261,21 @@ impl Branch {
             tree: self.tree_sha(),
             changed,
         };
+        self.history.insert(
+            rec.sha.clone(),
+            Snap {
+                files: self.files.clone(),
+                modes: self.modes.clone(),
+                submodules: self.submodules.clone(),
+            },
+        );
         self.log.push(rec);
+        if self.log.len() > HISTORY_KEPT {
+            let old = self.log[self.log.len() - HISTORY_KEPT - 1].sha.clone();
+            if self.log.last().map(|r| &r.sha) != Some(&old) {
+                self.history.remove(&old);
+            }
+        }
     }
 
     /// Every entry below `dir` (`""` is the root): `(path from the root,
@@ -304,7 +386,11 @@ pub struct FakeGithub {
     base_url: String,
     state: Arc<Mutex<State_>>,
     common: Arc<Common<GithubLimit>>,
+    /// The download host a tarball redirects to: its own port, its own
+    /// request log, and no token check (a request there carries none).
+    codeload: Arc<Common<GithubLimit>>,
     _served: Served,
+    _codeload_served: Served,
 }
 
 type Shared = (Arc<Mutex<State_>>,);
@@ -323,20 +409,43 @@ impl FakeGithub {
             repos: BTreeMap::new(),
             tree_limit: None,
             created: Created::default(),
+            org_owners: BTreeSet::new(),
+            tree_delay: std::time::Duration::ZERO,
+            trees_in_flight: 0,
+            max_trees_in_flight: 0,
+            codeload_base: String::new(),
+            tarball_redirect: VecDeque::new(),
+            tarball_delay: std::time::Duration::ZERO,
+            tarballs_in_flight: 0,
+            max_tarballs_in_flight: 0,
+            cut_next: VecDeque::new(),
         }));
-        let common = Arc::new(Common::new(
-            clock,
-            Flavor {
-                unauthorized: || error_body(401),
-                error: error_body,
-                limited,
-            },
-        ));
+        let flavor = || Flavor {
+            unauthorized: || error_body(401),
+            error: error_body,
+            limited,
+        };
+        let common = Arc::new(Common::new(clock.clone(), flavor()));
+        let codeload = Arc::new(Common::new(clock, flavor()));
+        *codeload.auth() = AuthMode::Open;
+        let codeload_router = Router::new()
+            .route(
+                "/{owner}/{repo}/legacy.tar.gz/{*sha}",
+                get(codeload_download),
+            )
+            .with_state((state.clone(),));
+        let codeload_served = serve(codeload_router, codeload.clone()).await;
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .codeload_base = format!("http://{}", codeload_served.addr);
         let router = Router::new()
             .route("/user", get(user))
+            .route("/user/repos", get(user_repos))
             .route("/repos/{owner}/{repo}", get(repo_info))
             .route("/repos/{owner}/{repo}/git/trees/{*git_ref}", get(tree))
             .route("/repos/{owner}/{repo}/git/blobs/{sha}", get(blob))
+            .route("/repos/{owner}/{repo}/tarball/{*sha}", get(tarball))
             .route("/repos/{owner}/{repo}/contents/{*path}", get(contents))
             .route("/repos/{owner}/{repo}/commits/{*git_ref}", get(commit))
             .route("/repos/{owner}/{repo}/commits", get(commit_list))
@@ -354,7 +463,9 @@ impl FakeGithub {
             base_url: format!("http://{}", served.addr),
             state,
             common,
+            codeload,
             _served: served,
+            _codeload_served: codeload_served,
         }
     }
 
@@ -385,8 +496,169 @@ impl FakeGithub {
                 hidden: false,
                 moved_to: None,
                 empty: false,
+                fork: false,
+                archived: false,
+                can_push: true,
+                omit_permissions: false,
+                pushed_at: Some("2026-01-01T00:00:00Z".to_string()),
+                fail: None,
+                tarball_fail: None,
+                tree_limit: None,
+                unlistable: false,
             },
         );
+    }
+
+    fn repo_mut<T>(&self, full_name: &str, f: impl FnOnce(&mut Repo) -> T) -> T {
+        let mut state = self.state();
+        f(state.repos.get_mut(full_name).expect("repo was added"))
+    }
+
+    /// The account list shows the repo as a fork (`fork: true`).
+    pub fn set_fork(&self, full_name: &str, fork: bool) {
+        self.repo_mut(full_name, |r| r.fork = fork);
+    }
+
+    /// The account list shows the repo as archived.
+    pub fn set_archived(&self, full_name: &str, archived: bool) {
+        self.repo_mut(full_name, |r| r.archived = archived);
+    }
+
+    /// `permissions.push` of the repo in the account list.
+    pub fn set_can_push(&self, full_name: &str, can_push: bool) {
+        self.repo_mut(full_name, |r| r.can_push = can_push);
+    }
+
+    /// The repo's own answer (`GET /repos/{owner}/{repo}`) leaves out the
+    /// `permissions` object when `omit` is set. The account list is
+    /// untouched.
+    pub fn omit_repo_permissions(&self, full_name: &str, omit: bool) {
+        self.repo_mut(full_name, |r| r.omit_permissions = omit);
+    }
+
+    /// `pushed_at` of the repo in the account list.
+    pub fn set_pushed_at(&self, full_name: &str, pushed_at: Option<&str>) {
+        self.repo_mut(full_name, |r| r.pushed_at = pushed_at.map(str::to_string));
+    }
+
+    /// The account list shows repos of `owner` as owned by an organisation
+    /// (`owner.type` is `Organization`); every other owner is a `User`.
+    pub fn set_org_owner(&self, owner: &str, is_org: bool) {
+        let mut state = self.state();
+        if is_org {
+            state.org_owners.insert(owner.to_string());
+        } else {
+            state.org_owners.remove(owner);
+        }
+    }
+
+    /// Every route of the repo answers `status` (`None` lifts it) while the
+    /// account list still names it: a 403 is the one an organisation's SAML
+    /// enforcement gives, a 451 the one a blocked repository gives.
+    pub fn fail_repo(&self, full_name: &str, status: Option<u16>) {
+        self.repo_mut(full_name, |r| r.fail = status);
+    }
+
+    /// Cuts every recursive tree of this repo longer than `limit` entries
+    /// (see [`FakeGithub::set_tree_limit`], which is for every repo).
+    pub fn set_repo_tree_limit(&self, full_name: &str, limit: Option<usize>) {
+        self.repo_mut(full_name, |r| r.tree_limit = limit);
+    }
+
+    /// Every tree listing of the repo, one directory or the whole, is cut
+    /// short and says `truncated`: a tree that can never be completed.
+    pub fn set_repo_unlistable(&self, full_name: &str, unlistable: bool) {
+        self.repo_mut(full_name, |r| r.unlistable = unlistable);
+    }
+
+    /// How long every tree read takes to answer (for a test of how many are
+    /// in flight at once).
+    pub fn set_tree_delay(&self, delay: std::time::Duration) {
+        self.state().tree_delay = delay;
+    }
+
+    /// The most tree reads that were being answered at one moment.
+    pub fn max_trees_in_flight(&self) -> usize {
+        self.state().max_trees_in_flight
+    }
+
+    /// The repos the account list names, in the order it names them.
+    pub fn account_repo_names(&self) -> Vec<String> {
+        let state = self.state();
+        listed_names(&state)
+    }
+
+    /// An account like Dan's: signed in as `danrfletcher`, 209 repos
+    /// reachable. Owned: 160 (20 forks, one archived `archived-old`, one
+    /// empty `empty-repo`), organisation `northcoders` 30, organisation
+    /// `nueral-dev` 18, and one collaborator repo `friend/shared-notes`
+    /// (a user's, not an organisation's). Each repo has a `README.md`
+    /// (the empty one has nothing).
+    pub fn seed_whole_account(&self) {
+        self.set_login("danrfletcher");
+        self.set_org_owner("northcoders", true);
+        self.set_org_owner("nueral-dev", true);
+        let add = |full: &str| {
+            self.add_repo(full, "main");
+            self.put_file(full, "main", "README.md", format!("# {full}\n").as_bytes());
+        };
+        for i in 0..158 {
+            add(&format!("danrfletcher/repo-{i:03}"));
+        }
+        add("danrfletcher/archived-old");
+        self.set_archived("danrfletcher/archived-old", true);
+        self.set_can_push("danrfletcher/archived-old", false);
+        self.add_repo("danrfletcher/empty-repo", "main");
+        self.set_empty("danrfletcher/empty-repo", true);
+        for i in 0..30 {
+            add(&format!("northcoders/course-{i:02}"));
+        }
+        for i in 0..18 {
+            add(&format!("nueral-dev/service-{i:02}"));
+        }
+        add("friend/shared-notes");
+        for i in 0..20 {
+            self.set_fork(&format!("danrfletcher/repo-{i:03}"), true);
+        }
+    }
+
+    /// Makes the repo's `pushed_at` later than any it has had, as a push to
+    /// it does on GitHub (`put_file` changes the files, not this stamp).
+    /// Returns the new stamp.
+    pub fn bump_pushed_at(&self, full_name: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TICKS: AtomicU64 = AtomicU64::new(1);
+        let n = TICKS.fetch_add(1, Ordering::SeqCst);
+        let stamp = format!(
+            "2026-06-{:02}T{:02}:{:02}:{:02}Z",
+            1 + (n / 86_400) % 28,
+            (n / 3600) % 24,
+            (n / 60) % 60,
+            n % 60
+        );
+        self.set_pushed_at(full_name, Some(&stamp));
+        stamp
+    }
+
+    /// An account that needs paging: signed in as `danrfletcher`, 250 repos
+    /// of three owners, `danrfletcher` 130, the organisation `northcoders`
+    /// 70 and the organisation `nueral-dev` 50. Each repo has a
+    /// `README.md`. Three pages of 100 at the largest page size.
+    pub fn seed_paging_account(&self) {
+        self.set_login("danrfletcher");
+        self.set_org_owner("northcoders", true);
+        self.set_org_owner("nueral-dev", true);
+        for (owner, count) in [
+            ("danrfletcher", 130),
+            ("northcoders", 70),
+            ("nueral-dev", 50),
+        ] {
+            for i in 0..count {
+                let full = format!("{owner}/repo-{i:03}");
+                self.add_repo(&full, "main");
+                self.put_file(&full, "main", "README.md", format!("# {full}\n").as_bytes());
+            }
+        }
     }
 
     /// Makes the repo one with no commit at all: the tree and commit
@@ -648,6 +920,84 @@ impl FakeGithub {
             .moved_to = Some(location.to_string());
     }
 
+    /// The tarball route answers `status` for this repo, and only that
+    /// route: the listing still sees the repo (`None` lifts it).
+    pub fn refuse_tarball(&self, full_name: &str, status: Option<u16>) {
+        self.repo_mut(full_name, |r| r.tarball_fail = status);
+    }
+
+    /// The tarball requests the GitHub side has seen, oldest first.
+    pub fn tarball_requests(&self) -> Vec<super::LoggedRequest> {
+        self.common
+            .log
+            .all()
+            .into_iter()
+            .filter(|r| r.method == "GET" && r.path.contains("/tarball/"))
+            .collect()
+    }
+
+    /// The requests the download host has seen, headers included.
+    pub fn codeload_log(&self) -> RequestLog {
+        self.codeload.log.clone()
+    }
+
+    /// Where the download host is (`http://127.0.0.1:port`).
+    pub fn codeload_url(&self) -> String {
+        self.state().codeload_base.clone()
+    }
+
+    /// The next `n` requests to the download host answer `status`: an
+    /// expired signature, a refused download.
+    pub fn fail_next_codeload(&self, n: usize, status: u16) {
+        let mut script = self.codeload.script();
+        for _ in 0..n {
+            script.fail_next.push_back(status);
+        }
+    }
+
+    /// The next request to the download host is answered with a redirect
+    /// to `location`: a second hop.
+    pub fn redirect_next_codeload(&self, location: &str) {
+        self.codeload
+            .script()
+            .redirect_next
+            .push_back(location.to_string());
+    }
+
+    /// The next tarball request to the GitHub side answers a redirect to
+    /// `location` instead of the download host (a host the client must
+    /// refuse).
+    pub fn redirect_next_tarball_to(&self, location: &str) {
+        self.state()
+            .tarball_redirect
+            .push_back(location.to_string());
+    }
+
+    /// The next download that is served is cut after `entries` entries
+    /// (`usize::MAX`: served whole, taking its turn in the script)
+    /// (past the pax header and the root directory): the body ends
+    /// with a failed connection, as a daemon killed mid-body or a network
+    /// cut would leave it.
+    pub fn cut_next_tarball_after(&self, entries: usize) {
+        self.state().cut_next.push_back(entries);
+    }
+
+    /// How long every download takes to start answering.
+    pub fn set_tarball_delay(&self, delay: std::time::Duration) {
+        self.state().tarball_delay = delay;
+    }
+
+    /// The most downloads that were being answered at one moment.
+    pub fn max_tarballs_in_flight(&self) -> usize {
+        self.state().max_tarballs_in_flight
+    }
+
+    /// Every download starts to answer only after this long, whichever
+    /// repo it is for (the download host's own latency).
+    pub fn set_codeload_latency(&self, latency: std::time::Duration) {
+        self.codeload.script().latency = latency;
+    }
+
     /// Forgets a scripted move.
     pub fn clear_move(&self, full_name: &str) {
         self.state()
@@ -685,7 +1035,23 @@ fn with_repo<T>(
     if r.hidden {
         return Err(not_found());
     }
+    if let Some(status) = r.fail {
+        return Err(Box::new(repo_failure(status)));
+    }
     f(r)
+}
+
+/// What a repo scripted to fail answers.
+fn repo_failure(status: u16) -> Response {
+    let message = match status {
+        403 => {
+            "Resource protected by organization SAML enforcement. You must grant your \
+                Personal Access token access to this organization."
+        }
+        451 => "Repository access blocked",
+        _ => return error_body(status),
+    };
+    json_response(status, &json!({ "message": message }))
 }
 
 fn resolve<'a>(repo: &'a Repo, git_ref: &str) -> Option<&'a Branch> {
@@ -716,18 +1082,123 @@ async fn user(State(shared): State<Shared>, headers: HeaderMap) -> Response {
     etagged(&headers, "application/json", body)
 }
 
+/// The names the account list shows, in order: every repo the token can
+/// see (a hidden one is not named), by full name.
+fn listed_names(state: &State_) -> Vec<String> {
+    state
+        .repos
+        .iter()
+        .filter(|(_, r)| !r.hidden)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// `GET /user/repos`: the repos the token's user can reach, `per_page` (at
+/// most 100, 30 when not given) to a `page`.
+async fn user_repos(
+    State(shared): State<Shared>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let per_page = query
+        .get("per_page")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(30)
+        .clamp(1, 100);
+    let page = query
+        .get("page")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut names = listed_names(&state);
+    // `sort=pushed`: the latest push first, as GitHub orders it (a repo
+    // never pushed to comes last), ties by name.
+    if query.get("sort").map(String::as_str) == Some("pushed") {
+        names.sort_by(|a, b| {
+            let (pa, pb) = (&state.repos[a].pushed_at, &state.repos[b].pushed_at);
+            pb.cmp(pa).then_with(|| a.cmp(b))
+        });
+    }
+    let total = names.len();
+    let body: Vec<serde_json::Value> = names
+        .into_iter()
+        .skip((page - 1) * per_page)
+        .take(per_page)
+        .map(|full| {
+            let r = &state.repos[&full];
+            let (owner, name) = full.split_once('/').unwrap_or((&full, ""));
+            let kind = if state.org_owners.contains(owner) {
+                "Organization"
+            } else {
+                "User"
+            };
+            json!({
+                "id": r.id,
+                "name": name,
+                "full_name": full,
+                "owner": { "login": owner, "type": kind },
+                "private": false,
+                "fork": r.fork,
+                "archived": r.archived,
+                "default_branch": r.default_branch,
+                "pushed_at": r.pushed_at,
+                "permissions": { "admin": false, "push": r.can_push, "pull": true },
+            })
+        })
+        .collect();
+    drop(state);
+    let response = etagged(
+        &headers,
+        "application/json",
+        serde_json::Value::Array(body).to_string().into_bytes(),
+    );
+    // GitHub names the other pages in a `Link` header, and sends none when
+    // the whole list fits on one page.
+    let last = total.div_ceil(per_page).max(1);
+    if last == 1 {
+        return response;
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1");
+    let at =
+        |p: usize| format!("http://{host}/user/repos?per_page={per_page}&page={p}&sort=pushed");
+    let mut links = Vec::new();
+    if page < last {
+        links.push(format!("<{}>; rel=\"next\"", at(page + 1)));
+        links.push(format!("<{}>; rel=\"last\"", at(last)));
+    }
+    if page > 1 {
+        links.push(format!("<{}>; rel=\"first\"", at(1)));
+        links.push(format!("<{}>; rel=\"prev\"", at(page - 1)));
+    }
+    if links.is_empty() {
+        return response;
+    }
+    with_header(response, "link", &links.join(", "))
+}
+
 async fn repo_info(
     State(shared): State<Shared>,
     Path((owner, repo)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response {
     unwrap(with_repo(&shared, &owner, &repo, |r| {
-        let body = json!({
+        let mut body = json!({
             "id": r.id,
             "full_name": format!("{owner}/{repo}"),
             "default_branch": r.default_branch,
             "private": r.hidden,
+            "archived": r.archived,
+            "permissions": { "admin": false, "push": r.can_push, "pull": true },
         });
+        if r.omit_permissions {
+            if let Some(map) = body.as_object_mut() {
+                map.remove("permissions");
+            }
+        }
         Ok(etagged(
             &headers,
             "application/json",
@@ -764,13 +1235,18 @@ async fn tree(
     Query(query): Query<BTreeMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let limit = shared
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .tree_limit;
+    let (global_limit, delay) = {
+        let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.trees_in_flight += 1;
+        state.max_trees_in_flight = state.max_trees_in_flight.max(state.trees_in_flight);
+        (state.tree_limit, state.tree_delay)
+    };
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let recursive = query.contains_key("recursive");
-    unwrap(with_repo(&shared, &owner, &repo, |r| {
+    let answer = unwrap(with_repo(&shared, &owner, &repo, |r| {
+        let limit = r.tree_limit.or(global_limit);
         if r.empty {
             return Err(Box::new(json_response(
                 409,
@@ -811,6 +1287,10 @@ async fn tree(
                 truncated = true;
             }
         }
+        if r.unlistable && entries.len() > 1 {
+            entries.truncate(1);
+            truncated = true;
+        }
         let sha = if dir.is_empty() {
             branch.tree_sha()
         } else {
@@ -822,7 +1302,13 @@ async fn tree(
             "application/json",
             body.to_string().into_bytes(),
         ))
-    }))
+    }));
+    shared
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trees_in_flight -= 1;
+    answer
 }
 
 async fn blob(
@@ -994,6 +1480,7 @@ async fn create_tree(
             log: Vec::new(),
             protection: None,
             before_ref_update: Vec::new(),
+            history: BTreeMap::new(),
         };
         let sha = probe.tree_sha();
         state
@@ -1188,4 +1675,207 @@ async fn commit_list(
             .collect();
         Ok(json_response(200, &json!(list)))
     }))
+}
+
+// ---------------------------------------------------------------------------
+// The tarball routes: `GET /repos/{owner}/{repo}/tarball/{sha}` answers a
+// 302 to the download host, which serves the tree at that commit as a
+// `.tar.gz` and wants no token.
+// ---------------------------------------------------------------------------
+
+fn find_snapshot<'a>(repo: &'a Repo, sha: &str) -> Option<&'a Snap> {
+    repo.branches.values().find_map(|b| b.history.get(sha))
+}
+
+/// The tar of a tree as `git archive` writes it: a pax global header, the
+/// `owner-repo-sha7/` directory, then every path in order with its
+/// directories before it. `limit` stops after that many entries past the
+/// root directory.
+fn snapshot_tar(
+    owner: &str,
+    repo: &str,
+    sha: &str,
+    snap: &Snap,
+    limit: Option<usize>,
+) -> TarBuilder {
+    let root = format!("{owner}-{repo}-{}", &sha[..sha.len().min(7)]);
+    let mut tar = TarBuilder::new();
+    tar.pax_global(sha);
+    tar.dir(&root);
+    let base = tar.entries();
+    let full = |tar: &TarBuilder| limit.is_some_and(|n| tar.entries() - base >= n);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut paths: Vec<(&String, Option<&Vec<u8>>)> = snap
+        .files
+        .iter()
+        .map(|(p, b)| (p, Some(b)))
+        .chain(snap.submodules.keys().map(|p| (p, None)))
+        .collect();
+    paths.sort_by(|a, b| a.0.cmp(b.0));
+    for (path, bytes) in paths {
+        let mut at = 0;
+        while let Some(i) = path[at..].find('/') {
+            let dir = &path[..at + i];
+            if seen.insert(dir.to_string()) {
+                if full(&tar) {
+                    return tar;
+                }
+                tar.dir(&format!("{root}/{dir}"));
+            }
+            at += i + 1;
+        }
+        if full(&tar) {
+            return tar;
+        }
+        let full_path = format!("{root}/{path}");
+        match bytes {
+            // A submodule is an empty directory in a tarball.
+            None => {
+                tar.dir(&full_path);
+            }
+            Some(bytes) if snap.modes.get(path).map(String::as_str) == Some("120000") => {
+                tar.symlink(&full_path, &String::from_utf8_lossy(bytes));
+            }
+            Some(bytes) => {
+                tar.file(&full_path, bytes);
+            }
+        }
+    }
+    tar
+}
+
+async fn tarball(
+    State(shared): State<Shared>,
+    Path((owner, repo, sha)): Path<(String, String, String)>,
+) -> Response {
+    let answer = with_repo(&shared, &owner, &repo, |r| {
+        if let Some(status) = r.tarball_fail {
+            return Err(Box::new(repo_failure(status)));
+        }
+        if r.empty {
+            return Err(Box::new(json_response(
+                409,
+                &json!({ "message": "Git Repository is empty." }),
+            )));
+        }
+        if find_snapshot(r, &sha).is_none() {
+            return Err(not_found());
+        }
+        Ok(())
+    });
+    if let Err(early) = answer {
+        return *early;
+    }
+    let location = {
+        let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.tarball_redirect.pop_front().unwrap_or_else(|| {
+            format!(
+                "{}/{owner}/{repo}/legacy.tar.gz/{sha}?sig={CODELOAD_MARKER}",
+                state.codeload_base
+            )
+        })
+    };
+    with_header(
+        json_response(302, &json!({ "message": "Found" })),
+        "location",
+        &location,
+    )
+}
+
+/// Counts a download while its body is being sent.
+struct InFlight(Arc<Mutex<State_>>);
+
+impl InFlight {
+    fn enter(state: &Arc<Mutex<State_>>) -> InFlight {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.tarballs_in_flight += 1;
+        s.max_tarballs_in_flight = s.max_tarballs_in_flight.max(s.tarballs_in_flight);
+        InFlight(state.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.tarballs_in_flight -= 1;
+    }
+}
+
+async fn codeload_download(
+    State(shared): State<Shared>,
+    Path((owner, repo, sha)): Path<(String, String, String)>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    // The signature in the URL is the only credential here.
+    if query.get("sig").map(String::as_str) != Some(CODELOAD_MARKER) {
+        return error_body(403);
+    }
+    let guard = InFlight::enter(&shared.0);
+    let (delay, scripted) = {
+        let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        (state.tarball_delay, state.cut_next.front().copied())
+    };
+    // `usize::MAX` in the script is a download that is served whole: it
+    // only takes its turn, so a test can cut the second one.
+    let cut = scripted.filter(|n| *n != usize::MAX);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let built = with_repo(&shared, &owner, &repo, |r| {
+        let Some(snap) = find_snapshot(r, &sha) else {
+            return Err(not_found());
+        };
+        Ok(snapshot_tar(&owner, &repo, &sha, snap, cut))
+    });
+    let tar = match built {
+        Ok(tar) => tar,
+        Err(early) => return *early,
+    };
+    if scripted.is_some() {
+        shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cut_next
+            .pop_front();
+    }
+    let (body, cut) = match cut {
+        Some(_) => (gzip_unfinished(tar.bytes_so_far()), true),
+        None => (gzip(&tar.finish_tar()), false),
+    };
+    let length = body.len();
+    let mut items: Vec<Result<Bytes, std::io::Error>> = body
+        .chunks(16 * 1024)
+        .map(|c| Ok(Bytes::copy_from_slice(c)))
+        .collect();
+    if cut {
+        items.push(Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "fake download host cut the body",
+        )));
+    }
+    let stream = futures_util::stream::unfold(
+        (items.into_iter(), guard),
+        |(mut items, guard)| async move {
+            let item = items.next()?;
+            if item.is_err() {
+                // Lets the headers and the first chunks reach the client
+                // before the connection fails.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Some((item, (items, guard)))
+        },
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/x-gzip"),
+    );
+    if !cut {
+        response.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            header::HeaderValue::from(length as u64),
+        );
+    }
+    response
 }

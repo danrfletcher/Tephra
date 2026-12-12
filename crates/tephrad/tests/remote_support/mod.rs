@@ -248,6 +248,8 @@ impl CredentialStore for MemStore {
 
 pub struct Daemon {
     pub registry: Arc<SourceRegistry>,
+    /// The fix engine of the daemon: a test runs a retry pass by hand.
+    pub engine: Arc<FixEngine>,
     pub addr: SocketAddr,
     pub token: String,
     pub rt: Arc<tokio::runtime::Runtime>,
@@ -521,6 +523,7 @@ impl Daemon {
             let _ = axum::serve(listener, router).await;
         });
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let engine_kept = engine.clone();
         let forwarder = Some(rt.spawn(tephrad::forward::run(
             state.clone(),
             engine,
@@ -532,6 +535,7 @@ impl Daemon {
         registry.resume_remote_sources();
         Daemon {
             registry,
+            engine: engine_kept,
             addr,
             token,
             rt,
@@ -767,6 +771,19 @@ impl Client {
         n
     }
 
+    /// The params of the next `graph:changed` that carries `fixes`, skipping
+    /// the others.
+    pub fn next_fixes(&mut self, timeout: Duration) -> Option<Value> {
+        let start = Instant::now();
+        loop {
+            let left = timeout.checked_sub(start.elapsed())?;
+            let frame = self.frame(left)?;
+            if frame["params"].get("fixes").is_some() {
+                return Some(frame["params"].clone());
+            }
+        }
+    }
+
     /// The next `graph:changed` notification carrying `sources_changed`,
     /// skipping the ordinary ones (the index's progress pushes).
     pub fn next_sources_changed(&mut self, timeout: Duration) -> Option<Value> {
@@ -799,6 +816,21 @@ pub fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     walk(dir, dir, &mut out);
     out
+}
+
+/// Every regular file below `dir` that is an archive by name (`.tar`, `.gz`
+/// or `.tgz`, in any case), relative. The fence says a whole-account pass
+/// leaves none in the data dir or the temp dir.
+pub fn archives_under(dir: &Path) -> Vec<PathBuf> {
+    files_under(dir)
+        .into_iter()
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .is_some_and(|e| matches!(e.as_str(), "tar" | "gz" | "tgz"))
+        })
+        .collect()
 }
 
 /// How long the tests wait to see that NOTHING happens: a bounded quiet

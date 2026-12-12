@@ -25,12 +25,15 @@ mod listing;
 mod pending_fixes;
 mod promote;
 mod remote;
+mod remote_adopt;
 mod remote_clone;
 mod remote_evict;
 mod remote_fetch;
 mod remote_ops;
 mod remote_pins;
+mod remote_promote;
 mod remote_sync;
+mod remote_unpromote;
 mod remote_unsent;
 mod remote_upload;
 mod schema;
@@ -62,6 +65,7 @@ pub use pending_fixes::{
 };
 pub use promote::{NewPromote, NewUnpromote, Promoted, PromotedRootRow, Unpromoted};
 pub use remote::{REMOTE_ITEM_STATES, REMOTE_SOURCE_KINDS, REMOTE_SOURCE_TABLES, REMOTE_TABLES};
+pub use remote_adopt::AdoptedRoot;
 pub use remote_clone::{
     clone_reason_not_on_branch, is_clone_reason, CloneChanges, CloneState,
     CLONE_FETCH_REASON_PREFIX, CLONE_REASON_DIVERGED, CLONE_REASON_REWRITTEN,
@@ -73,17 +77,24 @@ pub use remote_fetch::{
     ITEM_STATE_PINNED, ITEM_STATE_REMOTE,
 };
 pub use remote_ops::{
-    is_drive_item_kind, is_text_item_kind, remote_root, IndexProgress, NewRemoteItem,
-    NewRemoteSource, RemoteCursor, RemoteItemRow, RemoteSourceRow, ITEM_KIND_GDOC,
-    ITEM_KIND_GDRAWING, ITEM_KIND_GFORM, ITEM_KIND_GSHEET, ITEM_KIND_GSHORTCUT, ITEM_KIND_GSLIDES,
-    ITEM_KIND_SUBMODULE, ITEM_KIND_SYMLINK, LISTING_MARK, REASON_LFS_POINTER, REASON_LISTING,
-    REMOTE_ROOT_PREFIX, STATUS_ACTIVE, STATUS_INDEXING,
+    is_drive_item_kind, is_text_item_kind, remote_root, AccountRepoRow, IndexProgress,
+    NewRemoteItem, NewRemoteSource, RemoteCursor, RemoteItemRow, RemoteSourceOptions,
+    RemoteSourceRow, ITEM_KIND_GDOC, ITEM_KIND_GDRAWING, ITEM_KIND_GFORM, ITEM_KIND_GSHEET,
+    ITEM_KIND_GSHORTCUT, ITEM_KIND_GSLIDES, ITEM_KIND_SUBMODULE, ITEM_KIND_SYMLINK, LISTING_MARK,
+    REASON_LFS_POINTER, REASON_LISTING, REMOTE_ROOT_PREFIX, STATUS_ACTIVE, STATUS_INDEXING,
 };
 pub use remote_pins::{pin_covers, PinWrite, RemotePin};
+pub use remote_promote::{
+    split_github_prefix, NewRemotePromote, RemotePromoteError, RemotePromoteStep, RemotePromoted,
+    RemotePromotedRoot,
+};
 pub use remote_sync::{
     decode_cursor, encode_cursor, is_kept_deleted, PollState, ITEM_STATE_NEEDS_ATTENTION,
     REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE, STATUS_AUTH_REQUIRED,
     STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
+};
+pub use remote_unpromote::{
+    NewRemoteUnpromote, RemoteUnpromoteError, RemoteUnpromoteStep, RemoteUnpromoted, RepoListing,
 };
 pub use remote_unsent::UnsentWork;
 pub use remote_upload::{

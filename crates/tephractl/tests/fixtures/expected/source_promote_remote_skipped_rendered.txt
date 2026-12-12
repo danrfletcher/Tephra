@@ -1,0 +1,5 @@
+Promoted "danrfletcher/alpha" of "gh" to the github source "alpha"
+  files moved: 14, files with links rewritten: 2
+  2 link file(s) not rewritten; they stay pending and are written when they can be:
+    @gh:northcoders/course/notes/setup-ref.md - read_only: northcoders/course is archived
+    @gdrive:My Drive/Shared/plan.md - source_offline: "gdrive" is offline, so its links are rewritten when it is back

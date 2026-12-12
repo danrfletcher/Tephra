@@ -1,9 +1,12 @@
 //! GitHub, read side: the [`GithubAdapter`] trait and [`GithubClient`],
 //! its HTTP implementation.
 //!
-//! The trait names one repo per call. There is no method that lists the
-//! repos of an account or an organisation, and none that writes: the
-//! adapter answers "what is in this repo at this ref" and nothing else.
+//! The trait names one repo per call, with ONE exception:
+//! [`GithubAdapter::list_account_repos`] pages the repos the signed-in
+//! account can reach (`GET /user/repos`, nothing else: no organisation,
+//! search, star or installation route). There is no method that writes: the
+//! adapter answers "what is in this repo at this ref" and, for that one
+//! call, "which repos are there".
 //! Every call reads the token from the credential store (see
 //! [`crate::transport`] for the order of a call and the failure mapping).
 
@@ -91,13 +94,90 @@ pub struct GithubUser {
 }
 
 /// A repo that exists and is readable with the token.
+///
+/// `can_push` and `archived` are what GitHub says NOW about the token's
+/// right to write to the repo (ticket tephra-3, the write guard of PR-6).
+/// They default to the safe side when the answer omits them: no
+/// `permissions` object means no push right (`can_push` is `false`), so a
+/// guard that reads this never lets a write through on a missing field. An
+/// answer with no `archived` field is a repo that is not archived.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "RepoInfoWire")]
 pub struct RepoInfo {
     pub id: u64,
     pub full_name: String,
     pub default_branch: String,
-    #[serde(default)]
     pub private: bool,
+    /// `permissions.push`; `false` when the answer has no `permissions`.
+    pub can_push: bool,
+    /// The repo is archived (read-only on GitHub); `false` when absent.
+    pub archived: bool,
+}
+
+#[derive(Deserialize)]
+struct RepoInfoWire {
+    id: u64,
+    full_name: String,
+    default_branch: String,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    permissions: Option<PermissionsWire>,
+}
+
+impl From<RepoInfoWire> for RepoInfo {
+    fn from(w: RepoInfoWire) -> Self {
+        RepoInfo {
+            id: w.id,
+            full_name: w.full_name,
+            default_branch: w.default_branch,
+            private: w.private,
+            can_push: w.permissions.is_some_and(|p| p.push),
+            archived: w.archived,
+        }
+    }
+}
+
+/// How many repos one page of [`GithubAdapter::list_account_repos`] holds
+/// (GitHub's largest).
+pub const ACCOUNT_REPOS_PER_PAGE: u32 = 100;
+
+/// One repo of the account list (`GET /user/repos`): what the listing of a
+/// whole-account source needs to choose, read and record it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRepo {
+    /// `owner/name`.
+    pub full_name: String,
+    /// The owner's login (the account, an organisation, or the person whose
+    /// repo the account collaborates on).
+    pub owner: String,
+    /// The owner is an organisation (`owner.type` is `Organization`).
+    pub owner_is_org: bool,
+    pub default_branch: String,
+    pub fork: bool,
+    pub archived: bool,
+    pub private: bool,
+    /// `permissions.push`: the token's user may push to it.
+    pub can_push: bool,
+    /// GitHub's own timestamp text; `None` for a repo never pushed to.
+    pub pushed_at: Option<String>,
+}
+
+/// One page of the account list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountReposPage {
+    pub repos: Vec<AccountRepo>,
+    /// The page to ask for next; `None` after the last one.
+    pub next_page: Option<u32>,
+}
+
+/// Page 1 of the account list with the ETag GitHub gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountListHead {
+    pub page: AccountReposPage,
+    pub etag: Option<String>,
 }
 
 /// What a tree entry is.
@@ -172,6 +252,22 @@ pub trait GithubAdapter: Send + Sync {
         tree_sha: &'a str,
     ) -> BoxFut<'a, RemoteResult<Tree>>;
 
+    /// One page (1-based) of the repos the token's user can reach: owned,
+    /// organisation, collaborator and fork. The only call that is not about
+    /// one named repo. A GET of `/user/repos` and nothing else.
+    fn list_account_repos(&self, page: u32) -> BoxFut<'_, RemoteResult<AccountReposPage>>;
+
+    /// Page 1 of the account list, conditional on `etag` (the one of an
+    /// earlier read): `NotModified` when GitHub answers 304, else the page
+    /// and its new ETag. The same GET of `/user/repos` as
+    /// [`GithubAdapter::list_account_repos`], newest push first, plus an
+    /// `If-None-Match` header. What a poll of a whole-account source asks
+    /// every minute.
+    fn poll_account_list<'a>(
+        &'a self,
+        etag: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<Conditional<AccountListHead>>>;
+
     /// The bytes of the blob with this sha.
     fn get_blob<'a>(&'a self, repo: &'a RepoRef, sha: &'a str)
         -> BoxFut<'a, RemoteResult<Vec<u8>>>;
@@ -194,6 +290,19 @@ pub trait GithubAdapter: Send + Sync {
         path: &'a str,
         git_ref: &'a str,
     ) -> BoxFut<'a, RemoteResult<Vec<u8>>>;
+
+    /// The repo's whole tree at the commit `sha`, as one gzip-compressed tar
+    /// body read piece by piece (`GET /repos/{owner}/{repo}/tarball/{sha}`).
+    /// `sha` is a commit sha, never a branch name or `HEAD`: the bytes are
+    /// the commit that was listed, whatever the branch has become. The
+    /// request follows ONE redirect, to the download host and without the
+    /// token (see [`crate::tarball`] for the reader). The only method that
+    /// reads a whole repo in one call.
+    fn stream_tarball<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        sha: &'a str,
+    ) -> BoxFut<'a, RemoteResult<BodyStream>>;
 
     /// The commit `git_ref` points at, as a conditional request: with the
     /// `etag` of an earlier answer, an unchanged ref is `NotModified`.
@@ -242,8 +351,9 @@ impl GitBlobHasher {
     }
 }
 
-/// The real GitHub adapter. Never sleeps, never follows a redirect, never
-/// opens a listener.
+/// The real GitHub adapter. Never sleeps, never opens a listener, and
+/// follows a redirect in one place only: the tarball of a repo, once, to
+/// the download host and without the token.
 pub struct GithubClient {
     core: Core,
 }
@@ -369,6 +479,108 @@ struct TreeEntryWire {
     size: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct AccountRepoWire {
+    full_name: String,
+    owner: AccountOwnerWire,
+    #[serde(default)]
+    default_branch: String,
+    #[serde(default)]
+    fork: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    permissions: Option<PermissionsWire>,
+    #[serde(default)]
+    pushed_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AccountOwnerWire {
+    login: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct PermissionsWire {
+    #[serde(default)]
+    push: bool,
+}
+
+/// The request for one page of the account list. Always a GET of
+/// `/user/repos`, newest push first, with the ETag of an earlier read when
+/// one is given.
+fn account_list_request(page: u32, etag: Option<&str>) -> Request {
+    Request {
+        path: "/user/repos".to_string(),
+        query: vec![
+            ("per_page", ACCOUNT_REPOS_PER_PAGE.to_string()),
+            ("page", page.to_string()),
+            ("sort", "pushed".to_string()),
+        ],
+        accept: Some(JSON),
+        if_none_match: etag.map(str::to_string),
+    }
+}
+
+/// One page of the account list, from the reply to the read of `page`.
+fn account_page(
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+    page: u32,
+) -> RemoteResult<AccountReposPage> {
+    let wire: Vec<AccountRepoWire> =
+        serde_json::from_slice(body).map_err(|_| RemoteError::BadResponse("repository list"))?;
+    // GitHub names the next page in the `Link` header. A reply without one
+    // is a single page, or a server that does not page: then a full page
+    // means there may be one more.
+    let next_page = match headers.get(reqwest::header::LINK) {
+        Some(link) => link.to_str().ok().and_then(next_page_of_link),
+        None => (wire.len() as u32 >= ACCOUNT_REPOS_PER_PAGE).then_some(page + 1),
+    };
+    let repos = wire
+        .into_iter()
+        .map(|w| AccountRepo {
+            full_name: w.full_name,
+            owner: w.owner.login,
+            owner_is_org: w.owner.kind == "Organization",
+            default_branch: w.default_branch,
+            fork: w.fork,
+            archived: w.archived,
+            private: w.private,
+            can_push: w.permissions.is_some_and(|p| p.push),
+            pushed_at: w.pushed_at,
+        })
+        .collect();
+    Ok(AccountReposPage { repos, next_page })
+}
+
+/// The `page` number of the `rel="next"` entry of a `Link` header. Only the
+/// number is taken: the URL itself is never followed, so a header cannot
+/// send a request (and the token) anywhere.
+pub(crate) fn next_page_of_link(link: &str) -> Option<u32> {
+    link.split(',')
+        .map(str::trim)
+        .filter(|part| {
+            part.split(';')
+                .skip(1)
+                .any(|p| p.trim().replace(' ', "") == "rel=\"next\"")
+        })
+        .find_map(|part| {
+            let url = part.split(';').next()?.trim();
+            let url = url.strip_prefix('<')?.strip_suffix('>')?;
+            let query = url.split_once('?')?.1;
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("page="))
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|n| *n >= 1)
+        })
+}
+
 pub(crate) fn is_hex_sha(s: &str) -> bool {
     (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -419,6 +631,10 @@ impl GithubClient {
     }
 }
 
+/// The error text of a tree GitHub cut short that cannot be finished (even
+/// one directory's own listing is cut): see [`complete_tree`].
+pub const TREE_TOO_LARGE: &str = "tree too large to list completely";
+
 /// The whole tree of `git_ref` with no entry lost, even when GitHub cuts
 /// the recursive listing short (`truncated`): the cut listing is dropped
 /// and the tree is walked one level at a time, each directory by its own
@@ -430,11 +646,35 @@ pub async fn full_tree(
     repo: &RepoRef,
     git_ref: &str,
 ) -> RemoteResult<Tree> {
+    walk_tree(adapter, repo, git_ref, false).await
+}
+
+/// [`full_tree`], except that a directory whose own one-level listing GitHub
+/// cuts short is an error (`BadResponse(`[`TREE_TOO_LARGE`]`)`) instead of a
+/// listing with entries missing: a caller that must not store a part of a
+/// tree as the whole (the listing of a whole-account source) uses this.
+pub async fn complete_tree(
+    adapter: &dyn GithubAdapter,
+    repo: &RepoRef,
+    git_ref: &str,
+) -> RemoteResult<Tree> {
+    walk_tree(adapter, repo, git_ref, true).await
+}
+
+async fn walk_tree(
+    adapter: &dyn GithubAdapter,
+    repo: &RepoRef,
+    git_ref: &str,
+    strict: bool,
+) -> RemoteResult<Tree> {
     let first = adapter.list_tree(repo, git_ref).await?;
     if !first.truncated {
         return Ok(first);
     }
     let root = adapter.list_tree_level(repo, git_ref).await?;
+    if strict && root.truncated {
+        return Err(RemoteError::BadResponse(TREE_TOO_LARGE));
+    }
     let mut entries: std::collections::BTreeMap<String, TreeEntry> =
         std::collections::BTreeMap::new();
     // (directory path, directory tree sha), still to list.
@@ -448,7 +688,11 @@ pub async fn full_tree(
     while let Some((dir, sha)) = pending.pop() {
         let sub = adapter.list_tree(repo, &sha).await?;
         let (listing, cut) = if sub.truncated {
-            (adapter.list_tree_level(repo, &sha).await?, true)
+            let level = adapter.list_tree_level(repo, &sha).await?;
+            if strict && level.truncated {
+                return Err(RemoteError::BadResponse(TREE_TOO_LARGE));
+            }
+            (level, true)
         } else {
             (sub, false)
         };
@@ -470,6 +714,35 @@ pub async fn full_tree(
 impl GithubAdapter for GithubClient {
     fn whoami(&self) -> BoxFut<'_, RemoteResult<GithubUser>> {
         Box::pin(self.json("/user".to_string(), "user"))
+    }
+
+    fn list_account_repos(&self, page: u32) -> BoxFut<'_, RemoteResult<AccountReposPage>> {
+        Box::pin(async move {
+            if page == 0 {
+                return Err(RemoteError::InvalidInput("page"));
+            }
+            let reply = self.core.get(account_list_request(page, None)).await?;
+            account_page(&reply.headers, &reply.body, page)
+        })
+    }
+
+    fn poll_account_list<'a>(
+        &'a self,
+        etag: Option<&'a str>,
+    ) -> BoxFut<'a, RemoteResult<Conditional<AccountListHead>>> {
+        Box::pin(async move {
+            let reply = self.core.get(account_list_request(1, etag)).await?;
+            if reply.status == 304 {
+                return Ok(Conditional::NotModified);
+            }
+            let page = account_page(&reply.headers, &reply.body, 1)?;
+            let etag = reply
+                .headers
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            Ok(Conditional::Modified(AccountListHead { page, etag }))
+        })
     }
 
     fn get_repo<'a>(&'a self, repo: &'a RepoRef) -> BoxFut<'a, RemoteResult<RepoInfo>> {
@@ -552,6 +825,27 @@ impl GithubAdapter for GithubClient {
                 })
                 .await?;
             Ok(reply.body)
+        })
+    }
+
+    fn stream_tarball<'a>(
+        &'a self,
+        repo: &'a RepoRef,
+        sha: &'a str,
+    ) -> BoxFut<'a, RemoteResult<BodyStream>> {
+        Box::pin(async move {
+            // A full commit sha only: a branch name or `HEAD` would let the
+            // bytes be another commit than the one listed.
+            if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(RemoteError::InvalidInput("commit sha"));
+            }
+            self.core
+                .stream_via_redirect(Request {
+                    path: format!("{}/tarball/{sha}", repo.path()),
+                    accept: Some(JSON),
+                    ..Request::default()
+                })
+                .await
         })
     }
 

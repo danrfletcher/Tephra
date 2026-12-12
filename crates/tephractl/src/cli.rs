@@ -20,9 +20,11 @@ tephractl - command-line client for the tephrad daemon
 
 USAGE:
     tephractl source add <name> <path> [--no-wait] [--json]
-    tephractl source add github <name> <owner/repo> [--branch <b>] [--no-wait] [--json]
-    tephractl source add drive <name> <folder> [--no-wait] [--json]
+    tephractl source add --local <name> <path> [--no-wait] [--json]
+    tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks] [--no-wait] [--json]
+    tephractl source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me] [--no-wait] [--json]
     tephractl source promote <name> <path> [--json]
+    tephractl source promote <name> @<parent>:<folder> [--json]
     tephractl source unpromote <name> [--json]
     tephractl source rename <old> <new> [--json]
     tephractl source remove <name> [--force] [--json]
@@ -54,8 +56,16 @@ USAGE:
     tephractl auth logout github|google
     tephractl -h | --help
 
+LOCAL SOURCES:
+    source add [--local] <name> <path>
+                          Register a local folder as the source <name>. `--local` goes right
+                          after `add`; it is the only way to register a local source named
+                          github or drive (`source add --local github <path>`), because
+                          `source add github` and `source add drive` are always the remote forms.
+                          `--local` takes no --branch and no scope switch.
+
 ADD PROGRESS:
-    source add (all three forms) returns as soon as the daemon has registered the source;
+    source add (every form) returns as soon as the daemon has registered the source;
                           indexing carries on in the daemon. On an interactive terminal the
                           command then follows it: a spinner (Counting files...) while the
                           files are counted, then a progress bar with a percentage and
@@ -66,40 +76,65 @@ ADD PROGRESS:
                           permission_denied, or another client removes it.
     --no-wait             Do not follow the index: print one line and return at once. --json (the
                           daemon's answer, unchanged) and a stdout that is not a terminal do the
-                          same. Only the three `source add` forms take it, in any position
+                          same. Only the `source add` forms take it, in any position
                           among their trailing flags.
     `source list` and `status` show `indexing done/total` for a local source that is still being
     indexed (its wire status stays `active`), then `active`.
 
 GITHUB SOURCES:
-    source add github <name> <owner/repo> [--branch <b>]
-                          Register ONE GitHub repository on ONE branch (default: the repo's
-                          default branch). Needs `tephractl auth github` first. The whole file
-                          list shows within seconds, every file `remote` with 0 bytes cached;
-                          nothing is written to disk. Text files are then read once through
-                          the API in the background (`source list` shows indexing done/total,
-                          then active) for links, headings, blocks and symbols, and the bytes
-                          are dropped. Only owner/repo is accepted: an owner alone, owner/*,
-                          a URL or a path inside the repo is refused (pick one repo).
-                          A local source literally named github: `source add github <path>`
-                          (ONE argument after `github`) adds the folder <path> as the source
-                          named github; TWO arguments after `github` are always the GitHub
-                          form.
+    source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks]
+                          With <owner/repo>: register ONE GitHub repository on ONE branch
+                          (default: the repo's default branch). Needs `tephractl auth github`
+                          first. The whole file list shows within seconds, every file `remote`
+                          with 0 bytes cached; nothing is written to disk. Text files are then
+                          read once through the API in the background (`source list` shows
+                          indexing done/total, then active) for links, headings, blocks and
+                          symbols, and the bytes are dropped. Only owner/repo is accepted as the
+                          repo: an owner alone, owner/*, a URL or a path inside the repo is
+                          refused (pick one repo).
+                          Without <owner/repo>: the whole account, every repo it can reach, as
+                          ONE source (paths are <owner>/<repo>/...). --no-orgs leaves out the
+                          repos of organisations and the ones you collaborate on; --no-forks
+                          leaves out forks. `source list` shows the scope: github (all repos),
+                          github (all repos · forks off · orgs off). Every repo is listed on its
+                          default branch; one that GitHub refuses (403 SAML, 404, 451, a tree
+                          too large) is skipped and named, and the add still succeeds.
+                          A second whole-account source for the same login is refused.
+                          A single-repo source this account already covers becomes a promoted
+                          child of the new source: its name, branch, clone, pins and links stay
+                          as they were, nothing moves and no link is rewritten. A repo the
+                          switches leave out stays a source of its own. With <owner/repo> that
+                          a whole-account source already covers, the add is `source promote` of
+                          that repo, under <name>.
+                          --branch needs <owner/repo>, and --no-orgs and --no-forks need the
+                          repo left out: any other mix is refused before anything is sent.
 
 DRIVE SOURCES:
-    source add drive <name> <folder>
-                          Register ONE Google Drive folder from My Drive. <folder> is its path
-                          from My Drive (Notes/2026), its id, or its drive.google.com URL;
-                          quote it when it has spaces. Needs `tephractl auth google` first.
-                          The listing shows within seconds, every file `remote` with 0 bytes
-                          cached; nothing is written to disk. Text files and Google Docs are
-                          then read once in the background (`source list` shows indexing
-                          done/total, then active) and the bytes are dropped; Sheets, Slides,
-                          Forms, Drawings, shortcuts, binaries and files over 20 MB are listed
-                          by name only. A folder in a Shared Drive, or all of Drive, is refused.
-                          Two files with one name: the later one is `name (2)`.
-                          A local source literally named drive: `source add drive <path>`
-                          (ONE argument after `drive`); TWO arguments are always the Drive form.
+    source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me]
+                          With <folder>: register ONE Google Drive folder: one in My Drive, in a
+                          Shared Drive or shared with you. <folder> is its path from My Drive
+                          (Notes/2026), its id, or its
+                          drive.google.com URL; quote it when it has spaces. Needs `tephractl
+                          auth google` first. The listing shows within seconds, every file
+                          `remote` with 0 bytes cached; nothing is written to disk. Text files
+                          and Google Docs are then read once in the background (`source list`
+                          shows indexing done/total, then active) and the bytes are dropped;
+                          Sheets, Slides, Forms, Drawings, shortcuts, binaries and files over
+                          20 MB are listed by name only. Two files with one name: the later one
+                          is `name (2)`.
+                          Without <folder>: the whole Drive (My Drive, Shared Drives and Shared
+                          with me) as ONE source. --no-shared-drives leaves out the Shared
+                          Drives; --no-shared-with-me leaves out what is shared with you.
+                          `source list` shows the scope: drive (all of Drive), drive (all of
+                          Drive · shared drives off · shared with me off). Every item is under
+                          `My Drive/`, `Shared Drives/<drive>/` or `Shared with me/`.
+                          --no-shared-drives and --no-shared-with-me need the folder left out.
+                          A single-folder source inside the Drive becomes a promoted child of
+                          the new source (nothing moves, no link is rewritten); one the
+                          switches leave out stays a source of its own. A second whole-Drive
+                          source for the same Google account is refused. With <folder> that a
+                          whole-Drive source already holds, the add is `source promote` of
+                          that folder, under <name>.
 
 LS:
     ls <source> [folder]  List one folder of a source: kind, size, modified time and name.
@@ -302,6 +337,8 @@ pub enum BlockTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// `source add [--local] <name> <path>`: a local folder. `--local` is
+    /// what registers one literally named `github` or `drive`.
     SourceAdd {
         name: String,
         path: String,
@@ -309,20 +346,31 @@ pub enum Command {
         /// index.
         no_wait: bool,
     },
-    /// `source add github <name> <owner/repo> [--branch <b>]`: one repo, one
-    /// branch (`None`: the repo's default branch).
+    /// `source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs]
+    /// [--no-forks]`: one repo on one branch (`None` for `branch`: the
+    /// repo's default branch), or with `repo` left out (`None`) the whole
+    /// account. `include_orgs` and `include_forks` are true unless the
+    /// person turned them off; the parser only lets them be false for a
+    /// whole account, and `branch` be set only with a `repo`.
     SourceAddGithub {
         name: String,
-        repo: String,
+        repo: Option<String>,
         branch: Option<String>,
+        include_orgs: bool,
+        include_forks: bool,
         /// `--no-wait`, as for [`Command::SourceAdd`].
         no_wait: bool,
     },
-    /// `source add drive <name> <folder>`: one Drive folder (a path from My
-    /// Drive, an id or a URL).
+    /// `source add drive <name> [<folder>] [--no-shared-drives]
+    /// [--no-shared-with-me]`: one Drive folder (a path from My Drive, an
+    /// id or a URL), or with `folder` left out (`None`) the whole Drive.
+    /// The two switches are true unless the person turned them off; the
+    /// parser only lets them be false for the whole Drive.
     SourceAddDrive {
         name: String,
-        folder: String,
+        folder: Option<String>,
+        include_shared_drives: bool,
+        include_shared_with_me: bool,
         /// `--no-wait`, as for [`Command::SourceAdd`].
         no_wait: bool,
     },
@@ -338,6 +386,14 @@ pub enum Command {
     SourcePromote {
         name: String,
         path: String,
+    },
+    /// `source promote <name> @<parent>:<folder>` (PR-9): a repo
+    /// (`owner/repo`) or a Drive folder of the whole-account source
+    /// `parent` becomes the source `name`.
+    SourcePromoteRemote {
+        name: String,
+        source: String,
+        folder: String,
     },
     /// `source unpromote <name>`: the promoted source `name` folds back
     /// into the source it was promoted out of.
@@ -634,26 +690,6 @@ fn parse_trailing_flags<'a>(
     Ok((json, addr))
 }
 
-/// [`parse_trailing_flags`] for the three `source add` forms, which also take
-/// `--no-wait` (in any position among the trailing flags). No other command
-/// accepts it: everywhere else it is an unrecognized argument.
-fn parse_add_trailing_flags<'a>(
-    iter: &mut impl Iterator<Item = &'a str>,
-) -> Result<(bool, Option<String>, bool), ArgsError> {
-    let mut json = false;
-    let mut addr = None;
-    let mut no_wait = false;
-    while let Some(arg) = iter.next() {
-        match arg {
-            "--json" => json = true,
-            "--addr" => addr = Some(take_value(iter, "--addr")?),
-            "--no-wait" => no_wait = true,
-            other => return Err(ArgsError(format!("unrecognized argument: {other}"))),
-        }
-    }
-    Ok((json, addr, no_wait))
-}
-
 fn parse_source<'a>(
     iter: &mut impl Iterator<Item = &'a str>,
 ) -> Result<(Command, bool, Option<String>), ArgsError> {
@@ -665,33 +701,7 @@ fn parse_source<'a>(
     })?;
 
     match sub {
-        "add" => {
-            let name = iter
-                .next()
-                .ok_or_else(|| ArgsError("source add requires <name> <path>".to_string()))?
-                .to_string();
-            if name == "github" {
-                return parse_source_add_github(iter);
-            }
-            if name == "drive" {
-                return parse_source_add_drive(iter);
-            }
-            validate_source_name(&name)?;
-            let path = iter
-                .next()
-                .ok_or_else(|| ArgsError("source add requires <name> <path>".to_string()))?
-                .to_string();
-            let (json, addr, no_wait) = parse_add_trailing_flags(iter)?;
-            Ok((
-                Command::SourceAdd {
-                    name,
-                    path,
-                    no_wait,
-                },
-                json,
-                addr,
-            ))
-        }
+        "add" => parse_source_add(iter),
         "promote" => {
             let name = iter
                 .next()
@@ -703,6 +713,30 @@ fn parse_source<'a>(
                 .ok_or_else(|| ArgsError("source promote requires <name> <path>".to_string()))?
                 .to_string();
             let (json, addr) = parse_trailing_flags(iter)?;
+            // `@parent:folder` names a repo or a Drive folder of a
+            // whole-account source; anything else is a local path.
+            if let Some(rest) = path.strip_prefix('@') {
+                let (source, folder) = rest.split_once(':').ok_or_else(|| {
+                    ArgsError(
+                        "source promote of a repo or folder takes @<parent>:<folder>".to_string(),
+                    )
+                })?;
+                if source.is_empty() || folder.trim_matches('/').is_empty() {
+                    return Err(ArgsError(
+                        "source promote of a repo or folder takes @<parent>:<folder>".to_string(),
+                    ));
+                }
+                let (source, folder) = (source.to_string(), folder.to_string());
+                return Ok((
+                    Command::SourcePromoteRemote {
+                        name,
+                        source,
+                        folder,
+                    },
+                    json,
+                    addr,
+                ));
+            }
             Ok((Command::SourcePromote { name, path }, json, addr))
         }
         "unpromote" => {
@@ -756,135 +790,287 @@ fn parse_source<'a>(
     }
 }
 
-/// What follows `source add github`: the GitHub form (`<name> <owner/repo>
-/// [--branch <b>]`) when two positional arguments come before any flag, and
-/// otherwise a local source literally named `github` (`source add github
-/// <path>`, one positional). The rule looks at the argument list alone, so
-/// it needs no daemon: a local `<path>` is never taken for a repo, and a
-/// repo is never taken for a path.
-fn parse_source_add_github<'a>(
-    iter: &mut impl Iterator<Item = &'a str>,
-) -> Result<(Command, bool, Option<String>), ArgsError> {
-    let rest: Vec<&str> = iter.collect();
-    let positionals = rest.iter().take_while(|t| !t.starts_with("--")).count();
-    match positionals {
-        0 => Err(ArgsError(
-            "source add requires <name> <path> (or `source add github <name> <owner/repo>`)"
-                .to_string(),
-        )),
-        1 => {
-            // A local source named "github".
-            let mut tail = rest[1..].iter().copied();
-            let (json, addr, no_wait) = parse_add_trailing_flags(&mut tail)?;
-            Ok((
-                Command::SourceAdd {
-                    name: "github".to_string(),
-                    path: rest[0].to_string(),
-                    no_wait,
-                },
-                json,
-                addr,
-            ))
-        }
-        2 => {
-            let name = rest[0].to_string();
-            validate_source_name(&name)?;
-            validate_repo_spec(rest[1])?;
-            let repo = rest[1].to_string();
-            let mut json = false;
-            let mut addr = None;
-            let mut branch = None;
-            let mut no_wait = false;
-            let mut tail = rest[2..].iter().copied();
-            while let Some(arg) = tail.next() {
-                match arg {
-                    "--json" => json = true,
-                    "--no-wait" => no_wait = true,
-                    "--addr" => addr = Some(take_value(&mut tail, "--addr")?),
-                    "--branch" => {
-                        if branch.is_some() {
-                            return Err(ArgsError(
-                                "--branch given twice: a GitHub source has one branch".to_string(),
-                            ));
-                        }
-                        let b = take_value(&mut tail, "--branch")?;
-                        validate_branch(&b)?;
-                        branch = Some(b);
-                    }
-                    other => {
-                        return Err(ArgsError(format!("unrecognized argument: {other}")));
-                    }
+/// Every flag and positional of one `source add`, before anyone decides
+/// which form it is. The flags may stand anywhere among the positionals.
+struct AddArgs<'a> {
+    positionals: Vec<&'a str>,
+    json: bool,
+    addr: Option<String>,
+    /// How many times `--local` was given.
+    locals: usize,
+    /// `--local` came before every positional (the only place it may be).
+    local_first: bool,
+    branch: Option<String>,
+    /// The scope switches given (`--no-orgs`, ...), once each, in the order
+    /// they were typed.
+    switches: Vec<&'static str>,
+    /// `--no-wait` was given (any form, any position).
+    no_wait: bool,
+}
+
+const GITHUB_SWITCHES: [&str; 2] = ["--no-orgs", "--no-forks"];
+const DRIVE_SWITCHES: [&str; 2] = ["--no-shared-drives", "--no-shared-with-me"];
+
+/// The hint a refused name carries in the `github` and `drive` forms: the
+/// old one-argument habit (`source add github <path>`) lands here.
+const LOCAL_HINT: &str =
+    "to add a local folder under that name, use `tephractl source add --local <name> <path>`";
+
+fn scan_add_args<'a>(tokens: Vec<&'a str>) -> Result<AddArgs<'a>, ArgsError> {
+    let mut args = AddArgs {
+        positionals: Vec::new(),
+        json: false,
+        addr: None,
+        locals: 0,
+        local_first: false,
+        branch: None,
+        switches: Vec::new(),
+        no_wait: false,
+    };
+    let mut tokens = tokens.into_iter();
+    while let Some(token) = tokens.next() {
+        match token {
+            "--json" => args.json = true,
+            "--addr" => args.addr = Some(take_value(&mut tokens, "--addr")?),
+            "--no-wait" => args.no_wait = true,
+            "--local" => {
+                args.locals += 1;
+                if args.locals == 1 && args.positionals.is_empty() {
+                    args.local_first = true;
                 }
             }
-            Ok((
-                Command::SourceAddGithub {
-                    name,
-                    repo,
-                    branch,
-                    no_wait,
-                },
-                json,
-                addr,
-            ))
+            "--branch" => {
+                if args.branch.is_some() {
+                    return Err(ArgsError(
+                        "--branch given twice: a GitHub source has one branch".to_string(),
+                    ));
+                }
+                let branch = take_value(&mut tokens, "--branch")?;
+                validate_branch(&branch)?;
+                args.branch = Some(branch);
+            }
+            switch if GITHUB_SWITCHES.contains(&switch) || DRIVE_SWITCHES.contains(&switch) => {
+                let switch = GITHUB_SWITCHES
+                    .iter()
+                    .chain(DRIVE_SWITCHES.iter())
+                    .find(|s| **s == switch)
+                    .copied()
+                    .expect("matched above");
+                if !args.switches.contains(&switch) {
+                    args.switches.push(switch);
+                }
+            }
+            other if other.starts_with("--") => {
+                return Err(ArgsError(format!("unrecognized argument: {other}")));
+            }
+            positional => args.positionals.push(positional),
         }
-        _ => Err(ArgsError(
-            "source add github takes <name> <owner/repo>: pick one repo".to_string(),
+    }
+    Ok(args)
+}
+
+/// `source add` in all its forms: `<name> <path>` (a local folder),
+/// `--local <name> <path>` (a local folder, whatever the name), `github
+/// <name> [<owner/repo>] ...` and `drive <name> [<folder>] ...`. The
+/// argument list alone decides, so no daemon is asked: `github` and `drive`
+/// as the first word always mean the remote forms, and a local source with
+/// one of those names is added with `--local`.
+fn parse_source_add<'a>(
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    let args = scan_add_args(iter.collect())?;
+    if args.locals > 1 {
+        return Err(ArgsError(
+            "--local given twice: it is given once, right after `source add`".to_string(),
+        ));
+    }
+    if args.locals == 1 && !args.local_first {
+        return Err(ArgsError(
+            "--local goes right after `source add` (`tephractl source add --local <name> <path>`), \
+             not after a name or after github or drive"
+                .to_string(),
+        ));
+    }
+    if args.locals == 1 {
+        if let Some(flag) = args_remote_flag(&args) {
+            return Err(ArgsError(format!(
+                "unrecognized argument: {flag} (a local source takes no {flag}: it is for \
+                 `source add github` or `source add drive`)"
+            )));
+        }
+        return parse_local_add(args, "source add --local requires <name> <path>");
+    }
+    match args.positionals.first().copied() {
+        Some("github") => parse_source_add_github(args),
+        Some("drive") => parse_source_add_drive(args),
+        Some(_) => {
+            if let Some(flag) = args_remote_flag(&args) {
+                return Err(ArgsError(format!("unrecognized argument: {flag}")));
+            }
+            parse_local_add(args, "source add requires <name> <path>")
+        }
+        None => Err(ArgsError(
+            "source add requires <name> <path> (or `source add github <name> [<owner/repo>]`, \
+             `source add drive <name> [<folder>]`)"
+                .to_string(),
         )),
     }
 }
 
-/// What follows `source add drive`: the Drive form (`<name> <folder>`) when
-/// two positional arguments come before any flag, otherwise a local source
-/// literally named `drive` (`source add drive <path>`). Like the GitHub
-/// form, the argument list alone decides: no daemon is asked.
-fn parse_source_add_drive<'a>(
-    iter: &mut impl Iterator<Item = &'a str>,
-) -> Result<(Command, bool, Option<String>), ArgsError> {
-    let rest: Vec<&str> = iter.collect();
-    let positionals = rest.iter().take_while(|t| !t.starts_with("--")).count();
-    match positionals {
-        0 => Err(ArgsError(
-            "source add requires <name> <path> (or `source add drive <name> <folder>`)".to_string(),
-        )),
-        1 => {
-            let mut tail = rest[1..].iter().copied();
-            let (json, addr, no_wait) = parse_add_trailing_flags(&mut tail)?;
-            Ok((
-                Command::SourceAdd {
-                    name: "drive".to_string(),
-                    path: rest[0].to_string(),
-                    no_wait,
-                },
-                json,
-                addr,
-            ))
-        }
-        2 => {
-            let name = rest[0].to_string();
-            validate_source_name(&name)?;
-            let folder = rest[1].to_string();
-            if folder.trim().is_empty() || folder.chars().any(char::is_control) {
-                return Err(ArgsError(
-                    "source add drive needs the folder as a path from My Drive, an id or a URL"
-                        .to_string(),
-                ));
-            }
-            let mut tail = rest[2..].iter().copied();
-            let (json, addr, no_wait) = parse_add_trailing_flags(&mut tail)?;
-            Ok((
-                Command::SourceAddDrive {
-                    name,
-                    folder,
-                    no_wait,
-                },
-                json,
-                addr,
-            ))
-        }
-        _ => Err(ArgsError(
-            "source add drive takes <name> <folder>: quote a folder that has spaces".to_string(),
-        )),
+/// The first remote-only flag of `args` (`--branch` or a scope switch), as
+/// typed; a local add takes none.
+fn args_remote_flag(args: &AddArgs<'_>) -> Option<&'static str> {
+    if args.branch.is_some() {
+        return Some("--branch");
     }
+    args.switches.first().copied()
+}
+
+/// `<name> <path>` once the form is known to be a local one.
+fn parse_local_add(
+    args: AddArgs<'_>,
+    missing: &str,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    // The name is checked as soon as it is there, before a missing path is
+    // reported.
+    let mut positionals = args.positionals.iter().copied();
+    let name = positionals
+        .next()
+        .ok_or_else(|| ArgsError(missing.to_string()))?;
+    validate_source_name(name)?;
+    let path = positionals
+        .next()
+        .ok_or_else(|| ArgsError(missing.to_string()))?;
+    if let Some(extra) = positionals.next() {
+        return Err(ArgsError(format!("unrecognized argument: {extra}")));
+    }
+    Ok((
+        Command::SourceAdd {
+            name: name.to_string(),
+            path: path.to_string(),
+            no_wait: args.no_wait,
+        },
+        args.json,
+        args.addr,
+    ))
+}
+
+/// `validate_source_name` for the name of a `github` or `drive` form, with
+/// the `--local` hint on a refusal.
+fn validate_remote_source_name(name: &str) -> Result<(), ArgsError> {
+    validate_source_name(name).map_err(|e| ArgsError(format!("{e} ({LOCAL_HINT})")))
+}
+
+/// The rest of `source add github`: `<name> [<owner/repo>] [--branch <b>]
+/// [--no-orgs] [--no-forks]`. A repo makes a one-repo source (and takes
+/// `--branch`); no repo makes a whole-account source (and takes the two
+/// switches). The other combinations are refused here, before the daemon
+/// (and GitHub) hear of them; the daemon repeats the checks.
+fn parse_source_add_github(
+    args: AddArgs<'_>,
+) -> Result<(Command, bool, Option<String>), ArgsError> {
+    if let Some(flag) = args.switches.iter().find(|s| DRIVE_SWITCHES.contains(s)) {
+        return Err(ArgsError(format!("unrecognized argument: {flag}")));
+    }
+    let (name, repo) = match args.positionals.as_slice() {
+        [_] => {
+            return Err(ArgsError(
+                "source add github requires <name> (and optionally <owner/repo>)".to_string(),
+            ))
+        }
+        [_, name] => (*name, None),
+        [_, name, repo] => (*name, Some(*repo)),
+        _ => {
+            return Err(ArgsError(
+                "source add github takes <name> and at most one <owner/repo> (pick one repo)"
+                    .to_string(),
+            ))
+        }
+    };
+    validate_remote_source_name(name)?;
+    if let Some(repo) = repo {
+        validate_repo_spec(repo)?;
+        if !args.switches.is_empty() {
+            return Err(ArgsError(format!(
+                "{} cannot be used with <owner/repo>: it only applies when the whole account is \
+                 added (leave the repo out)",
+                args.switches.join(" and ")
+            )));
+        }
+    } else if args.branch.is_some() {
+        return Err(ArgsError(
+            "--branch needs <owner/repo>: a branch belongs to one repository (add the repo, or \
+             leave --branch out to add the whole account)"
+                .to_string(),
+        ));
+    }
+    Ok((
+        Command::SourceAddGithub {
+            name: name.to_string(),
+            repo: repo.map(str::to_string),
+            branch: args.branch,
+            include_orgs: !args.switches.contains(&"--no-orgs"),
+            include_forks: !args.switches.contains(&"--no-forks"),
+            no_wait: args.no_wait,
+        },
+        args.json,
+        args.addr,
+    ))
+}
+
+/// The rest of `source add drive`: `<name> [<folder>] [--no-shared-drives]
+/// [--no-shared-with-me]`. A folder makes a one-folder source; no folder
+/// makes a whole-Drive source (and takes the two switches). Like the GitHub
+/// form, the argument list alone decides.
+fn parse_source_add_drive(args: AddArgs<'_>) -> Result<(Command, bool, Option<String>), ArgsError> {
+    if args.branch.is_some() {
+        return Err(ArgsError("unrecognized argument: --branch".to_string()));
+    }
+    if let Some(flag) = args.switches.iter().find(|s| GITHUB_SWITCHES.contains(s)) {
+        return Err(ArgsError(format!("unrecognized argument: {flag}")));
+    }
+    let (name, folder) =
+        match args.positionals.as_slice() {
+            [_] => {
+                return Err(ArgsError(
+                    "source add drive requires <name> (and optionally <folder>)".to_string(),
+                ))
+            }
+            [_, name] => (*name, None),
+            [_, name, folder] => (*name, Some(*folder)),
+            _ => return Err(ArgsError(
+                "source add drive takes <name> and at most one <folder>: quote a folder that has \
+                 spaces"
+                    .to_string(),
+            )),
+        };
+    validate_remote_source_name(name)?;
+    if let Some(folder) = folder {
+        if folder.trim().is_empty() || folder.chars().any(char::is_control) {
+            return Err(ArgsError(
+                "source add drive needs the folder as a path from My Drive, an id or a URL"
+                    .to_string(),
+            ));
+        }
+        if !args.switches.is_empty() {
+            return Err(ArgsError(format!(
+                "{} cannot be used with <folder>: it only applies when the whole Drive is added \
+                 (leave the folder out)",
+                args.switches.join(" and ")
+            )));
+        }
+    }
+    Ok((
+        Command::SourceAddDrive {
+            name: name.to_string(),
+            folder: folder.map(str::to_string),
+            include_shared_drives: !args.switches.contains(&"--no-shared-drives"),
+            include_shared_with_me: !args.switches.contains(&"--no-shared-with-me"),
+            no_wait: args.no_wait,
+        },
+        args.json,
+        args.addr,
+    ))
 }
 
 /// `text` with control characters shown as `?`, for an error message.
@@ -894,10 +1080,11 @@ fn shown(text: &str) -> String {
         .collect()
 }
 
-/// F4: a GitHub source is exactly one `owner/repo`. An owner alone, a
-/// wildcard, a URL, a path inside the repo and anything else that could name
-/// more than one repository is refused here, before the daemon (and GitHub)
-/// hear of it. Mirrors the daemon's own check.
+/// A repo given to `source add github` is exactly one `owner/repo`. An
+/// owner alone, a wildcard, a URL, a path inside the repo and anything else
+/// that could name more than one repository is refused here, before the
+/// daemon (and GitHub) hear of it. Mirrors the daemon's own check. (A whole
+/// account is added by leaving the repo out, not by a wildcard.)
 fn validate_repo_spec(repo: &str) -> Result<(), ArgsError> {
     let part_ok = |p: &str| {
         !p.is_empty()
@@ -911,8 +1098,8 @@ fn validate_repo_spec(repo: &str) -> Result<(), ArgsError> {
     match (owner, name, extra) {
         (Some(o), Some(n), None) if part_ok(o) && part_ok(n) => Ok(()),
         _ => Err(ArgsError(format!(
-            "\"{}\" is not one repository: give owner/repo (pick one repo; a whole account or a \
-             list of repos cannot be added)",
+            "\"{}\" is not one repository: give owner/repo (pick one repo: an owner alone, a \
+             wildcard, a URL or a path inside a repo is not one)",
             shown(repo)
         ))),
     }
@@ -1937,6 +2124,48 @@ mod tests {
     }
 
     #[test]
+    fn source_promote_of_a_repo_or_folder_parses_the_parent_and_the_folder() {
+        let parsed = run(&["source", "promote", "alpha", "@gh:danrfletcher/alpha"]).unwrap();
+        assert_eq!(
+            parsed.command,
+            Command::SourcePromoteRemote {
+                name: "alpha".to_string(),
+                source: "gh".to_string(),
+                folder: "danrfletcher/alpha".to_string(),
+            }
+        );
+        // The folder keeps its spaces and any further colon.
+        let drive = run(&[
+            "source",
+            "promote",
+            "notes",
+            "@gdrive:My Drive/Notes: 2026",
+            "--json",
+        ])
+        .unwrap();
+        assert!(drive.json);
+        assert_eq!(
+            drive.command,
+            Command::SourcePromoteRemote {
+                name: "notes".to_string(),
+                source: "gdrive".to_string(),
+                folder: "My Drive/Notes: 2026".to_string(),
+            }
+        );
+        // A plain path is still a local promote.
+        assert!(matches!(
+            run(&["source", "promote", "t", "/p"]).unwrap().command,
+            Command::SourcePromote { .. }
+        ));
+        for bad in ["@gh", "@:x", "@gh:", "@gh:/"] {
+            assert!(
+                parse_args(["source", "promote", "t", bad]).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn source_remove_parses_name() {
         let parsed = run(&["source", "remove", "notes"]).unwrap();
         assert_eq!(
@@ -2384,6 +2613,400 @@ mod tests {
                 search(query, None),
                 "{query:?}"
             );
+        }
+    }
+
+    // ---- source add: the whole-account forms (tephra-3, G10 / E10 / F5) ----
+
+    fn gh(
+        name: &str,
+        repo: Option<&str>,
+        branch: Option<&str>,
+        (include_orgs, include_forks): (bool, bool),
+    ) -> Command {
+        Command::SourceAddGithub {
+            name: name.to_string(),
+            repo: repo.map(str::to_string),
+            branch: branch.map(str::to_string),
+            include_orgs,
+            include_forks,
+            no_wait: false,
+        }
+    }
+
+    fn dr(
+        name: &str,
+        folder: Option<&str>,
+        (include_shared_drives, include_shared_with_me): (bool, bool),
+    ) -> Command {
+        Command::SourceAddDrive {
+            name: name.to_string(),
+            folder: folder.map(str::to_string),
+            include_shared_drives,
+            include_shared_with_me,
+            no_wait: false,
+        }
+    }
+
+    fn local(name: &str, path: &str) -> Command {
+        Command::SourceAdd {
+            name: name.to_string(),
+            path: path.to_string(),
+            no_wait: false,
+        }
+    }
+
+    /// G10: every accepted form parses to the command the rules name, with
+    /// the target `None` when left out and each switch carried as `false`
+    /// only when given.
+    #[test]
+    fn g10_every_source_add_form_parses_to_its_command() {
+        let on = (true, true);
+        let cases: Vec<(Vec<&str>, Command)> = vec![
+            // GitHub: whole account, each switch alone and together.
+            (vec!["github", "g"], gh("g", None, None, on)),
+            (
+                vec!["github", "g", "--no-orgs"],
+                gh("g", None, None, (false, true)),
+            ),
+            (
+                vec!["github", "g", "--no-forks"],
+                gh("g", None, None, (true, false)),
+            ),
+            (
+                vec!["github", "g", "--no-orgs", "--no-forks"],
+                gh("g", None, None, (false, false)),
+            ),
+            (
+                vec!["github", "g", "--no-forks", "--no-orgs"],
+                gh("g", None, None, (false, false)),
+            ),
+            (
+                vec!["github", "g", "--no-orgs", "--no-orgs"],
+                gh("g", None, None, (false, true)),
+            ),
+            // GitHub: one repo, with and without a branch.
+            (vec!["github", "g", "o/r"], gh("g", Some("o/r"), None, on)),
+            (
+                vec!["github", "g", "o/r", "--branch", "dev"],
+                gh("g", Some("o/r"), Some("dev"), on),
+            ),
+            (
+                vec!["github", "g", "--branch", "dev", "o/r"],
+                gh("g", Some("o/r"), Some("dev"), on),
+            ),
+            // A GitHub source may be named github.
+            (vec!["github", "github"], gh("github", None, None, on)),
+            (
+                vec!["github", "github", "o/r"],
+                gh("github", Some("o/r"), None, on),
+            ),
+            // Drive: whole Drive, each switch alone and together.
+            (vec!["drive", "d"], dr("d", None, on)),
+            (
+                vec!["drive", "d", "--no-shared-drives"],
+                dr("d", None, (false, true)),
+            ),
+            (
+                vec!["drive", "d", "--no-shared-with-me"],
+                dr("d", None, (true, false)),
+            ),
+            (
+                vec!["drive", "d", "--no-shared-with-me", "--no-shared-drives"],
+                dr("d", None, (false, false)),
+            ),
+            // Drive: one folder, a path with spaces taken as typed.
+            (vec!["drive", "d", "Notes"], dr("d", Some("Notes"), on)),
+            (
+                vec!["drive", "d", "Work/Notes 2026"],
+                dr("d", Some("Work/Notes 2026"), on),
+            ),
+            (vec!["drive", "drive"], dr("drive", None, on)),
+            // `--local`: any valid name, github and drive included.
+            (vec!["--local", "n", "/p"], local("n", "/p")),
+            (vec!["--local", "github", "/p"], local("github", "/p")),
+            (vec!["--local", "drive", "/p"], local("drive", "/p")),
+            (vec!["--local", "日本語", "/p"], local("日本語", "/p")),
+            // A local add without `--local` is as it always was.
+            (vec!["n", "/p"], local("n", "/p")),
+            (vec!["github-atlas", "/p"], local("github-atlas", "/p")),
+        ];
+        for (rest, command) in cases {
+            let mut argv = vec!["source", "add"];
+            argv.extend(&rest);
+            let parsed = run(&argv).unwrap_or_else(|e| panic!("{rest:?}: {e}"));
+            assert_eq!(parsed.command, command, "{rest:?}");
+            assert!(!parsed.json, "{rest:?}");
+            assert_eq!(parsed.addr, None, "{rest:?}");
+        }
+    }
+
+    /// G10: `--json` and `--addr` stand anywhere among the arguments of every
+    /// form, as for any local add.
+    #[test]
+    fn g10_json_and_addr_stand_anywhere_in_every_form() {
+        let forms: Vec<(Vec<&str>, Command)> = vec![
+            (vec!["--local", "n", "/p"], local("n", "/p")),
+            (
+                vec!["github", "g", "o/r"],
+                gh("g", Some("o/r"), None, (true, true)),
+            ),
+            (vec!["github", "g"], gh("g", None, None, (true, true))),
+            (
+                vec!["drive", "d", "Notes"],
+                dr("d", Some("Notes"), (true, true)),
+            ),
+            (vec!["drive", "d"], dr("d", None, (true, true))),
+        ];
+        for (rest, command) in forms {
+            for at in 0..=rest.len() {
+                let mut argv = vec!["source", "add"];
+                let mut with = rest.clone();
+                with.splice(at..at, ["--json", "--addr", "127.0.0.1:9"]);
+                argv.extend(&with);
+                let parsed = run(&argv).unwrap_or_else(|e| panic!("{with:?}: {e}"));
+                assert_eq!(parsed.command, command, "{with:?}");
+                assert!(parsed.json, "{with:?}");
+                assert_eq!(parsed.addr.as_deref(), Some("127.0.0.1:9"), "{with:?}");
+            }
+        }
+    }
+
+    /// E10, one rule per row: what the CLI refuses before any call, and a
+    /// phrase its message must hold.
+    #[test]
+    fn e10_the_cli_refuses_each_bad_mix_with_a_message_that_names_it() {
+        let cases: Vec<(Vec<&str>, &str)> = vec![
+            // `--branch` needs a repo.
+            (
+                vec!["github", "g", "--branch", "main"],
+                "needs <owner/repo>",
+            ),
+            // GitHub switches need the repo left out, and are named.
+            (
+                vec!["github", "g", "o/r", "--no-orgs"],
+                "--no-orgs cannot be used",
+            ),
+            (
+                vec!["github", "g", "o/r", "--no-forks"],
+                "--no-forks cannot be used",
+            ),
+            (
+                vec!["github", "g", "o/r", "--no-orgs", "--no-forks"],
+                "--no-orgs and --no-forks cannot be used",
+            ),
+            // Drive switches need the folder left out, and are named.
+            (
+                vec!["drive", "d", "Notes", "--no-shared-drives"],
+                "--no-shared-drives cannot be used",
+            ),
+            (
+                vec!["drive", "d", "Notes", "--no-shared-with-me"],
+                "--no-shared-with-me cannot be used",
+            ),
+            // A switch of the wrong provider is not a switch there.
+            (
+                vec!["drive", "d", "--no-forks"],
+                "unrecognized argument: --no-forks",
+            ),
+            (
+                vec!["drive", "d", "--no-orgs"],
+                "unrecognized argument: --no-orgs",
+            ),
+            (
+                vec!["drive", "d", "--branch", "x"],
+                "unrecognized argument: --branch",
+            ),
+            (
+                vec!["github", "g", "--no-shared-drives"],
+                "unrecognized argument: --no-shared-drives",
+            ),
+            (
+                vec!["github", "g", "o/r", "--no-shared-with-me"],
+                "unrecognized argument: --no-shared-with-me",
+            ),
+            (
+                vec!["github", "g", "--nope"],
+                "unrecognized argument: --nope",
+            ),
+            // A repo is exactly owner/repo, and the message no longer says
+            // a whole account cannot be added.
+            (vec!["github", "g", "owner"], "pick one repo"),
+            (vec!["github", "g", "owner/*"], "pick one repo"),
+            (vec!["github", "g", "*/*"], "pick one repo"),
+            (
+                vec!["github", "g", "https://github.com/o/r"],
+                "pick one repo",
+            ),
+            (vec!["github", "g", "o/r/extra"], "pick one repo"),
+            (vec!["github", "g", "o/r", "extra"], "pick one repo"),
+            (
+                vec!["github", "g", "--branch", "-x", "o/r"],
+                "invalid branch name",
+            ),
+            // `--branch` twice.
+            (
+                vec!["github", "g", "o/r", "--branch", "a", "--branch", "b"],
+                "--branch given twice",
+            ),
+            // Drive folder text.
+            (vec!["drive", "d", ""], "path from My Drive"),
+            (vec!["drive", "d", "   "], "path from My Drive"),
+            (vec!["drive", "d", "No\nte"], "path from My Drive"),
+            (vec!["drive", "d", "Notes", "extra"], "quote a folder"),
+            // Missing names.
+            (vec!["github"], "source add github requires <name>"),
+            (vec!["drive"], "source add drive requires <name>"),
+            (vec![], "source add requires"),
+            (vec!["notes"], "source add requires <name> <path>"),
+        ];
+        for (rest, phrase) in cases {
+            let mut argv = vec!["source", "add"];
+            argv.extend(&rest);
+            let err = run(&argv).expect_err(&format!("{rest:?} should be refused"));
+            assert!(err.0.contains(phrase), "{rest:?}: {err}");
+            assert!(!err.0.contains("cannot be added"), "{rest:?}: {err}");
+        }
+    }
+
+    /// Old habit: `source add github <path>` is the GitHub form with a path
+    /// for a name, so it fails the name rule, and the error points at
+    /// `--local`. The same for drive.
+    #[test]
+    fn the_old_one_argument_habit_fails_the_name_rule_and_points_at_local() {
+        for argv in [
+            ["source", "add", "github", "/home/dan/notes"],
+            ["source", "add", "drive", "/home/dan/notes"],
+        ] {
+            let err = run(&argv).unwrap_err();
+            assert!(err.0.contains("invalid source name"), "{argv:?}: {err}");
+            assert!(
+                err.0.contains("tephractl source add --local <name> <path>"),
+                "{argv:?}: {err}"
+            );
+        }
+    }
+
+    /// `--local` only goes right after `add`, once, and takes nothing of the
+    /// remote forms.
+    #[test]
+    fn local_misplaced_twice_or_with_remote_flags_is_an_error() {
+        let cases: Vec<(Vec<&str>, &str)> = vec![
+            (
+                vec!["github", "--local", "g", "/p"],
+                "--local goes right after",
+            ),
+            (
+                vec!["drive", "--local", "d", "/p"],
+                "--local goes right after",
+            ),
+            (
+                vec!["github", "g", "--local", "o/r"],
+                "--local goes right after",
+            ),
+            (vec!["n", "--local", "/p"], "--local goes right after"),
+            (vec!["n", "/p", "--local"], "--local goes right after"),
+            (vec!["--local", "--local", "n", "/p"], "--local given twice"),
+            (vec!["--local", "n", "/p", "--local"], "--local given twice"),
+            (
+                vec!["--local", "n", "/p", "--branch", "b"],
+                "unrecognized argument: --branch",
+            ),
+            (
+                vec!["--local", "n", "/p", "--no-orgs"],
+                "unrecognized argument: --no-orgs",
+            ),
+            (
+                vec!["--local", "n", "/p", "--no-forks"],
+                "unrecognized argument: --no-forks",
+            ),
+            (
+                vec!["--local", "n", "/p", "--no-shared-drives"],
+                "unrecognized argument: --no-shared-drives",
+            ),
+            (
+                vec!["--local", "n", "/p", "--no-shared-with-me"],
+                "unrecognized argument: --no-shared-with-me",
+            ),
+            // Not a local add: three positionals.
+            (
+                vec!["--local", "n", "/p", "extra"],
+                "unrecognized argument: extra",
+            ),
+            (
+                vec!["--local", "github", "g", "o/r"],
+                "unrecognized argument: o/r",
+            ),
+        ];
+        for (rest, phrase) in cases {
+            let mut argv = vec!["source", "add"];
+            argv.extend(&rest);
+            let err = run(&argv).expect_err(&format!("{rest:?} should be refused"));
+            assert!(err.0.contains(phrase), "{rest:?}: {err}");
+        }
+    }
+
+    /// `--local` with a missing name or path, or a bad name, behaves as a
+    /// local add does.
+    #[test]
+    fn local_needs_a_name_and_a_path_and_keeps_the_name_rules() {
+        let err = run(&["source", "add", "--local"]).unwrap_err();
+        assert!(err.0.contains("requires <name> <path>"), "{err}");
+        let err = run(&["source", "add", "--local", "n"]).unwrap_err();
+        assert!(err.0.contains("requires <name> <path>"), "{err}");
+        let err = run(&["source", "add", "--json", "--local"]).unwrap_err();
+        assert!(err.0.contains("requires <name> <path>"), "{err}");
+        for bad in ["a b", "a/b", "a@b", "a:b", "a*b", ""] {
+            let err = run(&["source", "add", "--local", bad, "/p"]).unwrap_err();
+            assert!(err.0.contains("source name"), "{bad:?}: {err}");
+            // The `--local` hint is for the remote forms, which it is not.
+            assert!(!err.0.contains("--local <name>"), "{bad:?}: {err}");
+        }
+        // A bad name is reported before a missing path.
+        let err = run(&["source", "add", "--local", "a b"]).unwrap_err();
+        assert!(err.0.contains("invalid source name"), "{err}");
+    }
+
+    /// F5: the single-repo and single-folder forms parse as they always did
+    /// (the target, the branch, and no switch off), and the name rules are
+    /// the local ones for the remote forms too.
+    #[test]
+    fn f5_single_repo_and_single_folder_forms_are_as_before() {
+        assert_eq!(
+            run(&["source", "add", "github", "g", "o/r", "--branch", "b"])
+                .unwrap()
+                .command,
+            gh("g", Some("o/r"), Some("b"), (true, true))
+        );
+        assert_eq!(
+            run(&["source", "add", "drive", "d", "Notes"])
+                .unwrap()
+                .command,
+            dr("d", Some("Notes"), (true, true))
+        );
+        for bad in [
+            "my notes", "my/notes", "my@notes", "my:notes", "my*notes", "",
+        ] {
+            for kind in ["github", "drive"] {
+                let err = run(&["source", "add", kind, bad, "o/r"]).unwrap_err();
+                assert!(err.0.contains("source name"), "{kind} {bad:?}: {err}");
+            }
+        }
+    }
+
+    /// The usage text lists both new forms, all four switches and `--local`.
+    #[test]
+    fn usage_lists_the_new_forms_the_four_switches_and_local() {
+        for line in [
+            "tephractl source add --local <name> <path> [--no-wait] [--json]",
+            "tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks] [--no-wait] [--json]",
+            "tephractl source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me] [--no-wait] [--json]",
+            "--no-orgs leaves out",
+            "--no-forks",
+            "--no-shared-drives leaves out",
+            "--no-shared-with-me leaves out",
+        ] {
+            assert!(USAGE.contains(line), "{line}");
         }
     }
 }

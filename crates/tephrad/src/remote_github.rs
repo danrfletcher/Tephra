@@ -173,10 +173,18 @@ pub struct RemoteHub {
     pub(crate) drive_watchers: Mutex<HashMap<String, crate::watcher::WatcherHandle>>,
     /// One `resolve` at a time.
     pub(crate) resolve_lock: Mutex<()>,
+    /// What the add of a whole-Drive source learned from its listing, for
+    /// the poller started right after it (taken once, by name).
+    pub(crate) whole_seeds: Mutex<HashMap<String, crate::remote_drive::WholeMemory>>,
+    /// Whole-account sources whose next poll is a full list whatever the
+    /// clock says (a repo was folded back into one: PR-11), taken once.
+    pub(crate) full_requests: Mutex<std::collections::HashSet<String>>,
     /// The pin downloads running now (PR-12), one per source.
     pub(crate) pin_jobs: crate::remote::pin::PinJobs,
     /// What the removal of a source (PR-13) shares with its workers.
     pub(crate) removal: crate::remote::remove::Removal,
+    /// The test-only seams of a remote unpromote (PR-11).
+    pub(crate) unpromote_hooks: crate::remote::unpromote::Hooks,
     /// The registry the pin downloads fetch through: set by
     /// [`SourceRegistry::set_remote_hub`]. Weak, so the hub never keeps a
     /// registry alive.
@@ -258,8 +266,11 @@ impl RemoteHub {
             uploaders: Mutex::new(HashMap::new()),
             drive_watchers: Mutex::new(HashMap::new()),
             resolve_lock: Mutex::new(()),
+            whole_seeds: Mutex::new(HashMap::new()),
+            full_requests: Mutex::new(std::collections::HashSet::new()),
             pin_jobs: Mutex::new(HashMap::new()),
             removal: crate::remote::remove::Removal::default(),
+            unpromote_hooks: crate::remote::unpromote::Hooks::default(),
             registry: std::sync::OnceLock::new(),
         })
     }
@@ -371,6 +382,29 @@ impl RemoteHub {
     }
 }
 
+/// The two switches of a whole-account `source.add_github`, on unless the
+/// caller turned them off. `include_orgs: false` leaves out the repos of
+/// organisations and the ones the account only collaborates on;
+/// `include_forks: false` leaves out forks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GithubScope {
+    pub include_orgs: bool,
+    pub include_forks: bool,
+}
+
+impl Default for GithubScope {
+    fn default() -> Self {
+        GithubScope {
+            include_orgs: true,
+            include_forks: true,
+        }
+    }
+}
+
+/// The target of a whole-account GitHub source in `remote_sources.target`
+/// (no `owner/repo` can look like it).
+pub const WHOLE_ACCOUNT_TARGET: &str = "@account";
+
 /// What `source.add_github` answers.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RemoteAddWire {
@@ -386,6 +420,26 @@ pub struct RemoteAddWire {
     pub status: String,
     pub index_done: usize,
     pub index_total: usize,
+    /// The repos listed (a whole-account add only; left out for one repo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repos: Option<usize>,
+    /// The repos a whole-account add left out, each `needs_attention` with
+    /// its reason (left out of the reply for one repo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Vec<crate::remote::github_account::SkippedRepo>>,
+    /// The single sources a whole-account add took in as promoted children
+    /// (PR-12; left out of the reply for one repo and for a covered add).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Vec<crate::remote::adopt::AdoptedWire>>,
+    /// The single sources in scope that stayed standalone, each with why
+    /// (left out whenever `adopted` is).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_adopted: Option<Vec<crate::remote::adopt::NotAdoptedWire>>,
+    /// What the promote did, when the add was a covered one (PR-12): the
+    /// repo or folder a whole-account source covers was promoted out of it
+    /// under this name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promoted: Option<crate::rpc::backend::RemotePromoteWire>,
 }
 
 /// The remote part of one `source.list` row.
@@ -396,7 +450,9 @@ pub struct RemoteListing {
     pub branch: Option<String>,
     pub cache: bool,
     pub cache_bytes: u64,
-    pub git_bytes: u64,
+    /// What the clone's `.git` takes. `None` for a folder of a repo (its
+    /// `subpath` is set): it has no clone slot, so there is no figure.
+    pub git_bytes: Option<u64>,
     pub status: String,
     pub status_reason: Option<String>,
     pub index_done: usize,
@@ -411,6 +467,20 @@ pub struct RemoteListing {
     pub fix_behind: u64,
     /// A Drive source's unsent work (PR-11, G14); empty for any other.
     pub holds: DriveHolds,
+    /// What a whole-account GitHub source or a whole-Drive source adds to
+    /// its row: its scope and its count. `None` for a single repo or
+    /// folder.
+    pub whole: Option<WholeListing>,
+}
+
+/// The scope and the count of a whole-account source's `source.list` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeListing {
+    /// The scope as words, without the kind: `all repos · forks off`,
+    /// `all of Drive · shared with me off`.
+    pub scope: String,
+    /// Repos (GitHub) or folders (Drive).
+    pub count: u64,
 }
 
 pub(crate) fn now_secs(clock: &dyn Clock) -> i64 {
@@ -442,8 +512,8 @@ fn parse_one_repo(text: &str) -> Result<RepoRef, RegistryError> {
         refused(
             "pick_one_repo",
             format!(
-                "\"{}\" is not one repository: give owner/repo (pick one repo; a whole account or \
-                 a list of repos cannot be added)",
+                "\"{}\" is not one repository: give owner/repo (pick one repo: an owner alone, a \
+                 wildcard, a URL or a path inside a repo is not one)",
                 printable(text)
             ),
         )
@@ -598,16 +668,44 @@ impl SourceRegistry {
         }
     }
 
+    /// `name_taken` when a source (local or remote) already has this name,
+    /// compared without regard to case. The one check every add call makes
+    /// before it stores anything.
+    pub(crate) fn ensure_name_free(&self, name: &str) -> Result<(), RegistryError> {
+        let lowered = name.to_lowercase();
+        let cache = self.cache.lock().unwrap();
+        if cache
+            .list_sources()?
+            .iter()
+            .any(|r| r.name.to_lowercase() == lowered)
+        {
+            return Err(refused(
+                "name_taken",
+                format!("a source named \"{name}\" (or differing only in case) already exists"),
+            ));
+        }
+        Ok(())
+    }
+
     /// `source.add_github`: registers ONE repository on ONE branch and takes
     /// its listing at one commit (see the module doc). Blocking: call it
     /// from a blocking thread.
     ///
     /// `branch` is the repository's default branch when `None`.
+    ///
+    /// With `repo_text` left out (`None`) the call is the whole-account
+    /// form (`scope` holds its two switches): the name is checked
+    /// (`invalid_name`, then `name_taken`), then the signed-in account is
+    /// listed as one source (see [`crate::remote::github_account`]).
+    /// `branch` and a switch turned off belong to the two forms
+    /// respectively; [`crate::rpc::dispatch`] refuses the other
+    /// combinations before this is reached, so this does not look at them.
     pub fn register_github(
         &self,
         name: &str,
-        repo_text: &str,
+        repo_text: Option<&str>,
         branch: Option<&str>,
+        scope: GithubScope,
     ) -> Result<RemoteAddWire, RegistryError> {
         // 1. What needs no network.
         check_source_name(name).map_err(|why| {
@@ -616,6 +714,16 @@ impl SourceRegistry {
                 format!("\"{}\" is not a usable source name: {why}", printable(name)),
             )
         })?;
+        let Some(repo_text) = repo_text else {
+            self.ensure_name_free(name)?;
+            let Some(hub) = self.remote.get().cloned() else {
+                return Err(refused(
+                    "auth_required",
+                    "this daemon has no credential store, so no GitHub source can be added",
+                ));
+            };
+            return self.register_whole_github(name, scope, &hub);
+        };
         let repo = parse_one_repo(repo_text)?;
         if let Some(b) = branch {
             if b.is_empty() || b.chars().any(|c| c.is_control()) {
@@ -625,19 +733,11 @@ impl SourceRegistry {
                 ));
             }
         }
-        let lowered = name.to_lowercase();
-        {
-            let cache = self.cache.lock().unwrap();
-            if cache
-                .list_sources()?
-                .iter()
-                .any(|r| r.name.to_lowercase() == lowered)
-            {
-                return Err(refused(
-                    "name_taken",
-                    format!("a source named \"{name}\" (or differing only in case) already exists"),
-                ));
-            }
+        self.ensure_name_free(name)?;
+        // PR-12: a repo a whole-account source covers is promoted out of it
+        // under this name. Decided from the cache, before any request.
+        if let Some(done) = self.covered_github_add(name, &repo, branch)? {
+            return Ok(done);
         }
         let Some(hub) = self.remote.get().cloned() else {
             return Err(refused(
@@ -663,11 +763,17 @@ impl SourceRegistry {
 
         // 2. The repository, the branch and the tree at one commit.
         let adapter = hub.adapter.clone();
-        let (branch_name, commit, etag, tree) = self.runtime.block_on(async {
+        let (branch_name, commit, etag, tree, account) = self.runtime.block_on(async {
             let info = adapter
                 .get_repo(&repo)
                 .await
                 .map_err(|e| refuse_remote(e, &repo, None))?;
+            // Who the token is, kept with the source so a whole-account
+            // source added later adopts it only for the same account (F9).
+            // Best effort: the repo was just read with this token, so a
+            // failure here changes nothing about the add, and the account
+            // stays unknown.
+            let account = adapter.whoami().await.ok().map(|u| u.login);
             let branch_name = branch.map_or(info.default_branch, str::to_string);
             let head = match adapter.poll_ref(&repo, &branch_name, None).await {
                 Ok(Conditional::Modified(head)) => head,
@@ -678,14 +784,14 @@ impl SourceRegistry {
                 }
                 // A repository with no commit: 0 files, nothing to index.
                 Err(RemoteError::Unexpected { status: 409 }) => {
-                    return Ok((branch_name, String::new(), None, Vec::new()))
+                    return Ok((branch_name, String::new(), None, Vec::new(), account))
                 }
                 Err(e) => return Err(refuse_remote(e, &repo, Some(&branch_name))),
             };
             let tree = full_tree(&*adapter, &repo, &head.sha)
                 .await
                 .map_err(|e| refuse_remote(e, &repo, Some(&branch_name)))?;
-            Ok::<_, RegistryError>((branch_name, head.sha, head.etag, tree.entries))
+            Ok::<_, RegistryError>((branch_name, head.sha, head.etag, tree.entries, account))
         })?;
 
         // 3. The listing, as rows: a symlink and a submodule by name only.
@@ -694,6 +800,10 @@ impl SourceRegistry {
         let files = items.len();
         {
             let cache = self.cache.lock().unwrap();
+            // PR-12: a whole-account source stored while this repo was
+            // listed may cover it now. The repo is then in exactly one
+            // source: this add is refused, and adding it again promotes it.
+            Self::ensure_not_covered_now(&cache, &repo, &branch_name)?;
             let new = NewRemoteSource {
                 name,
                 kind: GITHUB_KIND,
@@ -703,7 +813,7 @@ impl SourceRegistry {
                 now: now_secs(&*hub.clock),
             };
             retry_cache_on_busy(&self.gate, || {
-                cache.add_remote_source(&new, &items, MAX_INDEXED_BYTES)
+                cache.add_remote_source_for(&new, &items, MAX_INDEXED_BYTES, account.as_deref())
             })?;
         }
         tracing::info!(source = %name, repo = %repo.full_name(), branch = %branch_name, files, "remote source added");
@@ -726,6 +836,11 @@ impl SourceRegistry {
             status: STATUS_INDEXING.to_string(),
             index_done: progress.done,
             index_total: progress.total,
+            repos: None,
+            skipped: None,
+            adopted: None,
+            not_adopted: None,
+            promoted: None,
         })
     }
 
@@ -733,6 +848,11 @@ impl SourceRegistry {
     /// the registry has a hub. One run per call: a caller starts it once
     /// per source per start.
     pub fn spawn_remote_index(&self, name: &str) {
+        // A whole-account source is read by the same job: `IndexJob::index`
+        // hands it to the account indexer (`remote::account_index`), one
+        // tarball per repo. A whole-Drive source's listing is already
+        // stored, so the Drive indexer reads its pending files, across all
+        // three roots, each once.
         let Some(hub) = self.remote.get().cloned() else {
             tracing::warn!(source = %name, "no remote hub: the source is listed but not indexed");
             return;
@@ -762,7 +882,11 @@ impl SourceRegistry {
     pub fn resume_remote_sources(&self) {
         if let Some(hub) = self.remote.get() {
             // A removal cut short between its two deletes (PR-13).
+            self.complete_remote_unpromotes();
             self.remove_orphan_remote_dirs(hub);
+            // A promote of a repo or folder cut off before its cached files
+            // moved (PR-9).
+            self.complete_remote_promotes();
             self.clean_up_after_downloads(hub);
             self.reconcile_cache_copies();
         }
@@ -779,6 +903,68 @@ impl SourceRegistry {
             }
         };
         for row in rows {
+            // A whole-account GitHub source is kept current by its own poller
+            // (`remote::poll::account`). Its rows are made again from its items when a rebuild
+            // dropped them, and a first index that did not finish goes on:
+            // the account indexer reads again, from scratch, every repo
+            // whose pass did not finish and sends no request for a repo
+            // that did. Nothing is reset here, so a finished repo keeps
+            // its rows.
+            if row.kind == GITHUB_KIND && row.target == WHOLE_ACCOUNT_TARGET {
+                let (restored, complete) = {
+                    let cache = self.cache.lock().unwrap();
+                    let restored = retry_cache_on_busy(&self.gate, || {
+                        cache.restore_remote_units(&row.name, MAX_INDEXED_BYTES)
+                    });
+                    let complete = matches!(
+                        cache.remote_cursor(&row.name),
+                        Ok(Some(c)) if c.index_complete
+                    );
+                    (restored, complete)
+                };
+                if let Err(e) = restored {
+                    tracing::warn!(source = %row.name, error = %e, "could not restore a whole-account source");
+                    continue;
+                }
+                if !complete {
+                    tracing::info!(source = %row.name, "the first index did not finish; each repo it did not finish is read again from scratch");
+                    self.spawn_remote_index(&row.name);
+                }
+                // Kept current from the account list (`remote::poll::account`).
+                self.spawn_remote_poll(&row.name);
+                continue;
+            }
+            // A whole-Drive source is kept current by its own poller
+            // (`remote::poll::drive_whole`). Its rows are made again from
+            // its items when a rebuild dropped them. A first index that did
+            // not finish reads again only the files not read yet. A listing
+            // cut off before it was stored is made again by the poller, at
+            // once (its target is not a folder id, so the single-root
+            // recovery below must not see it).
+            if row.kind == DRIVE_KIND && row.target == crate::remote_drive::WHOLE_DRIVE_TARGET {
+                let (restored, complete, listing_cut_off) = {
+                    let cache = self.cache.lock().unwrap();
+                    let restored = retry_cache_on_busy(&self.gate, || {
+                        cache.restore_remote_units(&row.name, MAX_INDEXED_BYTES)
+                    });
+                    let complete = matches!(
+                        cache.remote_cursor(&row.name),
+                        Ok(Some(c)) if c.index_complete
+                    );
+                    let cut = cache.remote_listing_pending(&row.name).unwrap_or(false);
+                    (restored, complete, cut)
+                };
+                if let Err(e) = restored {
+                    tracing::warn!(source = %row.name, error = %e, "could not restore a whole-Drive source");
+                    continue;
+                }
+                if !complete && !listing_cut_off {
+                    tracing::info!(source = %row.name, "the first index did not finish; the files not read yet are read");
+                    self.spawn_remote_index(&row.name);
+                }
+                self.spawn_remote_poll(&row.name);
+                continue;
+            }
             // A Drive source cut off while its folder was listed has its
             // feed position and no listing: the poller lists it again from
             // scratch (`recover_drive`), so nothing is reset here.
@@ -866,16 +1052,22 @@ impl SourceRegistry {
             .remote_index_progress(&source.name, MAX_INDEXED_BYTES)
             .ok()?;
         let clone = cache.remote_clone_state(&source.name).ok().flatten();
+        let whole = whole_listing(cache, source);
         Some(RemoteListing {
             kind: source.kind.clone(),
             repo: source.target.clone(),
             branch: source.branch.clone(),
             cache: source.cache,
             cache_bytes: cache.remote_cache_bytes(&source.name).unwrap_or(0),
-            git_bytes: self
-                .remote
-                .get()
-                .map_or(0, |hub| hub.git_bytes(&source.name)),
+            git_bytes: if source.subpath.is_some() {
+                None
+            } else {
+                Some(
+                    self.remote
+                        .get()
+                        .map_or(0, |hub| hub.git_bytes(&source.name)),
+                )
+            },
             status: source.status.clone(),
             status_reason: source.status_reason.clone(),
             index_done: progress.done,
@@ -889,7 +1081,49 @@ impl SourceRegistry {
             } else {
                 DriveHolds::default()
             },
+            whole,
         })
+    }
+}
+
+/// The scope and count of `source` when it is a whole-account GitHub source
+/// (`target` `@account`) or a whole-Drive source (`@drive`), else `None`.
+/// The switches come from the source's `remote_source_options` row (all on
+/// when it has none); the count is the repos of its last listing (GitHub)
+/// or the folders its items sit in (Drive).
+fn whole_listing(cache: &Cache, source: &RemoteSourceRow) -> Option<WholeListing> {
+    const SEP: &str = " · ";
+    let options = cache.remote_source_options(&source.name).ok().flatten();
+    let on =
+        |pick: fn(&tephra_cache::RemoteSourceOptions) -> bool| options.as_ref().is_none_or(pick);
+    match (source.kind.as_str(), source.target.as_str()) {
+        (GITHUB_KIND, WHOLE_ACCOUNT_TARGET) => {
+            let mut parts = vec!["all repos"];
+            if !on(|o| o.include_forks) {
+                parts.push("forks off");
+            }
+            if !on(|o| o.include_orgs) {
+                parts.push("orgs off");
+            }
+            Some(WholeListing {
+                scope: parts.join(SEP),
+                count: cache.remote_account_repo_count(&source.name).unwrap_or(0),
+            })
+        }
+        (DRIVE_KIND, crate::remote_drive::WHOLE_DRIVE_TARGET) => {
+            let mut parts = vec!["all of Drive"];
+            if !on(|o| o.include_shared_drives) {
+                parts.push("shared drives off");
+            }
+            if !on(|o| o.include_shared_with_me) {
+                parts.push("shared with me off");
+            }
+            Some(WholeListing {
+                scope: parts.join(SEP),
+                count: cache.remote_folder_count(&source.name).unwrap_or(0),
+            })
+        }
+        _ => None,
     }
 }
 
@@ -907,10 +1141,42 @@ pub(crate) struct IndexJob {
     gate: Arc<WriterGate>,
     events_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
     pub(crate) hub: Arc<RemoteHub>,
+    /// The job runs inside a poll of a whole-account source: the poll tells
+    /// the clients once, so the job says nothing, and a rate limit ends the
+    /// pass (the poll shows it and waits) instead of being waited out here.
+    from_poll: bool,
+    /// When a pass of a poll was stopped by a rate limit: the time it lifts.
+    limited_until: Arc<std::sync::Mutex<Option<SystemTime>>>,
+}
+
+/// The job's one cache connection and what it needs to use it, cheap to
+/// clone into a blocking task.
+#[derive(Clone)]
+pub(crate) struct DbHandle {
+    path: PathBuf,
+    gate: Arc<WriterGate>,
+    name: String,
+    conn: Arc<std::sync::Mutex<Option<Cache>>>,
+}
+
+impl DbHandle {
+    /// Runs `f` on the job's connection (opened on first use), under the
+    /// writer gate, retried while the database is busy. Blocking.
+    pub(crate) fn run<T>(
+        &self,
+        f: impl Fn(&Cache, &str) -> Result<T, tephra_cache::CacheError>,
+    ) -> Result<T, String> {
+        let mut slot = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = Some(Cache::open(&self.path).map_err(|e| e.to_string())?);
+        }
+        let cache = slot.as_ref().expect("opened above");
+        retry_cache_on_busy(&self.gate, || f(cache, &self.name)).map_err(|e| e.to_string())
+    }
 }
 
 /// How a pass over the pending files ended.
-enum PassEnd {
+pub(crate) enum PassEnd {
     Done,
     /// Stopped (the failure is recorded on the source). Another run, from
     /// the source's poller or the next start, reads what is left.
@@ -960,7 +1226,31 @@ impl IndexJob {
             gate,
             events_tx,
             hub,
+            from_poll: false,
+            limited_until: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// The job as a poll of a whole-account source runs it for the repos
+    /// the poll found: silent, and stopped (not waiting) by a rate limit.
+    /// The poll keeps [`IndexJob::limit_cell`] to learn when it lifts.
+    pub(crate) fn for_poll(mut self) -> Self {
+        self.from_poll = true;
+        self
+    }
+
+    /// Where a rate limit that stopped the pass is noted (see
+    /// [`IndexJob::for_poll`]); read it after `run` has consumed the job.
+    pub(crate) fn limit_cell(&self) -> Arc<std::sync::Mutex<Option<SystemTime>>> {
+        self.limited_until.clone()
+    }
+
+    pub(crate) fn note_limit(&self, until: SystemTime) {
+        *self.limited_until.lock().unwrap_or_else(|p| p.into_inner()) = Some(until);
+    }
+
+    pub(crate) fn is_from_poll(&self) -> bool {
+        self.from_poll
     }
 
     /// Runs the whole first index, unless another job is reading this
@@ -1006,23 +1296,28 @@ impl IndexJob {
         &self,
         f: impl Fn(&Cache, &str) -> Result<T, tephra_cache::CacheError> + Send + 'static,
     ) -> Result<T, String> {
-        let path = self.cache_path.clone();
-        let gate = self.gate.clone();
-        let name = self.name.clone();
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut slot = conn.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.is_none() {
-                *slot = Some(Cache::open(&path).map_err(|e| e.to_string())?);
-            }
-            let cache = slot.as_ref().expect("opened above");
-            retry_cache_on_busy(&gate, || f(cache, &name)).map_err(|e| e.to_string())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        let handle = self.db_handle();
+        tokio::task::spawn_blocking(move || handle.run(f))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    /// The job's connection, for code that is already on the blocking pool
+    /// (the account indexer writes a file from inside the tarball reader's
+    /// sink, so it cannot await [`IndexJob::db`]).
+    pub(crate) fn db_handle(&self) -> DbHandle {
+        DbHandle {
+            path: self.cache_path.clone(),
+            gate: self.gate.clone(),
+            name: self.name.clone(),
+            conn: self.conn.clone(),
+        }
     }
 
     pub(crate) fn announce(&self) {
+        if self.from_poll {
+            return;
+        }
         let _ = self.events_tx.send(DaemonEvent::SourceChanged {
             source: self.name.clone(),
             paths: Vec::new(),
@@ -1041,6 +1336,9 @@ impl IndexJob {
             } else {
                 PassEnd::Stopped
             });
+        }
+        if source.kind == GITHUB_KIND && source.target == WHOLE_ACCOUNT_TARGET {
+            return self.index_account(&source).await;
         }
         let repo = RepoRef::parse(&source.target).map_err(|e| e.to_string())?;
         // A run after a stop starts on a source that says `offline` or
@@ -1135,20 +1433,8 @@ impl IndexJob {
     async fn write_one(&self, path: String, bytes: Vec<u8>) -> Result<(), String> {
         // The bytes move into the blocking task, are parsed there and
         // dropped there.
-        self.db(move |cache, name| {
-            if is_lfs_pointer(&bytes) {
-                return cache.set_remote_item_reason(name, &path, Some(REASON_LFS_POINTER));
-            }
-            let Some(row) = cache.get_source(name)? else {
-                return Ok(());
-            };
-            let tx = cache.connection().unchecked_transaction()?;
-            crate::scan::write_remote_unit(cache, row.id, &path, &bytes)
-                .map_err(crate::scan::cache_error_of)?;
-            tx.commit()?;
-            Ok(())
-        })
-        .await
+        self.db(move |cache, name| write_file(cache, name, &path, &bytes))
+            .await
     }
 
     /// One blob, with the waits a rate limit asks for and a few tries for a
@@ -1188,7 +1474,7 @@ impl IndexJob {
 
     /// Sleeps until `retry_at`, noting it on the source (status stays
     /// `indexing`).
-    async fn wait_out(&self, retry_at: SystemTime) -> Result<(), ReadStop> {
+    pub(crate) async fn wait_out(&self, retry_at: SystemTime) -> Result<(), ReadStop> {
         let secs = retry_at
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -1220,7 +1506,7 @@ impl IndexJob {
     }
 }
 
-enum ReadStop {
+pub(crate) enum ReadStop {
     /// The blob is no longer there.
     Gone,
     AuthRejected,
@@ -1229,6 +1515,30 @@ enum ReadStop {
     Offline(String),
     Failed(String),
     Shutdown,
+}
+
+/// Writes the rows of one file from its bytes, or notes it is an LFS
+/// pointer and keeps it by name. The file's rows go in ONE transaction: a
+/// reader sees the file as it was or whole, and a kill leaves no unit with
+/// a content hash and part of its rows. Shared by the one-repo indexer and
+/// the account indexer.
+pub(crate) fn write_file(
+    cache: &Cache,
+    name: &str,
+    path: &str,
+    bytes: &[u8],
+) -> Result<(), tephra_cache::CacheError> {
+    if is_lfs_pointer(bytes) {
+        return cache.set_remote_item_reason(name, path, Some(REASON_LFS_POINTER));
+    }
+    let Some(row) = cache.get_source(name)? else {
+        return Ok(());
+    };
+    let tx = cache.connection().unchecked_transaction()?;
+    crate::scan::write_remote_unit(cache, row.id, path, bytes)
+        .map_err(crate::scan::cache_error_of)?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) fn is_lfs_pointer(bytes: &[u8]) -> bool {

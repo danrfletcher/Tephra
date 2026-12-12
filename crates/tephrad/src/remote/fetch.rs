@@ -29,6 +29,13 @@
 //! `remote/evict.rs`, whose eviction takes the same one-per-file slot as a
 //! download, so a fetch and an eviction of one file never overlap).
 //!
+//! A whole-account GitHub source (`@account`, ticket tephra-3 PR-6) has no
+//! repo of its own: the blob is read from the repo the file's own path names
+//! (`<owner>/<repo>/<path>`, checked against the stored list of the
+//! account's repos by [`write_guard::resolve`] before any request), and
+//! lands under the source's `clone/` directory at that same path, so one
+//! file name in two repos is two files. No git clone is made for it.
+//!
 //! Every call touches `last_used`, a call that did nothing included, and
 //! does it FIRST (before it reads the row), so an eviction pass that is
 //! deciding at the same moment sees the file as in use.
@@ -50,6 +57,7 @@ use tephra_remote::{RemoteError, UnreachableCause};
 
 use crate::registry::{retry_cache_on_busy, SourceRegistry};
 use crate::remote::safe_path::{self, SafePathError};
+use crate::remote::write_guard;
 use crate::remote_github::{hhmm_utc, now_secs, printable, RemoteHub, DRIVE_KIND, GITHUB_KIND};
 
 /// The bytes read from a file when it is hashed again.
@@ -826,6 +834,16 @@ impl SourceRegistry {
         }
     }
 
+    /// The repo of the file `path` of the whole-account source `source`,
+    /// from the stored list. A path that is in no stored repo (a repo that
+    /// left the list since the file was listed) is refused with no request.
+    fn account_repo_of(&self, source: &str, path: &str) -> Result<RepoRef, FetchFailure> {
+        let found = self.fetch_db(|c| Ok(write_guard::resolve(c, source, path)))?;
+        found
+            .and_then(|file| file.repo_ref())
+            .map_err(|why| failure("no_listing", format!("{}: {why}", printable(path))))
+    }
+
     fn fail(&self, row: &RemoteFetchRow, f: FetchFailure) -> Lead {
         let reason = f.message.clone();
         if let Err(e) = self.fetch_db(|c| c.fail_remote_download(&row.source, &row.path, &reason)) {
@@ -850,7 +868,15 @@ impl SourceRegistry {
                 "the source is being removed; nothing is downloaded for it",
             ));
         }
-        let origin = Origin::of(source, row)?;
+        // A whole-account source has no repo of its own: the file's repo is
+        // the first two names of its path, checked against the stored list
+        // BEFORE any request (PR-6, G4).
+        let account_repo = if write_guard::is_whole_account(source) {
+            Some(self.account_repo_of(&row.source, &row.path)?)
+        } else {
+            None
+        };
+        let origin = Origin::of(source, row, account_repo)?;
 
         // A GitHub copy already there is never replaced: its bytes can be
         // told from the remote's by the blob sha, with no download. (A Drive
@@ -1033,7 +1059,13 @@ enum Origin {
 }
 
 impl Origin {
-    fn of(source: &RemoteSourceRow, row: &RemoteFetchRow) -> Result<Origin, FetchFailure> {
+    /// `account_repo`: the repo a whole-account source's file is in (found
+    /// from its path); `None` for every other source.
+    fn of(
+        source: &RemoteSourceRow,
+        row: &RemoteFetchRow,
+        account_repo: Option<RepoRef>,
+    ) -> Result<Origin, FetchFailure> {
         match source.kind.as_str() {
             GITHUB_KIND => {
                 let Some(sha) = row.sha.clone() else {
@@ -1042,9 +1074,12 @@ impl Origin {
                         "the listing has no blob id for this file; wait for the next sync",
                     ));
                 };
-                let repo = RepoRef::parse(&source.target).map_err(|_| {
-                    failure("unexpected_answer", "the source names no usable repository")
-                })?;
+                let repo = match account_repo {
+                    Some(repo) => repo,
+                    None => RepoRef::parse(&source.target).map_err(|_| {
+                        failure("unexpected_answer", "the source names no usable repository")
+                    })?,
+                };
                 Ok(Origin::Github { repo, sha })
             }
             DRIVE_KIND => {
@@ -1168,7 +1203,8 @@ pub(crate) struct Found {
 /// names below it.
 pub(crate) struct Layout {
     pub(crate) cache_dir: PathBuf,
-    /// Names from `cache_dir` down to the file (`clone` first for GitHub).
+    /// Names from `cache_dir` down to the file (`clone` first for GitHub,
+    /// except for a folder of a repo, which has no clone slot).
     pub(crate) segments: Vec<String>,
 }
 
@@ -1183,7 +1219,7 @@ impl Layout {
         case_sibling: bool,
     ) -> Layout {
         let mut segments = Vec::new();
-        if source.kind == GITHUB_KIND {
+        if source.kind == GITHUB_KIND && source.subpath.is_none() {
             segments.push("clone".to_string());
         }
         segments.extend(if case_sibling {

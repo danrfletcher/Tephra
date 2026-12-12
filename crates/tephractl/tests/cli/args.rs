@@ -370,8 +370,10 @@ fn add_forms() -> Vec<(Vec<&'static str>, Command)> {
             vec!["source", "add", "github", "g", "o/r"],
             Command::SourceAddGithub {
                 name: "g".to_string(),
-                repo: "o/r".to_string(),
+                repo: Some("o/r".to_string()),
                 branch: None,
+                include_orgs: true,
+                include_forks: true,
                 no_wait: true,
             },
         ),
@@ -379,7 +381,9 @@ fn add_forms() -> Vec<(Vec<&'static str>, Command)> {
             vec!["source", "add", "drive", "d", "Notes/2026"],
             Command::SourceAddDrive {
                 name: "d".to_string(),
-                folder: "Notes/2026".to_string(),
+                folder: Some("Notes/2026".to_string()),
+                include_shared_drives: true,
+                include_shared_with_me: true,
                 no_wait: true,
             },
         ),
@@ -436,8 +440,10 @@ fn no_wait_sits_among_the_github_branch_flag_in_any_position() {
         parsed.command,
         Command::SourceAddGithub {
             name: "g".to_string(),
-            repo: "o/r".to_string(),
+            repo: Some("o/r".to_string()),
             branch: Some("dev".to_string()),
+            include_orgs: true,
+            include_forks: true,
             no_wait: true,
         }
     );
@@ -461,7 +467,7 @@ fn no_wait_sits_among_the_github_branch_flag_in_any_position() {
 #[test]
 fn a_local_source_named_github_or_drive_takes_no_wait_too() {
     for name in ["github", "drive"] {
-        let parsed = run(&["source", "add", name, "/p", "--no-wait"]).unwrap();
+        let parsed = run(&["source", "add", "--local", name, "/p", "--no-wait"]).unwrap();
         assert_eq!(
             parsed.command,
             Command::SourceAdd {

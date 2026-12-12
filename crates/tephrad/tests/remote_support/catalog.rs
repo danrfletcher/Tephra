@@ -16,10 +16,11 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tephra_cache::{Cache, NewRemoteItem, NewRemoteSource};
 use tephra_remote::testing::GithubLimit;
 
 use super::world::{World, DRIVE_FOLDER, DRIVE_SOURCE, GITHUB_SOURCE};
-use super::{exec_sql, save, MemStore, Tuning, QUIET, REPO, WAIT};
+use super::{exec_sql, save, seed_queued_upload, MemStore, Tuning, QUIET, REPO, WAIT};
 
 /// One block of the reference: `name` is the block's `"sample"` key, `body`
 /// its other keys (`request` and `response`, `entry`, `row` or
@@ -62,6 +63,30 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "refusals at add",
             run: refusals_at_add,
+        },
+        Scenario {
+            name: "whole sources",
+            run: whole_sources,
+        },
+        Scenario {
+            name: "adopted",
+            run: adopted,
+        },
+        Scenario {
+            name: "adopted drive",
+            run: adopted_drive,
+        },
+        Scenario {
+            name: "covered add",
+            run: covered_add,
+        },
+        Scenario {
+            name: "promoted folder",
+            run: promoted_folder,
+        },
+        Scenario {
+            name: "unpromoted",
+            run: unpromoted,
         },
         Scenario {
             name: "signed out",
@@ -372,6 +397,338 @@ fn refusals_at_add() -> Run {
         samples: out,
         world: w,
     }
+}
+
+/// The call shapes of a whole-account source (tephra-3 PR-2 and PR-3): the
+/// whole-account GitHub add and the `already_covered` refusal of a second
+/// one, the whole-Drive add (tephra-3 PR-7) and the refusal of the root as a
+/// folder, the two shape refusals, and the `source.list` row of a whole
+/// GitHub account and of a whole Drive. The GitHub row is seeded the way a
+/// later change will write it (the Drive one is made by the call above).
+fn whole_sources() -> Run {
+    let w = World::start();
+    let mut out = Vec::new();
+    out.push(call(
+        "source.add_github: whole account",
+        w.call("source.add_github", json!({ "name": "account" })),
+    ));
+    out.push(call(
+        "source.add_github refused: already_covered",
+        w.call(
+            "source.add_github",
+            json!({ "name": "everything", "include_forks": false }),
+        ),
+    ));
+    out.push(call(
+        "source.add_github refused: branch without repo",
+        w.call(
+            "source.add_github",
+            json!({ "name": "everything", "branch": "main" }),
+        ),
+    ));
+    out.push(call_volatile(
+        "source.add_drive: whole Drive",
+        w.call(
+            "source.add_drive",
+            json!({ "name": "all-drive", "include_shared_with_me": false }),
+        ),
+        WHILE_INDEXING,
+    ));
+    out.push(call(
+        "source.add_drive refused: whole root as a folder",
+        w.call(
+            "source.add_drive",
+            json!({ "name": "root-drive", "folder": "root" }),
+        ),
+    ));
+    out.push(call(
+        "source.add_drive refused: switch with folder",
+        w.call(
+            "source.add_drive",
+            json!({ "name": "all-drive", "folder": DRIVE_FOLDER, "include_shared_drives": false }),
+        ),
+    ));
+    seed_whole(
+        &w,
+        ("everything", "github", "@account"),
+        &[],
+        "INSERT INTO remote_source_options (source, account, include_orgs, include_forks) \
+         VALUES ('everything', 'danrfletcher', 0, 0); \
+         INSERT INTO remote_account_repos (source, owner, repo) VALUES \
+         ('everything', 'danrfletcher', 'atlas'), ('everything', 'danrfletcher', 'tephra'), \
+         ('everything', 'danrfletcher', 'notes');",
+    );
+    out.push(row(
+        &w,
+        "source.list row: github, whole account",
+        "everything",
+    ));
+    // The Drive source is still being read when the add returns, so the row
+    // is read mid-index or after it: the progress is compared by type.
+    out.push(row_volatile(
+        &w,
+        "source.list row: drive, whole Drive",
+        "all-drive",
+        WHILE_INDEXING,
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A folder of a repo of the whole-account source becomes a source of its own
+/// (PR-10): the reply of `source.promote`, and the refusal of a folder that is
+/// not one.
+/// A whole-account add takes in the single source inside its scope (PR-12):
+/// the reply lists it under `adopted`, and nothing was moved or rewritten.
+fn adopted() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok(
+        "source.add_github",
+        json!({ "name": "atlas-one", "repo": "danrfletcher/atlas" }),
+    );
+    w.d.wait_active("atlas-one");
+    let mut out = Vec::new();
+    out.push(call_volatile(
+        "source.add_github: whole account adopting a single source",
+        w.call("source.add_github", json!({ "name": "account" })),
+        WHILE_INDEXING,
+    ));
+    out.push(call(
+        "source.add_github refused: already_covered, a second whole account",
+        w.call(
+            "source.add_github",
+            json!({ "name": "again", "include_orgs": false }),
+        ),
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A whole-Drive add takes in the single-folder source inside its scope
+/// (PR-12): the reply lists it under `adopted`, by folder id, and a second
+/// whole Drive for the same Google account is refused as `already_covered`.
+fn adopted_drive() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok(
+        "source.add_drive",
+        json!({ "name": "notes-one", "folder": DRIVE_FOLDER }),
+    );
+    w.d.wait_active("notes-one");
+    let mut out = Vec::new();
+    out.push(call_volatile(
+        "source.add_drive: whole Drive adopting a single folder",
+        w.call("source.add_drive", json!({ "name": "all-drive" })),
+        WHILE_INDEXING,
+    ));
+    out.push(call(
+        "source.add_drive refused: already_covered, a second whole Drive",
+        w.call(
+            "source.add_drive",
+            json!({ "name": "again", "include_shared_with_me": false }),
+        ),
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A repo the whole-account source already covers is promoted out of it
+/// under the name given (PR-12): the reply of the add carries `promoted`.
+fn covered_add() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok("source.add_github", json!({ "name": "account" }));
+    w.d.wait_active("account");
+    let mut out = Vec::new();
+    out.push(call(
+        "source.add_github: a covered repo is promoted",
+        w.call(
+            "source.add_github",
+            json!({ "name": "atlas-one", "repo": "danrfletcher/atlas" }),
+        ),
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+fn promoted_folder() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok("source.add_github", json!({ "name": "account" }));
+    w.d.wait_active("account");
+    let mut out = Vec::new();
+    out.push(call(
+        "source.promote refused: not_found, a folder that is not in the repo",
+        w.call(
+            "source.promote",
+            json!({ "name": "atlas-docs", "source": "account", "folder": "danrfletcher/atlas/doc" }),
+        ),
+    ));
+    out.push(call(
+        "source.promote: a folder of a repo",
+        w.call(
+            "source.promote",
+            json!({ "name": "atlas-docs", "source": "account", "folder": "danrfletcher/atlas/docs" }),
+        ),
+    ));
+    // The child has no clone slot: its row has no `git_bytes`.
+    out.push(row(&w, "source.list row: a folder of a repo", "atlas-docs"));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A folder or a whole repo that was promoted goes back into the account
+/// source (PR-11): the reply of `source.unpromote` for a folder, for a repo
+/// whose clone is kept, and the refusals that change nothing.
+fn unpromoted() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok("source.add_github", json!({ "name": "account" }));
+    w.d.wait_active("account");
+    let mut out = Vec::new();
+
+    // A folder of a repo has no clone to keep.
+    w.d.ok(
+        "source.promote",
+        json!({ "name": "atlas-docs", "source": "account", "folder": "danrfletcher/atlas/docs" }),
+    );
+    out.push(call(
+        "source.unpromote: a folder of a repo",
+        w.call("source.unpromote", json!({ "name": "atlas-docs" })),
+    ));
+
+    // A whole repo does: its clone is moved, not copied.
+    w.d.ok(
+        "source.promote",
+        json!({ "name": "atlas-src", "source": "account", "folder": "danrfletcher/atlas" }),
+    );
+    let clone = w.d.data_dir.join("remote").join("atlas-src").join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    git(&clone, &["init", "-b", "main", "."]);
+    write(&clone, "README.md", b"# atlas\n");
+    git(&clone, &["add", "README.md"]);
+    git(&clone, &["commit", "-m", "first"]);
+    // Edits waiting to be written to GitHub: nothing moves.
+    seed_queued_upload(&w.d.cache_path, "atlas-src", "README.md");
+    out.push(call(
+        "source.unpromote refused: queued_uploads",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    exec_sql(&w.d.cache_path, "DELETE FROM upload_queue;");
+
+    // The other refusals, each with the clone and the child where they were
+    // (the reply of each is the reference's, and nothing moved).
+    exec_sql(
+        &w.d.cache_path,
+        "UPDATE remote_sources SET status = 'offline' WHERE name = 'account';",
+    );
+    out.push(call(
+        "source.unpromote refused: source_offline",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    exec_sql(
+        &w.d.cache_path,
+        "UPDATE remote_sources SET status = 'indexing' WHERE name = 'account';",
+    );
+    out.push(call(
+        "source.unpromote refused: parent_indexing",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    exec_sql(
+        &w.d.cache_path,
+        "UPDATE remote_sources SET status = 'active' WHERE name = 'account';",
+    );
+    // A source promoted out of the child (nothing but a whole-account source
+    // can be promoted out of today, so the row is seeded).
+    exec_sql(
+        &w.d.cache_path,
+        "INSERT INTO remote_sources (name, kind, target, status, created_at) \
+         VALUES ('atlas-guide', 'github', 'danrfletcher/atlas/docs', 'active', 1700000000); \
+         INSERT INTO remote_promoted_roots (source, parent_source, prefix) \
+         VALUES ('atlas-guide', 'atlas-src', 'docs');",
+    );
+    out.push(call(
+        "source.unpromote refused: has_promoted_children",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    exec_sql(
+        &w.d.cache_path,
+        "DELETE FROM remote_promoted_roots WHERE source = 'atlas-guide'; \
+         DELETE FROM remote_sources WHERE name = 'atlas-guide';",
+    );
+    out.push(call(
+        "source.unpromote: a repo with a clone",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    out.push(call(
+        "source.unpromote refused: not_promoted",
+        w.call("source.unpromote", json!({ "name": "account" })),
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A whole-account source as the listing of a later change will store it:
+/// its `remote_sources` row (with `items` as its files) and `sql` for its
+/// options and the repos it saw.
+fn seed_whole(w: &World, (name, kind, target): (&str, &str, &str), items: &[&str], sql: &str) {
+    let items: Vec<NewRemoteItem<'_>> = items
+        .iter()
+        .map(|path| NewRemoteItem {
+            path,
+            kind: "prose",
+            sha: "",
+            size: Some(1),
+            file_id: Some(path),
+            revision: Some("1"),
+        })
+        .collect();
+    let cache = Cache::open(&w.d.cache_path).expect("open the cache");
+    cache
+        .add_remote_source(
+            &NewRemoteSource {
+                name,
+                kind,
+                target,
+                branch: None,
+                cursor: "",
+                now: 1_700_000_000,
+            },
+            &items,
+            1 << 20,
+        )
+        .expect("a whole source");
+    cache
+        .set_remote_index_complete(name, true, 1_700_000_000)
+        .expect("index complete");
+    drop(cache);
+    exec_sql(
+        &w.d.cache_path,
+        &format!("UPDATE remote_sources SET status = 'active' WHERE name = '{name}'; {sql}"),
+    );
 }
 
 fn signed_out() -> Run {

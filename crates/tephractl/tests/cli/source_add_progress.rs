@@ -276,8 +276,10 @@ fn forms() -> Vec<Form> {
             name: "github-atlas",
             command: |no_wait| Command::SourceAddGithub {
                 name: "github-atlas".to_string(),
-                repo: "danrfletcher/atlas".to_string(),
+                repo: Some("danrfletcher/atlas".to_string()),
                 branch: None,
+                include_orgs: true,
+                include_forks: true,
                 no_wait,
             },
             register_fixture: "source_add_github_success",
@@ -292,7 +294,9 @@ fn forms() -> Vec<Form> {
             name: "gdrive",
             command: |no_wait| Command::SourceAddDrive {
                 name: "gdrive".to_string(),
-                folder: "Notes".to_string(),
+                folder: Some("Notes".to_string()),
+                include_shared_drives: true,
+                include_shared_with_me: true,
                 no_wait,
             },
             register_fixture: "source_add_drive_success",
@@ -868,4 +872,83 @@ fn ctrl_c_in_the_middle_of_a_pause_between_polls_is_seen_within_the_pause() {
     assert_eq!(ran.code, 0, "{}", ran.err);
     assert_eq!(ran.out.matches("Stopped watching").count(), 1);
     assert!(ran.elapsed < Duration::from_secs(5));
+}
+
+// ---- the whole-account forms (tephra-3) ----------------------------------------
+
+/// What the daemon answers to a whole-account add that skipped a repo and
+/// took one single source in.
+fn whole_account_answer() -> Value {
+    ok_envelope(json!({
+        "name": "gh", "repos": 2, "files": 7, "index_total": 5,
+        "skipped": [{"repo": "o/locked", "reason": "SAML enforcement"}],
+        "adopted": [{"source": "atlas", "folder": "o/atlas", "branch": "main"}],
+    }))
+}
+
+fn whole_account_command(no_wait: bool) -> Command {
+    Command::SourceAddGithub {
+        name: "gh".to_string(),
+        repo: None,
+        branch: None,
+        include_orgs: false,
+        include_forks: true,
+        no_wait,
+    }
+}
+
+#[test]
+fn a_whole_account_add_sends_only_what_was_given_and_no_wait_keeps_its_notes() {
+    let ran = run(
+        &whole_account_command(true),
+        Setup::tty(),
+        vec![respond(whole_account_answer())],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    // Name, and the one switch that was turned off: no repo, no branch.
+    assert_eq!(
+        ran.server.received()[0].body["params"],
+        json!({"name": "gh", "include_orgs": false})
+    );
+    assert_eq!(ran.server.call_count(), 1);
+    // The skipped repo and the adoption are not lost to the one-line form.
+    assert!(ran
+        .out
+        .starts_with("Registered GitHub source \"gh\": 2 repos\n"));
+    assert!(
+        ran.out.contains("o/locked: SAML enforcement"),
+        "{}",
+        ran.out
+    );
+    assert!(ran.out.contains("atlas: o/atlas @ main"), "{}", ran.out);
+    assert!(ran.screen.frames().is_empty(), "no bar for --no-wait");
+}
+
+#[test]
+fn a_watched_whole_account_add_prints_its_notes_above_the_bar_without_the_closing_line() {
+    let ran = run(
+        &whole_account_command(false),
+        Setup::tty(),
+        vec![
+            respond(whole_account_answer()),
+            list(vec![json!({"name": "gh", "path": "github (all repos)",
+                "status": "active", "last_scanned_at": null, "kind": "github",
+                "index_done": 5, "index_total": 5})]),
+        ],
+    );
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    assert!(
+        ran.out.contains("o/locked: SAML enforcement"),
+        "{}",
+        ran.out
+    );
+    assert!(ran.out.contains("atlas: o/atlas @ main"), "{}", ran.out);
+    assert!(
+        !ran.out.contains("in the background: see"),
+        "the bar says that: {}",
+        ran.out
+    );
+    assert!(
+        ran.out.ends_with("Indexed source \"gh\"\n") || ran.out.contains("Indexed source \"gh\"")
+    );
 }

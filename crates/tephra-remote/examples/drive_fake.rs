@@ -39,6 +39,24 @@
 //! `top.md`. `add ID NAME TEXT` then puts the new file in `Trip Plans` (not in
 //! `Notes`), and the commands above work as in the default tree.
 //!
+//! With a third argument `shared` it serves a tree for
+//! `scripts/verify/whole-drive-listing.sh` instead, a whole Drive of three
+//! roots: My Drive (the folder `Notes` with `Plan.md` and `Sub/deep.md`, a
+//! shortcut `Link`, and `Inbox.md`), three Shared Drives (`Team` with the
+//! folder `Specs`, a second `Team`, and `Ops`) and, shared with the account,
+//! the folder `Proj` and two files called `Report.md`. `add ID NAME TEXT`
+//! puts the new file in `Notes`, and the commands above work as in the
+//! default tree. Every mode also takes these two, for the whole-Drive
+//! listing's request log:
+//!
+//!   add-drive ID NAME  the account joins a new Shared Drive (a daemon lists
+//!                      the Shared Drives again every ten minutes, so the
+//!                      drive shows up under `Shared Drives/` after that)
+//!   add-drive-file DRIVE ID NAME TEXT
+//!                      a new Markdown file at the top of that Shared Drive
+//!   drives-calls       how many requests were made to the Shared Drives route
+//!   shared-calls       how many requests asked for what is shared with the account
+//!
 //! The default tree: 395 filler notes `n001.md` .. `n395.md`, `Roadmap.md`, the
 //! Google Doc `Meeting` (which links `[[Roadmap]]`), two files called
 //! `Plan.md` (ids `plan1`, older, and `plan2`), an empty `brief.pdf`, the
@@ -56,15 +74,18 @@ const MD: &str = "text/markdown";
 async fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(url_file), Some(log_file)) = (args.next(), args.next()) else {
-        eprintln!("usage: drive_fake URL_FILE REQUEST_LOG [edits]");
+        eprintln!("usage: drive_fake URL_FILE REQUEST_LOG [edits|pins|shared]");
         std::process::exit(2);
     };
     let mode = args.next();
     let edits = mode.as_deref() == Some("edits");
     let pins = mode.as_deref() == Some("pins");
+    let shared = mode.as_deref() == Some("shared");
 
     let drive = FakeDrive::start().await;
-    if pins {
+    if shared {
+        shared_tree(&drive);
+    } else if pins {
         pins_tree(&drive);
     } else if edits {
         drive.add_folder("notes", "Notes", None);
@@ -94,6 +115,38 @@ fn trip_text(n: usize) -> Vec<u8> {
         text.push_str(&format!("line of trip file {n:02}\n"));
     }
     text.into_bytes()
+}
+
+/// A whole Drive: My Drive, three Shared Drives (two called `Team`) and what
+/// others shared with the account.
+fn shared_tree(drive: &FakeDrive) {
+    drive.add_folder("notes", "Notes", None);
+    drive.add_file("plan", "Plan.md", MD, Some("notes"), b"# Plan\n");
+    drive.add_folder("sub", "Sub", Some("notes"));
+    drive.add_file("deep", "deep.md", MD, Some("sub"), b"# Deep\n");
+    drive.add_native("link", "Link", "application/vnd.google-apps.shortcut", None);
+    drive.add_file("inbox", "Inbox.md", MD, None, b"# Inbox\n");
+
+    drive.add_shared_drive("sd1", "Team");
+    drive.add_shared_drive("sd2", "Team");
+    drive.add_shared_drive("sd3", "Ops");
+    drive.set_shared_drive_created("sd1", "2024-01-01T00:00:00.000Z");
+    drive.set_shared_drive_created("sd2", "2024-02-01T00:00:00.000Z");
+    drive.set_shared_drive_created("sd3", "2024-03-01T00:00:00.000Z");
+    drive.add_folder("specs", "Specs", Some("sd1"));
+    drive.add_file("spec", "Spec.md", MD, Some("specs"), b"# Spec\n");
+    drive.add_file("two", "Two.md", MD, Some("sd2"), b"# Two\n");
+    drive.add_file("run", "Run.md", MD, Some("sd3"), b"# Run\n");
+
+    // Owned by somebody else: reachable only through the share.
+    drive.add_folder("proj", "Proj", Some("elsewhere"));
+    drive.add_file("proj-a", "a.md", MD, Some("proj"), b"# A\n");
+    drive.share_with_me("proj");
+    drive.add_folder("owner", "Owner", Some("elsewhere"));
+    drive.add_file("rep1", "Report.md", MD, Some("owner"), b"# R1\n");
+    drive.add_file("rep2", "Report.md", MD, Some("owner"), b"# R2\n");
+    drive.share_with_me("rep1");
+    drive.share_with_me("rep2");
 }
 
 fn pins_tree(drive: &FakeDrive) {
@@ -265,6 +318,31 @@ async fn serve(drive: FakeDrive, log_file: String, add_parent: &str) {
                 "ok release-uploads".to_string()
             }
             "held" => format!("ok {}", drive.uploads_held()),
+            "add-drive" if !a.is_empty() && !b.is_empty() => {
+                let name = format!("{b} {c}");
+                drive.add_shared_drive_now(a, name.trim());
+                format!("ok add-drive {a}")
+            }
+            "add-drive-file" if !a.is_empty() && !b.is_empty() && !c.is_empty() => {
+                // DRIVE ID NAME TEXT: the fourth word is the rest of the line.
+                let rest = line.splitn(5, ' ').collect::<Vec<_>>();
+                let (name, text) = (
+                    rest.get(3).copied().unwrap_or(""),
+                    rest.get(4).copied().unwrap_or(""),
+                );
+                drive.add_file(b, name, MD, Some(a), format!("# {text}\n").as_bytes());
+                format!("ok add-drive-file {b}")
+            }
+            "drives-calls" => format!(
+                "ok {}",
+                drive
+                    .request_log()
+                    .all()
+                    .iter()
+                    .filter(|r| r.path.ends_with("/drives"))
+                    .count()
+            ),
+            "shared-calls" => format!("ok {}", drive.request_log().matching("sharedWithMe").len()),
             "writes" => format!(
                 "ok {}",
                 drive

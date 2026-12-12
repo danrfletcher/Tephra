@@ -47,12 +47,14 @@ mod drive;
 mod github;
 mod google_oauth;
 mod link_gate;
+mod tar;
 
 pub use docs::{FakeBlock, FakeDoc, FakeParagraph, RunStyle};
-pub use drive::{DriveLimit, FakeDrive, UploadHold};
-pub use github::{FakeCommit, FakeGithub, GithubLimit, Protection};
+pub use drive::{DriveLimit, FakeDrive, UploadHold, MY_DRIVE_ROOT_ID};
+pub use github::{FakeCommit, FakeGithub, GithubLimit, Protection, CODELOAD_MARKER};
 pub use google_oauth::{AuthorizeRequest, FakeGoogleOAuth, TokenRequest};
 pub use link_gate::LinkGate;
+pub use tar::{gzip, gzip_unfinished, TarBuilder};
 
 /// One request the fake saw.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +146,12 @@ pub(crate) struct Script<S> {
     pub redirect_next: VecDeque<String>,
     pub limit_until: Option<(SystemTime, S)>,
     pub limit_requests: Option<(u32, S)>,
+    /// Let this many requests through, then fail the next one with the
+    /// status (once): a test fails one chosen step of a call that makes
+    /// several requests.
+    pub fail_after: Option<(usize, u16)>,
+    /// Let this many requests through, then rate-limit the next one (once).
+    pub limit_after: Option<(usize, S)>,
     /// Statuses for the next requests that are not a GET (a write), in turn.
     /// A GET is not touched, so a test can fail the write of a commit
     /// exactly, after the reads before it have gone through.
@@ -167,6 +175,8 @@ impl<S> Default for Script<S> {
             redirect_next: VecDeque::new(),
             limit_until: None,
             limit_requests: None,
+            fail_after: None,
+            limit_after: None,
             fail_writes: VecDeque::new(),
             limit_writes: None,
             on_write: VecDeque::new(),
@@ -338,6 +348,23 @@ async fn control_inner<S: Send + Sync + 'static>(
             } else {
                 (common.flavor.error)(status)
             };
+        }
+        if let Some((skip, status)) = script.fail_after.take() {
+            if skip == 0 {
+                drop(script);
+                return if status == 401 {
+                    (common.flavor.unauthorized)()
+                } else {
+                    (common.flavor.error)(status)
+                };
+            }
+            script.fail_after = Some((skip - 1, status));
+        }
+        if let Some((skip, style)) = script.limit_after.take() {
+            if skip == 0 {
+                return (common.flavor.limited)(&style, 1, epoch_secs(now));
+            }
+            script.limit_after = Some((skip - 1, style));
         }
         if is_write {
             if let Some(hook) = script.on_write.pop_front() {
@@ -584,6 +611,17 @@ macro_rules! scripting_methods {
             }
         }
 
+        /// Let `skip` requests through, then fail the next one (once) with
+        /// `status`: one chosen step of a call that makes several requests.
+        pub fn fail_after(&self, skip: usize, status: u16) {
+            self.common.script().fail_after = Some((skip, status));
+        }
+
+        /// Let `skip` requests through, then rate-limit the next one (once).
+        pub fn rate_limit_after(&self, skip: usize, style: $limit) {
+            self.common.script().limit_after = Some((skip, style));
+        }
+
         /// Answer the next request with a 301 to `location`. Nothing at
         /// `location` is ever contacted by the fake.
         pub fn redirect_next(&self, location: &str) {
@@ -626,6 +664,12 @@ macro_rules! scripting_methods {
         pub fn rate_limit_writes_for(&self, window: ::std::time::Duration, style: $limit) {
             let until = self.common.clock.now() + window;
             self.common.script().limit_writes = Some((until, style));
+        }
+
+        /// Forget the write failures `fail_next_writes` has queued and not
+        /// yet used: the connection is mended.
+        pub fn clear_write_failures(&self) {
+            self.common.script().fail_writes.clear();
         }
 
         /// Stop rate limiting.

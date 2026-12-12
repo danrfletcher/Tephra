@@ -23,6 +23,8 @@ use tephra_cache::{Cache, SourceRow, SourceStatus};
 use tephra_graph::{Edge, ResolveError, ResolveResult, UnitGraph};
 
 use crate::registry::{RegistryError, SourceListing, SourceRegistry};
+use crate::remote_drive::DriveScope;
+use crate::remote_github::GithubScope;
 use crate::scan::ScanStats;
 pub use crate::search::all_blocks::AllBlocksHitWire;
 pub use crate::search::in_file::InFileSearchWire;
@@ -302,7 +304,11 @@ pub struct RemoteRowWire {
     pub branch: Option<String>,
     pub cache: bool,
     pub cache_bytes: u64,
-    pub git_bytes: u64,
+    /// What the clone's `.git` takes. Left out for a folder of a repo (it
+    /// has no clone slot, so no clone counts), so every other row keeps its
+    /// wire shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_bytes: Option<u64>,
     /// Text files read so far, and the text files to read.
     pub index_done: usize,
     pub index_total: usize,
@@ -330,6 +336,28 @@ pub struct RemoteRowWire {
     pub attention: Vec<HeldItemWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_reason: Option<String>,
+    /// The keys only a whole-account source (a whole GitHub account or a
+    /// whole Drive) adds to its row; left out for any other, so a local row,
+    /// a single-repo row and a single-folder row keep their wire shape.
+    #[serde(flatten)]
+    pub whole: Option<WholeRowWire>,
+}
+
+/// What a whole-account source's `source.list` row has besides the keys of
+/// a remote row: `branch` is `null` there (it has no one branch) and so is
+/// `head_sha` (it has no one commit); `scope` says what the source covers
+/// and the count is `repo_count` (GitHub) or `folder_count` (Drive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WholeRowWire {
+    /// Always `null`: a whole-account source is not at one commit.
+    pub head_sha: Option<String>,
+    /// The scope as words, without the kind: `all repos · forks off`,
+    /// `all of Drive`.
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_count: Option<u64>,
 }
 
 /// One item of a Drive source that needs attention, in a `source.list` row.
@@ -372,12 +400,20 @@ impl From<SourceListing> for SourceRowWire {
         }
         if let Some(remote) = l.remote {
             wire.path = format!("{}:{}", remote.kind, remote.repo);
+            let kind_is_drive = remote.kind == crate::remote_github::DRIVE_KIND;
             wire.status = remote.status;
             wire.last_scanned_at = remote.last_sync_at;
             wire.remote = Some(RemoteRowWire {
                 kind: remote.kind,
                 repo: remote.repo,
-                branch: remote.branch,
+                // A whole-account source is on no one branch, and a Drive
+                // source has none: what its `branch` holds is the Shared
+                // Drive its folder is in, which is no branch to show.
+                branch: if remote.whole.is_some() || kind_is_drive {
+                    None
+                } else {
+                    remote.branch
+                },
                 cache: remote.cache,
                 cache_bytes: remote.cache_bytes,
                 git_bytes: remote.git_bytes,
@@ -395,6 +431,12 @@ impl From<SourceListing> for SourceRowWire {
                     .map(|(path, reason)| HeldItemWire { path, reason })
                     .collect(),
                 status_reason: remote.status_reason,
+                whole: remote.whole.map(|w| WholeRowWire {
+                    head_sha: None,
+                    scope: w.scope,
+                    repo_count: (!kind_is_drive).then_some(w.count),
+                    folder_count: kind_is_drive.then_some(w.count),
+                }),
             });
         }
         wire
@@ -438,24 +480,28 @@ pub trait SourceBackend: Send + Sync {
     }
     fn list(&self) -> Result<Vec<SourceRowWire>, String>;
     fn rescan(&self, name: &str) -> Result<ScanStatsWire, String>;
-    /// `source.add_github` (PR-5): one repository on one branch. The
+    /// `source.add_github` (PR-5): one repository on one branch, or with
+    /// `repo` left out the whole account (`scope` holds its switches). The
     /// default refuses, so a test double needn't implement it.
     fn register_github(
         &self,
         _name: &str,
-        _repo: &str,
+        _repo: Option<&str>,
         _branch: Option<&str>,
+        _scope: GithubScope,
     ) -> Result<serde_json::Value, PromoteRpcError> {
         Err(PromoteRpcError::Failed(
             "source.add_github is not supported by this source backend".to_string(),
         ))
     }
-    /// `source.add_drive` (PR-10): one picked Drive folder. The default
+    /// `source.add_drive` (PR-10): one picked Drive folder, or with `folder`
+    /// left out the whole Drive (`scope` holds its switches). The default
     /// refuses, so a test double needn't implement it.
     fn register_drive(
         &self,
         _name: &str,
-        _folder: &str,
+        _folder: Option<&str>,
+        _scope: DriveScope,
     ) -> Result<serde_json::Value, PromoteRpcError> {
         Err(PromoteRpcError::Failed(
             "source.add_drive is not supported by this source backend".to_string(),
@@ -638,10 +684,11 @@ impl SourceBackend for SourceRegistry {
     fn register_github(
         &self,
         name: &str,
-        repo: &str,
+        repo: Option<&str>,
         branch: Option<&str>,
+        scope: GithubScope,
     ) -> Result<serde_json::Value, PromoteRpcError> {
-        SourceRegistry::register_github(self, name, repo, branch)
+        SourceRegistry::register_github(self, name, repo, branch, scope)
             .map(|added| serde_json::to_value(added).expect("RemoteAddWire always serializes"))
             .map_err(|e| match e {
                 RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
@@ -658,9 +705,10 @@ impl SourceBackend for SourceRegistry {
     fn register_drive(
         &self,
         name: &str,
-        folder: &str,
+        folder: Option<&str>,
+        scope: DriveScope,
     ) -> Result<serde_json::Value, PromoteRpcError> {
-        SourceRegistry::register_drive(self, name, folder)
+        SourceRegistry::register_drive(self, name, folder, scope)
             .map(|added| serde_json::to_value(added).expect("DriveAddWire always serializes"))
             .map_err(|e| match e {
                 RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
@@ -1054,6 +1102,49 @@ impl From<crate::registry::PromoteOutcome> for PromoteWire {
     }
 }
 
+/// `source.promote`'s result for a repo or a Drive folder (PR-9): what was
+/// made, what it took, and the links that were not rewritten.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemotePromoteWire {
+    pub name: String,
+    /// `github` or `drive`.
+    pub kind: String,
+    /// The new source's target: `owner/repo`, or the Drive folder's id.
+    pub target: String,
+    /// The source the root left, and the root's path in it.
+    pub parent: String,
+    pub folder: String,
+    /// Cached files that moved to the new source.
+    pub units_moved: usize,
+    /// Linking files rewritten.
+    pub files_changed: i64,
+    /// Links left for a retry or a person (the `skipped` ones are among
+    /// them).
+    pub deferred: i64,
+    /// `applied`, `partial` or `needs_manual_fix`.
+    pub status: String,
+    /// Links not rewritten because the file may not be written or its
+    /// source is away: `{source, path, reason}`. They stay pending.
+    pub skipped: Vec<crate::remote::promote::SkippedLink>,
+}
+
+impl From<crate::remote::promote::RemotePromoteOutcome> for RemotePromoteWire {
+    fn from(o: crate::remote::promote::RemotePromoteOutcome) -> Self {
+        RemotePromoteWire {
+            name: o.name,
+            kind: o.kind.to_string(),
+            target: o.target,
+            parent: o.parent,
+            folder: o.folder,
+            units_moved: o.units_moved,
+            files_changed: o.files_changed,
+            deferred: o.deferred,
+            status: o.status,
+            skipped: o.skipped,
+        }
+    }
+}
+
 /// `source.rename`'s result (G13): what was renamed and what it took.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RenameWire {
@@ -1097,6 +1188,11 @@ pub struct UnpromoteWire {
     pub deferred: i64,
     /// `applied`, `partial` or `needs_manual_fix`.
     pub status: String,
+    /// `kept_clone_path`, `notices` and `skipped` of the unpromote of a
+    /// repo or a Drive folder (PR-11): absent for a local source, so its
+    /// answer is what it always was.
+    #[serde(flatten)]
+    pub remote: Option<crate::remote::unpromote::RemoteUnpromoteExtra>,
 }
 
 impl From<crate::registry::UnpromoteOutcome> for UnpromoteWire {
@@ -1109,6 +1205,7 @@ impl From<crate::registry::UnpromoteOutcome> for UnpromoteWire {
             files_changed: o.files_changed,
             deferred: o.deferred,
             status: o.status,
+            remote: o.remote,
         }
     }
 }
@@ -1149,6 +1246,20 @@ pub trait FixBackend: Send + Sync {
     fn promote(&self, _name: &str, _root: &str) -> Result<PromoteWire, PromoteRpcError> {
         Err(PromoteRpcError::Failed(
             "source.promote is not configured for this test fixture".to_string(),
+        ))
+    }
+
+    /// `source.promote` of a repo or a Drive folder (PR-9): the root
+    /// `folder` of the whole-account source `source` becomes the source
+    /// `name`. Blocking: it reads Drive and writes files.
+    fn promote_remote(
+        &self,
+        _name: &str,
+        _source: &str,
+        _folder: &str,
+    ) -> Result<RemotePromoteWire, PromoteRpcError> {
+        Err(PromoteRpcError::Failed(
+            "source.promote of a remote root is not configured for this test fixture".to_string(),
         ))
     }
 
@@ -1206,6 +1317,8 @@ impl FixService {
         registry: std::sync::Arc<crate::registry::SourceRegistry>,
     ) -> Self {
         let events = crate::fixes::event::RenameEvents::new(registry.clone(), engine.clone());
+        // A covered add (PR-12) promotes through the same engine.
+        registry.set_fix_engine(engine.clone());
         FixService {
             engine,
             registry,
@@ -1248,6 +1361,28 @@ impl FixBackend for FixService {
             }),
             Err(e) => Err(PromoteRpcError::Failed(e.to_string())),
         }
+    }
+
+    fn promote_remote(
+        &self,
+        name: &str,
+        source: &str,
+        folder: &str,
+    ) -> Result<RemotePromoteWire, PromoteRpcError> {
+        self.registry
+            .promote_remote(name, source, folder, &self.engine)
+            .map(RemotePromoteWire::from)
+            .map_err(|e| match e {
+                RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                    reason,
+                    message,
+                }) => PromoteRpcError::Refused { reason, message },
+                RegistryError::Validation(v) => PromoteRpcError::Refused {
+                    reason: v.reason(),
+                    message: v.to_string(),
+                },
+                e => PromoteRpcError::Failed(e.to_string()),
+            })
     }
 
     fn unpromote(&self, name: &str) -> Result<UnpromoteWire, PromoteRpcError> {
@@ -1293,6 +1428,12 @@ fn unpromote_rpc_error(e: RegistryError) -> PromoteRpcError {
             reason: u.reason(),
             message: u.to_string(),
         },
+        // A repo or a Drive folder (PR-11): the reason is the one the
+        // refusal carries (`queued_uploads`, `parent_indexing`, ...).
+        RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+            reason,
+            message,
+        }) => PromoteRpcError::Refused { reason, message },
         e @ RegistryError::Indexing { .. } => PromoteRpcError::Refused {
             reason: RegistryError::indexing_reason(),
             message: e.to_string(),

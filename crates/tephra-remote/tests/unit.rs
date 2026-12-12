@@ -10,3 +10,5 @@ mod auth_errors;
 mod base_url;
 #[path = "unit/rate_limit.rs"]
 mod rate_limit;
+#[path = "unit/tarball_entries.rs"]
+mod tarball_entries;

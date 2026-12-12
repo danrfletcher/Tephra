@@ -1,0 +1,27 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "name": "alpha",
+    "kind": "github",
+    "target": "danrfletcher/alpha",
+    "parent": "gh",
+    "folder": "danrfletcher/alpha",
+    "units_moved": 14,
+    "files_changed": 2,
+    "deferred": 2,
+    "status": "partial",
+    "skipped": [
+      {
+        "source": "gh",
+        "path": "northcoders/course/notes/setup-ref.md",
+        "reason": "read_only: northcoders/course is archived"
+      },
+      {
+        "source": "gdrive",
+        "path": "My Drive/Shared/plan.md",
+        "reason": "source_offline: \"gdrive\" is offline, so its links are rewritten when it is back"
+      }
+    ]
+  }
+}

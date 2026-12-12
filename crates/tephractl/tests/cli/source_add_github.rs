@@ -22,8 +22,10 @@ fn run(args: &[&str]) -> Result<ParsedArgs, ArgsError> {
 fn github(name: &str, repo: &str, branch: Option<&str>) -> Command {
     Command::SourceAddGithub {
         name: name.to_string(),
-        repo: repo.to_string(),
+        repo: Some(repo.to_string()),
         branch: branch.map(str::to_string),
+        include_orgs: true,
+        include_forks: true,
         no_wait: false,
     }
 }
@@ -186,8 +188,8 @@ fn more_than_two_positionals_or_stray_flags_are_errors() {
 // ---- a local source literally named `github` -------------------------------
 
 #[test]
-fn one_argument_after_github_adds_a_local_source_named_github() {
-    let parsed = run(&["source", "add", "github", "/home/dan/gh-notes"]).unwrap();
+fn a_local_source_named_github_takes_local() {
+    let parsed = run(&["source", "add", "--local", "github", "/home/dan/gh-notes"]).unwrap();
     assert_eq!(
         parsed.command,
         Command::SourceAdd {
@@ -197,18 +199,26 @@ fn one_argument_after_github_adds_a_local_source_named_github() {
         }
     );
     // Flags still follow, as for any local add.
-    let parsed = run(&["source", "add", "github", "/home/dan/gh-notes", "--json"]).unwrap();
+    let parsed = run(&[
+        "source",
+        "add",
+        "--local",
+        "github",
+        "/home/dan/gh-notes",
+        "--json",
+    ])
+    .unwrap();
     assert!(parsed.json);
-    // A relative path, even one that looks like a repo name, is still the
-    // single-argument form.
-    let parsed = run(&["source", "add", "github", "atlas"]).unwrap();
-    assert_eq!(
-        parsed.command,
-        Command::SourceAdd {
-            name: "github".to_string(),
-            path: "atlas".to_string(),
-            no_wait: false,
-        }
+}
+
+#[test]
+fn the_old_one_argument_habit_fails_on_the_name_rule_and_points_at_local() {
+    // `source add github /path` is the GitHub form now: `/path` is its name.
+    let err = run(&["source", "add", "github", "/home/dan/gh-notes"]).unwrap_err();
+    assert!(err.0.contains("invalid source name"), "{err}");
+    assert!(
+        err.0.contains("tephractl source add --local <name> <path>"),
+        "{err}"
     );
 }
 
@@ -225,12 +235,21 @@ fn two_arguments_after_github_are_always_the_github_form() {
 
 #[test]
 fn branch_is_not_a_local_flag_and_a_bare_add_github_is_an_error() {
-    let err = run(&["source", "add", "github", "/home/dan/x", "--branch", "b"]).unwrap_err();
+    let err = run(&[
+        "source",
+        "add",
+        "--local",
+        "github",
+        "/home/dan/x",
+        "--branch",
+        "b",
+    ])
+    .unwrap_err();
     assert!(err.0.contains("unrecognized argument: --branch"), "{err}");
     let err = run(&["source", "add", "github"]).unwrap_err();
-    assert!(err.0.contains("source add requires"), "{err}");
+    assert!(err.0.contains("source add github requires <name>"), "{err}");
     let err = run(&["source", "add", "github", "--json"]).unwrap_err();
-    assert!(err.0.contains("source add requires"), "{err}");
+    assert!(err.0.contains("source add github requires <name>"), "{err}");
 }
 
 #[test]
@@ -338,7 +357,7 @@ fn daemon_refusals_print_the_plain_reason_exit_1_and_nothing_on_stdout() {
         ),
         (
             "source_add_github_refused_pick_one_repo",
-            "\"danrfletcher\" is not one repository: give owner/repo (pick one repo; a whole account or a list of repos cannot be added)",
+            "\"danrfletcher\" is not one repository: give owner/repo (pick one repo: an owner alone, a wildcard, a URL or a path inside a repo is not one)",
         ),
     ] {
         let server = respond(fixture);
@@ -380,6 +399,37 @@ fn source_list_shows_a_last_sync_time_and_a_status_note() {
             "g                    active    github:o/r\n",
             "                     branch main, cache on, cached 0 bytes, .git 0 bytes, last sync T1700000000\n",
             "                     note: waiting out a rate limit\n",
+        )
+    );
+}
+
+#[test]
+fn a_folder_of_a_repo_has_no_clone_so_no_git_figure_is_shown() {
+    // The daemon leaves `git_bytes` out of the row of a source that is a
+    // folder of a repo (no clone slot); a repo row with it keeps `.git`.
+    let rows: Vec<serde_json::Value> = vec![
+        serde_json::json!({
+            "name": "atlas-docs", "path": "github:o/r", "status": "active",
+            "last_scanned_at": 1_700_000_000, "kind": "github", "repo": "o/r",
+            "branch": "main", "cache": true, "cache_bytes": 0,
+            "index_done": 3, "index_total": 3,
+        }),
+        serde_json::json!({
+            "name": "whole", "path": "github:o/r", "status": "active",
+            "last_scanned_at": 1_700_000_000, "kind": "github", "repo": "o/r",
+            "branch": "main", "cache": true, "cache_bytes": 0, "git_bytes": 0,
+            "index_done": 3, "index_total": 3,
+        }),
+    ];
+    let out = render::render_source_table_with(&rows, &|t| format!("T{t}"));
+    assert_eq!(
+        out,
+        concat!(
+            "NAME                 STATUS    PATH\n",
+            "atlas-docs           active    github:o/r\n",
+            "                     branch main, cache on, cached 0 bytes, last sync T1700000000\n",
+            "whole                active    github:o/r\n",
+            "                     branch main, cache on, cached 0 bytes, .git 0 bytes, last sync T1700000000\n",
         )
     );
 }
@@ -451,9 +501,161 @@ fn a_local_listing_keeps_its_layout() {
 }
 
 #[test]
-fn usage_documents_the_github_form_and_the_local_github_rule() {
-    assert!(cli::USAGE.contains("tephractl source add github <name> <owner/repo> [--branch <b>]"));
-    assert!(cli::USAGE.contains("source add github <path>"));
+fn usage_documents_the_github_form_the_switches_and_local() {
+    assert!(cli::USAGE.contains(
+        "tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks]"
+    ));
+    assert!(cli::USAGE.contains("tephractl source add --local <name> <path>"));
+    assert!(cli::USAGE.contains("--no-orgs"));
+    assert!(cli::USAGE.contains("--no-forks"));
+}
+
+// ---- adoption and the covered add (tephra-3 PR-12) ---------------------------
+
+fn whole(name: &str) -> Command {
+    Command::SourceAddGithub {
+        name: name.to_string(),
+        repo: None,
+        branch: None,
+        include_orgs: true,
+        include_forks: true,
+        no_wait: false,
+    }
+}
+
+fn respond_with(result: serde_json::Value) -> MockServer {
+    MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}),
+    }])
+}
+
+fn whole_reply(extra: serde_json::Value) -> serde_json::Value {
+    let mut reply = serde_json::json!({
+        "name": "gh", "kind": "github", "repo": "@account", "branch": "", "commit": "",
+        "files": 12, "status": "indexing", "index_done": 0, "index_total": 209,
+        "repos": 209, "skipped": []
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        reply[k] = v.clone();
+    }
+    reply
+}
+
+#[test]
+fn a_whole_account_add_names_each_adopted_child() {
+    let server = respond_with(whole_reply(serde_json::json!({
+        "adopted": [
+            {"source": "tephra", "folder": "danrfletcher/Tephra", "branch": "dev"},
+            {"source": "atlas-one", "folder": "danrfletcher/atlas", "branch": "main"}
+        ]
+    })));
+    let outcome = execute(&server, &whole("gh"), false);
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(outcome.stderr, "");
+    assert!(
+        outcome
+            .stdout
+            .starts_with("Registered GitHub source \"gh\": 209 repos\n"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains(
+            "  2 existing sources adopted as promoted children (nothing moved, no link rewritten):\n\
+             \x20   tephra: danrfletcher/Tephra @ dev\n\
+             \x20   atlas-one: danrfletcher/atlas @ main\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn one_adopted_child_is_worded_in_the_singular() {
+    let server = respond_with(whole_reply(serde_json::json!({
+        "adopted": [{"source": "tephra", "folder": "danrfletcher/Tephra", "branch": "dev"}]
+    })));
+    let outcome = execute(&server, &whole("gh"), false);
+    assert!(
+        outcome
+            .stdout
+            .contains("1 existing source adopted as promoted child"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn a_source_left_standalone_is_named_with_its_reason() {
+    let server = respond_with(whole_reply(serde_json::json!({
+        "adopted": [{"source": "tephra", "folder": "danrfletcher/Tephra", "branch": "dev"}],
+        "not_adopted": [{"source": "tephra-next", "reason": "overlaps_adopted",
+                         "message": "the same repo as \"tephra\""}]
+    })));
+    let outcome = execute(&server, &whole("gh"), false);
+    assert!(
+        outcome.stdout.contains(
+            "  left standalone: tephra-next (overlaps_adopted: the same repo as \"tephra\")\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn a_whole_add_with_nothing_adopted_prints_no_adoption_line() {
+    let server = respond_with(whole_reply(serde_json::json!({})));
+    let outcome = execute(&server, &whole("gh"), false);
+    assert_eq!(outcome.exit_code, 0);
+    assert!(!outcome.stdout.contains("adopted"), "{}", outcome.stdout);
+    assert!(!outcome.stdout.contains("standalone"), "{}", outcome.stdout);
+}
+
+#[test]
+fn json_carries_the_adopted_list_as_the_daemon_sent_it() {
+    let adopted = serde_json::json!([
+        {"source": "tephra", "folder": "danrfletcher/Tephra", "branch": "dev"}
+    ]);
+    let server = respond_with(whole_reply(serde_json::json!({ "adopted": adopted })));
+    let outcome = execute(&server, &whole("gh"), true);
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    let printed: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(printed["adopted"], adopted, "{}", outcome.stdout);
+}
+
+#[test]
+fn a_covered_add_prints_the_promote() {
+    let server = respond_with(serde_json::json!({
+        "name": "atlas-one", "kind": "github", "repo": "danrfletcher/atlas",
+        "branch": "main", "commit": "", "files": 4, "status": "active",
+        "index_done": 3, "index_total": 3,
+        "promoted": {
+            "name": "atlas-one", "kind": "github", "target": "danrfletcher/atlas",
+            "parent": "gh", "folder": "danrfletcher/atlas", "units_moved": 4,
+            "files_changed": 2, "deferred": 0, "status": "applied", "skipped": []
+        }
+    }));
+    let outcome = execute(
+        &server,
+        &github("atlas-one", "danrfletcher/atlas", None),
+        false,
+    );
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert!(
+        outcome.stdout.starts_with(
+            "Promoted \"danrfletcher/atlas\" of \"gh\" to the github source \"atlas-one\"\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("files moved: 4, files with links rewritten: 2"),
+        "{}",
+        outcome.stdout
+    );
 }
 
 // ---- PR-4 G2: --no-wait and the watch --------------------------------------

@@ -47,8 +47,8 @@ Sources are independent: a missing or broken source does not corrupt another.
 JSON-RPC 2.0 over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) on `127.0.0.1:4812`. Every call needs the local bearer token (a file in the daemon's data directory, mode 0600); it is re-read and checked on every HTTP request and every WebSocket message. The method set is a closed list of 27 (`METHOD_NAMES` in `crates/tephrad/src/rpc/dispatch.rs`, with a test that the dispatch table is exactly that set). The calls of a GitHub or Drive source, with a captured sample of each answer and refusal, are in [Remote sources](#remote-sources):
 
 - `source.register`, `source.unregister`, `source.list`, `source.rescan`
-- `source.add_github` (`{name, repo, branch?}`): register ONE GitHub repository on ONE branch (default: the repo's default branch). `repo` must be exactly `owner/repo`: an owner alone, `owner/*`, `*/*`, a URL or `owner/repo/extra` is refused with `data.reason` `pick_one_repo` and no request is made to GitHub (no list-all-repos call exists). The name follows the local rules (same checks, same case-insensitive collisions, across local and remote sources). Before anything is stored the daemon checks, with plain reasons in `data.reason` (`auth_required` for no token and for a rejected one, `permission_denied`, `not_found` (no access looks the same as not found, and the message says so), `unknown_branch`, `repo_moved`, `rate_limited`, `invalid_name`, `name_taken`; any other failure is `could not reach GitHub`): the token, the repo, the branch, then lists the WHOLE tree at the branch's head commit (a truncated recursive listing is finished level by level, so no file is lost or doubled; an empty repo, which GitHub answers with 409, registers with 0 files). A refusal changes nothing. The listing is stored as units in state `remote` (kind from the file name alone; size from the tree; 0 bytes cached; no path on disk; symlinks and submodules listed by name, never followed or fetched) and the call returns `{name, kind: "github", repo, branch, commit, files, status, index_done, index_total}` within seconds. A background job then reads each text file once through the API by the blob sha taken at listing (so a branch that moves mid-index never mixes commits), parses it with the same parsers as a local file into links, headings, blocks and symbols, and drops the bytes: no file is created under the data dir. A file over the index cap, a known-binary extension, an LFS pointer and a submodule are listed by name only and never read. `source.list` shows the row with `kind`, `repo`, `branch`, `cache`, `cache_bytes`, `git_bytes`, `status` (`indexing` with `index_done`/`index_total`, then `active`) and `last_scanned_at`; `unit.list` shows `state`, `cache_bytes` and `reason` per entry and never calls GitHub. A rate-limit answer during indexing backs off and the index goes on; a token that goes bad sets `auth_required`. At the next start the daemon answers `source.list` and `unit.list` from the cache with no GitHub call, and a first index that was interrupted is finished then (polling and offline handling come later). A remote source is not renamed, removed, rescanned or watched in this version, and no remote file is ever written, moved or renamed. A vault link `[[@<name>:README.md]]` resolves like any other, and backlinks work both ways. `tephractl source add github <name> <owner/repo> [--branch <b>]` calls it.
-- `source.add_drive` (`{name, folder}`): register ONE Google Drive folder of My Drive. `folder` is a path from My Drive (`Notes/2026`), a file id or a `drive.google.com` folder URL; the name follows the local rules. Before anything is stored the daemon checks, with plain reasons in `data.reason` (`auth_required` for no token and for a rejected one, `permission_denied`, `not_found`, `shared_drive` (a folder in a Shared Drive is refused: only My Drive folders are added), `rate_limited`, `invalid_name`, `name_taken`, `not_a_folder`, `invalid_folder`, `ambiguous_folder` (two folders answer to that path), `whole_drive` (the root of Drive is not a folder to add)): the token, then the folder (one metadata read of the picked folder only), then takes the changes feed's start position, THEN lists the whole folder (breadth first, every page; a shortcut is listed and never followed; a file with two parents is listed once, under the first parent inside the folder; trashed files are left out). The call returns `{name, kind: "drive", folder, folder_name, files, status, index_done, index_total}` within seconds with every entry `remote`, 0 bytes cached, no `alt=media` and no export made. A background job then reads each text kind once (Markdown, text and code by media download; a Google Doc through the `text/markdown` export), parses it for links, headings and blocks and drops the bytes; nothing is written under `remote/<name>/`. Sheets, Slides, Forms, Drawings, shortcuts, binaries and files over 20 MB are listed by name only (kinds `gdoc`, `gsheet`, `gslides`, `gform`, `gdrawing`, `gshortcut`, `document`, `binary`, `prose`, `code`). Two files with one name in a folder: the later (created time, then file id) is `name (2)` for good, the same string in its unit id; a link to the plain name is ambiguous and names both; `[[@src:Plan (2)]]` reaches the later one only. About every 60 s the changes feed is polled: every page is drained, every changed text file read, and the whole result is applied in one transaction together with the new position, so a failure part-way keeps the old position and the page replays. Added, edited, renamed (same file id; the parsed row moves with it and the rename is recorded in the fix log), moved, trashed and deleted files reach the index, and connected clients get one `graph:changed`. A position Drive no longer accepts, or an index cut short before it finished, indexes the folder again from scratch; a finished index survives a restart and resumes from its position. A rate limit shows `syncing` with the retry time; a rejected token shows `auth_required` (`tephractl auth google`); neither removes anything. `tephractl source add drive <name> <folder>` calls it.
+- `source.add_github` (`{name, repo?, branch?, include_orgs?, include_forks?}`): with `repo`, register a GitHub repository on one branch (default: the repo's default branch); a source is one repo. `repo` must be exactly `owner/repo`: an owner alone, `owner/*`, `*/*`, a URL or `owner/repo/extra` is refused with `data.reason` `pick_one_repo` and no request is made to GitHub. With `repo` left out the call is a whole-account add (every repo the token can see); `include_orgs` and `include_forks` are JSON booleans that default to `true` and are sent by `tephractl` only when `false`. A branch needs a repo, and the two switches only mean something without one: `branch` without `repo`, or `include_orgs` / `include_forks` with `repo`, is refused as invalid params (-32602) naming the key, and so is a switch or a `repo` / `branch` of the wrong type (a `repo` that is an empty string included), with nothing stored and no request to GitHub. A whole-account add that passes those checks and the name rules lists the account (see the whole-account paragraph below); its indexing and polling are described in the whole-account paragraphs below. `source.list` shows a whole-account row with `branch` null, `head_sha` null, `scope` (`all repos`, then ` · forks off` and ` · orgs off` when a switch is off) and `repo_count`; the row of a single repo is unchanged and has none of those keys. The name follows the local rules (same checks, same case-insensitive collisions, across local and remote sources). Before anything is stored the daemon checks, with plain reasons in `data.reason` (`auth_required` for no token and for a rejected one, `permission_denied`, `not_found` (no access looks the same as not found, and the message says so), `unknown_branch`, `repo_moved`, `rate_limited`, `invalid_name`, `name_taken`; any other failure is `could not reach GitHub`): the token, the repo, the branch, then lists the WHOLE tree at the branch's head commit (a truncated recursive listing is finished level by level, so no file is lost or doubled; an empty repo, which GitHub answers with 409, registers with 0 files). A refusal changes nothing. The listing is stored as units in state `remote` (kind from the file name alone; size from the tree; 0 bytes cached; no path on disk; symlinks and submodules listed by name, never followed or fetched) and the call returns `{name, kind: "github", repo, branch, commit, files, status, index_done, index_total}` within seconds. A background job then reads each text file once through the API by the blob sha taken at listing (so a branch that moves mid-index never mixes commits), parses it with the same parsers as a local file into links, headings, blocks and symbols, and drops the bytes: no file is created under the data dir. A file over the index cap, a known-binary extension, an LFS pointer and a submodule are listed by name only and never read. `source.list` shows the row with `kind`, `repo`, `branch`, `cache`, `cache_bytes`, `git_bytes`, `status` (`indexing` with `index_done`/`index_total`, then `active`) and `last_scanned_at`; `unit.list` shows `state`, `cache_bytes` and `reason` per entry and never calls GitHub. A rate-limit answer during indexing backs off and the index goes on; a token that goes bad sets `auth_required`. At the next start the daemon answers `source.list` and `unit.list` from the cache with no GitHub call, and a first index that was interrupted is finished then (polling and offline handling come later). A remote source is not renamed, removed, rescanned or watched in this version, and no remote file is ever written, moved or renamed. A vault link `[[@<name>:README.md]]` resolves like any other, and backlinks work both ways. `tephractl source add github <name> <owner/repo> [--branch <b>]` calls it.
+- `source.add_drive` (`{name, folder?, include_shared_drives?, include_shared_with_me?}`): with `folder`, register one Google Drive folder: a folder of My Drive, of a Shared Drive the account is in, or one shared with the account (its paths stay relative to that folder). With `folder` left out the call is the whole-Drive add: one source, target `@drive`, that lists three roots, `My Drive/`, `Shared Drives/<drive name>/` and `Shared with me/`, and every item is under exactly one of them. `include_shared_drives` and `include_shared_with_me` are JSON booleans that default to `true` and are sent by `tephractl` only when `false`; a root whose switch is off is not listed and no request for it is sent (no `/drives` call, no `sharedWithMe` query), so with both off only `My Drive/` is listed. The switches and the signed-in Google user id are stored in the source's options row. `folder` with a switch, a switch or `folder` of the wrong type, or an empty `folder`, is invalid params naming the key, with nothing stored and no request to Google. A whole-Drive add answers like a folder add (`folder` is `@drive`, `folder_name` says which roots); its `source.list` row has `branch` null, `head_sha` null, `scope` (`all of Drive`, then ` · shared drives off` and ` · shared with me off`) and `folder_count`. `folder` is a path from My Drive (`Notes/2026`), a file id or a `drive.google.com` folder URL; the name follows the local rules. Before anything is stored the daemon checks, with plain reasons in `data.reason` (`auth_required` for no token and for a rejected one, `permission_denied`, `not_found`, `rate_limited`, `invalid_name`, `name_taken`, `not_a_folder`, `invalid_folder`, `ambiguous_folder` (two folders answer to that path), `whole_drive` (`root`, `/` or the id of the root of My Drive named as a folder: omit `folder` to add the whole Drive)): the token, then the folder (one metadata read of the picked folder only), then takes the changes feed's start position (for a whole Drive, or a folder of a Shared Drive, with `supportsAllDrives=true`), THEN lists the whole folder (breadth first, every page; a shortcut is listed and never followed; a file with two parents is listed once, under the first parent inside the folder; trashed files are left out). The call returns `{name, kind: "drive", folder, folder_name, files, status, index_done, index_total}` within seconds with every entry `remote`, 0 bytes cached, no `alt=media` and no export made. The whole-Drive listing: My Drive is walked first, then every Shared Drive the account is in (all pages of `GET /drives`; each walked with `driveId` and `supportsAllDrives=true`), then what others shared directly with the account (all pages of the `sharedWithMe` query, each folder walked). A file reachable by several paths is listed once, by file id, under the first root that reaches it (My Drive, then Shared Drives, then Shared with me). Two Shared Drives with one name: the later one (created time, then id) is `Shared Drives/<name> (2)/`; two items of one name at the top of `Shared with me/` follow the same rule, and a clash inside a folder follows the rule of a folder add. A Shared Drive name with a `/`, `..`, a control character or more than 255 bytes gets a safe path segment that stays inside `Shared Drives/`. Shortcuts are listed by name and never followed, trashed items are left out, a folder cycle ends, and an empty Drive adds cleanly. A rate limit, a rejected token or a connection failure at any listing step refuses the whole add (`rate_limited`, `auth_required`, `could not reach`) and leaves no source, no item, no options row and no event. The changes feed's start position is taken and stored before the first listing page is asked for. The add itself reads no content. Right after it returns, a background job reads each text kind once, across all three roots (a file that is in two roots is read once): Markdown, text and code by media download, a Google Doc through the `text/markdown` export; each is parsed for links, headings and blocks and the bytes are dropped, and the source becomes `active` when every one is read; nothing is written under `remote/<name>/`. Sheets, Slides, Forms, Drawings, shortcuts, binaries and files over 20 MB are listed by name only (kinds `gdoc`, `gsheet`, `gslides`, `gform`, `gdrawing`, `gshortcut`, `document`, `binary`, `prose`, `code`). Two files with one name in a folder: the later (created time, then file id) is `name (2)` for good, the same string in its unit id; a link to the plain name is ambiguous and names both; `[[@src:Plan (2)]]` reaches the later one only. About every 60 s the changes feed is polled: every page is drained, every changed text file read, and the whole result is applied in one transaction together with the new position, so a failure part-way keeps the old position and the page replays. Added, edited, renamed (same file id; the parsed row moves with it and the rename is recorded in the fix log), moved, trashed and deleted files reach the index, and connected clients get one `graph:changed`. A position Drive no longer accepts, or an index cut short before it finished, indexes the folder again from scratch; a finished index survives a restart and resumes from its position. A rate limit shows `syncing` with the retry time; a rejected token shows `auth_required` (`tephractl auth google`); neither removes anything. A whole-Drive source is kept current from ONE changes feed, the account's, with the Shared Drives in it (`supportsAllDrives` and `includeItemsFromAllDrives`, never a feed per Shared Drive); its position is kept in the source's `remote_cursors` row like any Drive source's, and a position Drive no longer accepts lists every root again and reads every file again. A change to a folder (added, renamed, moved, trashed) can change the paths below it, so the root that holds it is listed again, metadata only, and no other root is asked for; what the poller knows of each root's folders is kept in memory only, so after a restart a root is listed once, at the first folder change that could concern it. The Shared Drives are listed again every ten minutes of the daemon's clock, not at each poll: a drive that is new is listed from scratch, a drive that is gone has its items, units and cached copies dropped, and a drive created since the last list is not in the index until the next one. A file that is reachable by several paths has one row, keyed by its file id, under the first root that reaches it (My Drive, then Shared Drives, then Shared with me), so a file moved from My Drive into a Shared Drive moves its row. A rate limit during the first index or a poll shows `syncing` with the reset time, resumes, and loses no root that was finished; the position is not advanced past a change that was not read. A file the account may only view (`capabilities.canEdit` false on the single-file read that precedes a write) is refused with `read_only` by an upload, `block.ensure_id` and a link fix before any write request is sent; browse, search, fetch and pin work on it. A source whose one folder is in a Shared Drive keeps that drive's id in its `branch` column (it is shown nowhere: `source.list` has `branch` null for a Drive) and is followed Shared Drive aware end to end: every listing, the re-list and the full re-index after a lost position use `supportsAllDrives`, `includeItemsFromAllDrives` and `driveId`, the start position is taken with `supportsAllDrives=true`, the poller reads the changes feed with `supportsAllDrives` and `includeItemsFromAllDrives` and ignores a change of another drive, and a media or export read that Drive answers with not found is asked once more with `supportsAllDrives=true` (a My Drive read costs the one request). A folder of My Drive, or one shared with the account from somebody's My Drive, sends none of these. The root of My Drive is told from a folder shared with the account by its id (`files/root` resolves to it), not by the folder having no parents: Drive shows a person only the parents they can see, so a shared folder often has none. `tephractl source add drive <name> <folder>` calls it.
 - `unit.fetch` (`{unit}`; `unit` is `@source:path`): puts one file of a remote source in Tephra's content cache, `<data_dir>/remote/<source>/` (GitHub files under `clone/`), at the same relative path, and answers `{unit, path, state, size}` once it is there: `path` is absolute, `state` is `cached` (or the file's own state when it holds edits that are not pushed yet: such a file is returned as it is and never overwritten). It is the only call that downloads a file: nothing is fetched in the background. The body is streamed to a temporary file in the same directory, checked against the listing (size and git blob id), fsynced, renamed into place and the directory fsynced, so a reader never sees half a file; a failure leaves no file and no temporary file, the item `remote`, and the reason in `unit.list` (`reason`, starting `fetch failed:`). Fetches of one file at the same time share one download and one result. Every remote name is mapped to a safe path: `/`-separated parts only, `.`/`..`/empty/control characters/`\\` escaped as `%XX`, `%` itself as `%25`, a `.git` part as `%2Egit`, a name over 255 bytes cut with a hash tail, names that differ only by case kept apart; the mapping is deterministic and never leaves the cache root, and a symlink inside it is never followed. A refusal is a `SOURCE_ERROR` (-32011) with `data.reason`: `unknown_unit`, `not_remote` (a file of a local source), `not_fetchable` (a Google Doc, Sheet, Slides, Forms or Drawing, a shortcut, a symlink, a submodule or a Git LFS pointer; `data.url` is where to open a Google file, `data.kind` says what it is), or why a download failed (`auth_required`, `permission_denied`, `remote_missing`, `server_error`, `rate_limited`, `offline`, `connection_dropped`, `corrupt_body`, `disk_full`, `disk_error`, `unsafe_path`, `in_the_way`). No credential is in any of them.
 - `resolve` (`{unit, keep}`; `unit` is `@source:path`, `keep` is `mine` or `theirs`; atlas-27 PR-11): settles a Drive file that is `needs_attention` with the reason `changed on Drive`. `mine` queues the edit again on the revision Drive has now and answers once it has gone up (up to 10 s; `state` is `cached`, or `pending_upload` when it is still waiting); `theirs` copies the edited file to `<name>.mine` first (`<name>.mine.2`, `.3` … when that name is taken), clears the hold, drops the queue entry and fetches the file from Drive, answering `{unit, keep, state, mine_path, path}` (`fetch_failed` instead of `path` when Drive could not be reached: the hold is cleared all the same and `fetch` brings the file). Refused, with nothing changed, as a `SOURCE_ERROR` with `data.reason` `unknown_unit`, `not_drive` (not a file of a Drive source) or `nothing_to_resolve` (no conflict held for that file, including a second `resolve` of the same one). `tephractl resolve <id> --mine|--theirs` calls it.
 - `unit.pin` (`{unit, confirm?}`) and `unit.unpin` (`{unit}`; atlas-27 PR-12): keep a remote file or folder downloaded. `unit` is `@source:path`; a trailing `/` marks a folder, and the pin is stored as a path prefix (one row per pin in `remote_pins`, keyed by source name, not tied to the items, and kept across a cache schema rebuild), so a folder pin covers the files under it now and the ones a later sync adds, and a file under a pinned folder is never matched by a sibling that only shares the name's start (`Trip Plans` does not cover `Trip Plans-old`). `unit.pin` plans from the index alone, with no request to the remote, and answers `{unit, status, kind, files, total_bytes, skipped, cap_bytes, warning?}`: `files` and `total_bytes` count the files a fetch would download, and `skipped` counts by kind what it refuses (Google Docs, Sheets, Slides and Forms, shortcuts, symlinks, submodules, Git LFS pointers), which is never counted or requested. `status` is `needs_confirm` when `confirm` is not `true` and the total is more than a fifth of the cache limit (exactly a fifth does not ask): nothing is written and nothing is downloaded. Otherwise it stores the pin and answers `pinned` at once, or `already_pinned` with nothing changed; the files then go `remote`, `downloading`, `pinned` in the background, one source at a time through the same coalesced download as `unit.fetch`, and a file added or changed by a later sync is fetched after that sync with no new call. A download that fails leaves the file `remote` with the reason, the other files go on, the pin stays and the next sync tries again; pins and downloads cut off by a restart are finished at the next start. A pin that takes the pins past the cache limit only adds a `warning`: nothing is refused and a pinned file is never dropped (`cache.status` then shows `over_limit` and its own `warning`). A pinned file with edits not sent yet shows `pending_upload`, and `unit.list` marks a covered entry `pinned: true` as soon as the pin is stored. A file deleted on the remote takes its own pin row with it; a deleted file inside a pinned folder drops only that item and its edited copy is kept as `needs_attention`. A Drive file renamed or moved keeps its pin (the pin row gets the new path in the same transaction as the sync, and the file is fetched again under it), and a Drive folder renamed keeps its pin when every file that was under it moved to one other folder that held nothing else; a file that only left a pinned folder is not followed. A pinned GitHub path that is renamed is, for now, a delete plus an add, so its pin is lost. `unit.unpin` removes the pin and nothing else: the files stay cached, are evictable again (unless another pin still covers them), and stay listed with their backlinks; it answers `unpinned`, or `not_pinned` with nothing changed (and `covered_by`, the folder whose pin keeps a file). Both are idempotent, neither writes to the remote nor runs a git command, and a refusal writes no row: `unknown_unit`, `not_remote`, `not_found` (no such path in the source), `invalid_path` (`..`, an absolute or empty part, a path outside the source) and `not_fetchable` (a Google Doc, Sheet, Slide or Form, a symlink, a submodule or an LFS pointer, with `data.url` and `data.kind` as for `unit.fetch`). `tephractl pin <id> [--yes]` calls `unit.pin` and `tephractl unpin <id>` calls `unit.unpin`; neither is replayed after a lost reply.
@@ -58,9 +58,9 @@ JSON-RPC 2.0 over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) on `127.0.0.1:48
 - `source.set_cache` (`{name, cache}`, `cache` a boolean): the per-source cache flag, default on, kept across restarts in the cache index. With it on, a fetched file stays until the limit needs the room. With it off, a fetched file is dropped about 10 minutes after it was last used, whether or not the cache is over the limit; turning it on again ends those drops. It answers `{name, cache, was, dropped}` and runs a pass at once. A name that is not a source is `unknown_source` and a source on a local folder is `not_remote`, both with a plain message and nothing changed. `source.list` and `unit.list` show the flag as `cache`, with `cache_bytes` and `git_bytes`. `tephractl cache on|off <source>` calls it.
 - Eviction (G12, G20). A pass runs every 30 seconds and right after `cache.set_limit` and `source.set_cache`. It drops cached files, least recently used first (`last_used`, set by `unit.fetch`), until the total is at or under the limit; a source with its flag off has every idle file dropped whatever the total. A file is NEVER dropped when: it is pinned, or sits under a pinned folder (a pin wins over the limit and over the flag); it holds edits that are not pushed (`pending_upload`, `not_pushed`, or a queued edit); it is being downloaded; or it was used in the last 10 minutes. So the cap is soft: a fetch never fails or waits because of it, the cache can sit over the limit for up to 10 minutes, and a pass that finds nothing to drop writes nothing. Dropping a file means: check that the copy is still what Tephra wrote (a GitHub file by git blob id; a Drive file by a hash of its bytes noted in the cache index when it was downloaded, because a Drive listing has no checksum and a size alone misses an edit of the same length; a changed file, or a Drive file with no hash noted, is treated as a local edit and kept), claim the row with one conditional update (`cached` to `remote`; a fetch that touched `last_used` after the pick wins and the file stays), check again, delete the file through the same path rules as `unit.fetch` (never outside `<data_dir>/remote/<source>/`, a symlink is never followed), then remove the folders it left empty, up to but never including the cache root or a `.git`. The item goes back to `remote`: it stays in `unit.list`, keeps its size and its backlinks, and `unit.fetch` brings it back. A delete that fails (permission, I/O) puts the row back to `cached` and logs the reason; a crash between the delete and the row update is repaired at the next start (a `cached` row whose file is gone becomes `remote`; a `remote` row whose file is still there and is still what Tephra wrote becomes `cached` again, so it counts toward the limit and can be dropped again; a file that differs is left exactly as it is), with no byte counted twice or below zero. Eviction makes no request at all to the remote: it works with the source `offline` or `auth_required`, and it never deletes, moves or renames anything on GitHub or Drive. It writes no git data, and a clone that has a `.git` is never evicted from (its files are Dan's working tree, not a cache). The test-only config key `cache_idle_seconds` (1 to 86400) shortens the 10 minutes; it is not meant for use.
 - A GitHub source's git clone (G13, G15, E12, E23). Tephra never creates a clone: when Dan has made one himself at `<data_dir>/remote/<source>/clone/` (a `.git` directly in it, not a link), the daemon looks after it; a `clone/` without a `.git` is the plain cache above and none of this applies. The numbers: `source.list` and `unit.list` carry `not_pushed` (the files that differ from the remote tip) and `behind` (commits of the tracked branch the clone lacks), both left out of `unit.list` and 0 in `source.list` for a source with no clone. `not_pushed` counts every file Dan changed since the merge base of his HEAD and the tip: edits (staged or not), new files, deleted files, and files that exist only in unpushed commits; a file edited and committed counts once, and an untracked file that is byte for byte the tip's own does not count (decided from one `git diff --raw` of HEAD and the tip: no git call per file, so 10,000 new files count in well under 5 s). Each counted file has item state `not_pushed` (precedence `needs_attention` > `not_pushed` > `downloading` > `pinned` > `cached` > `remote`; a `pending_upload`, `downloading` or other-reason `needs_attention` file keeps its own state), and goes back to `pinned`, `cached` or `remote` when its content is the tip's again. `tephractl source list` prints `<name>: N changes not pushed` (`1 change not pushed` for one, no line for 0) and `<name>: behind by N` under the source. The count is redone after every sync (the 60 s poll, whether or not the API poll found anything) and about 250 ms to 1 s after a save in the clone (the watcher's debounce; events under `.git` are dropped), and it survives a restart in the `remote_clone_state` table. The pull rules, on every sync: `git fetch` of the tracked branch (it writes only inside `.git`); then, ONLY when the clone is on the tracked branch, clean (no tracked edit, no untracked file) and strictly behind (behind, not ahead), `git merge --ff-only --no-overwrite-ignore` (git then also refuses to replace one of Dan's ignored files, such as a `.env` upstream starts tracking; the pass leaves it, and the clone stays behind), after which cached files hold the new content, the listing updates and `graph:changed` goes out. In every other state (local commits, edits, untracked files, ahead and behind, another branch) nothing in the clone moves: the working tree, index, HEAD, branch and reflog are exactly as they were, and `source list` shows `behind by N`. When both sides have commits the other lacks, the source stays `active` and carries the note `the clone and GitHub have diverged; ... run `git pull --rebase` in the clone yourself`: that note is the only guidance, Tephra merges and rebases nothing, and `git rev-list --merges` stays empty. A file changed on both sides since the merge base is `needs_attention` with the reason `changed locally and on GitHub; run `git pull --rebase` in the clone yourself ...`; a file changed on one side keeps its normal state. A force-push (the tip recorded at the last good pass is not an ancestor of the new tip, whether the branch was replaced or moved back so the new tip is an ancestor of the old one) is never pulled, whatever the clone's state: the source goes `needs_attention` with the reason `history rewritten on GitHub; ... run `git pull --rebase` yourself ...`, nothing in the clone is touched, and the old tip stays recorded so the flag stays until Dan's own git moves the clone off the old history (HEAD no longer holds the old tip and is the new tip or has it below his commits). A clone that is not on the tracked branch, a failed fetch (`offline` or `auth_required` with a reason starting `git fetch failed:`; the last counts are kept) and a clone in the middle of a rebase, merge, cherry-pick or revert (or holding `index.lock`: that pass is skipped) are told the same way or left alone. These statuses are written only over `active` or over a status this pass wrote, so the poller's own statuses and this pass never overwrite each other, and a poll that sees a file deleted on GitHub never deletes a file in a clone. Tephra never commits, pushes, rebases, resets, stashes, checks out or force-fetches: the only git commands the daemon runs are `fetch`, `rev-parse`, `rev-list`, `merge-base`, `diff`, `status`, `ls-files` and `merge --ff-only --no-overwrite-ignore <ref>`, checked against an allowlist before a process starts (`crates/tephrad/src/remote/clone_state.rs`), with no token on any command line (git uses the clone's own `origin` and credential helper). A `git` program other than the one on the path is a test hook only.
-- `source.promote` (`{name, root}`): a folder strictly inside a registered source becomes the source `name`. `root` is made canonical like `source.register`'s (a symlink out of the parent is refused as `not_inside_a_source`). Ownership of a file is the deepest registered root containing it, so the folder's files leave the parent and the parent never scans, watches or lists the folder again (the `promoted_roots` table, which a cache rebuild never drops, says which folders a source gave up). It works at any depth and for a folder inside an Obsidian vault; a folder that already holds a promoted source is fine, and that source stays its own. The order is fixed: one transaction writes the registry row, the exclusion, the fix-log entry (kind `promote`: `old` is the folder's path in the parent, `new` is `@name:`) and the pending list of every link that has to change; then the cached units are re-owned in place (no file is ever in two sources); then each file is rewritten by the same write loop as any fix, with no approval step (a link that crosses the new border gains or changes its `@source:` prefix, and one inside the folder spelled from the parent's root becomes relative to the new root, shortest unique; anchors and aliases stay; only wikilinks change); then the new source is scanned and watched and ONE `graph:changed` goes out, with `sources_changed: [{kind: "promoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start (the rows are re-owned, then the pending list is retried). A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `is_a_source_root`, `not_inside_a_source`, `not_a_folder`, `not_readable`, `source_offline`, `invalid_name` or `name_taken` (compared without regard to case). `source.register` still refuses a root nested in, or above, a registered one: promote is the only way to nest. The reply is `{name, root, parent, folder, units_moved, files_changed, deferred, status}`. `tephractl source promote <name> <path>` calls it.
-- `source.unregister` (`{name, force?}`) of a GitHub or Drive source (atlas-27 PR-13): the daemon decides. It looks at the clone (a pass that makes no request) or the Drive cache as they are on disk, and counts what the remote does not have, the same rows `source.list` shows: `not_pushed` (GitHub), `pending_upload` (a Drive item or a queued upload) and `needs_attention` (a Drive conflict holding the person's version). Without `force` a non-zero count is refused with nothing changed and no event: a `SOURCE_ERROR` whose `data` is `{reason: "unsent_work", not_pushed, pending_upload, needs_attention}`. `force` must be the JSON boolean `true` (or `false`, or absent); any other value is invalid params and nothing is removed. After the first look the source's workers are paused (no poll request, no upload, downloads stop at their next chunk, clone passes wait on the clone lock) and the count is taken again just before the delete, so an edit saved in between is refused and survives. Then, in order: `remote/<name>/` is deleted (a link in it is unlinked, never followed; a failure leaves the source whole so a retry finishes), the watchers stop, every row of the source goes in ONE transaction (`remote_sources`, `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`, `remote_copy_stamps`, `remote_copy_revisions`, `remote_clone_state`), the hub's in-memory state for the name is dropped (a source added again under it starts fresh and is served by a new poller), and ONE `graph:changed` carries `sources_changed: [{kind: "removed", name}]`. A removal makes no request to GitHub or Drive (offline or `auth_required` too), never runs a writing `git` command (a clone is discarded by deleting its directory), and never touches the credential store. At start-up a directory under `remote/` that no source owns (a removal cut short) is deleted. Local sources are unchanged; `force` does nothing for them. `tephractl source remove <name> [--force]` calls it.
-- `source.unpromote` (`{name}`): the reverse of `source.promote`. The promoted source `name` folds back into the source it was promoted out of, and the link rewrite goes the other way. The order is the promote's, with one difference: ONE transaction writes the fix-log entry (kind `unpromote`: `old` is `@name:`, `new` is the folder's path in the parent) and the pending list of every link that has to change, moves the cached files back to the parent under the folder, and removes the source's registry row, its `promoted_roots` row and the parent's exclusion of the folder (a file row cannot outlive its source, so the move is inside the transaction, not after it); then the promoted source's watcher stops and the parent's reads the folder again; then each file is rewritten by the same write loop as any fix, with no approval step (a link that crossed the border returns to `@parent:full/path` or to a shortest-unique name within one source; a link inside the folder loses the `@parent:` prefix, and one spelled from the folder's root becomes relative to the parent's root; anchors and aliases stay; only wikilinks change); then ONE `graph:changed` goes out, with `sources_changed: [{kind: "unpromoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start from the pending list. A source that was itself promoted out of `name` stays promoted and becomes a child of `name`'s parent. A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `unknown_source`, `not_promoted` (a normally registered source, or a promoted one whose parent was unregistered: it is top-level) or `source_offline` (the parent is offline). `source.unregister` of a promoted source does exactly this (same rewrites, same log entry, same push); of any other source it only deletes its rows, and an unregistered parent leaves the sources promoted out of it as independent top-level sources, with no rewrites. The reply is `{name, parent, folder, units_moved, files_changed, deferred, status}`. It is not an undo: the `promote` entry stays in the fix log, `unpromote` is a second entry above it, and there is no method that undoes or reverts a fix. `tephractl source unpromote <name>` calls it.
+- `source.promote` (`{name, root}`): a folder strictly inside a registered source becomes the source `name`. `root` is made canonical like `source.register`'s (a symlink out of the parent is refused as `not_inside_a_source`). Ownership of a file is the deepest registered root containing it, so the folder's files leave the parent and the parent never scans, watches or lists the folder again (the `promoted_roots` table, which a cache rebuild never drops, says which folders a source gave up). It works at any depth and for a folder inside an Obsidian vault; a folder that already holds a promoted source is fine, and that source stays its own. The order is fixed: one transaction writes the registry row, the exclusion, the fix-log entry (kind `promote`: `old` is the folder's path in the parent, `new` is `@name:`) and the pending list of every link that has to change; then the cached units are re-owned in place (no file is ever in two sources); then each file is rewritten by the same write loop as any fix, with no approval step (a link that crosses the new border gains or changes its `@source:` prefix, and one inside the folder spelled from the parent's root becomes relative to the new root, shortest unique; anchors and aliases stay; only wikilinks change); then the new source is scanned and watched and ONE `graph:changed` goes out, with `sources_changed: [{kind: "promoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start (the rows are re-owned, then the pending list is retried). A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `is_a_source_root`, `not_inside_a_source`, `not_a_folder`, `not_readable`, `source_offline`, `invalid_name` or `name_taken` (compared without regard to case). `source.register` still refuses a root nested in, or above, a registered one: promote is the only way to nest. The reply is `{name, root, parent, folder, units_moved, files_changed, deferred, status}`. `tephractl source promote <name> <path>` calls it. Given `{name, source, folder}` instead of `{name, root}` it promotes a repo or a Drive folder of a whole-account source: see [Promoting a repo or a Drive folder](#promoting-a-repo-or-a-drive-folder). Both shapes, neither, or only one of `source` and `folder` is `invalid_params`.
+- `source.unregister` (`{name, force?}`) of a GitHub or Drive source (atlas-27 PR-13): the daemon decides. It looks at the clone (a pass that makes no request) or the Drive cache as they are on disk, and counts what the remote does not have, the same rows `source.list` shows: `not_pushed` (GitHub), `pending_upload` (a Drive item or a queued upload) and `needs_attention` (a Drive conflict holding the person's version). Without `force` a non-zero count is refused with nothing changed and no event: a `SOURCE_ERROR` whose `data` is `{reason: "unsent_work", not_pushed, pending_upload, needs_attention}`. `force` must be the JSON boolean `true` (or `false`, or absent); any other value is invalid params and nothing is removed. After the first look the source's workers are paused (no poll request, no upload, downloads stop at their next chunk, clone passes wait on the clone lock) and the count is taken again just before the delete, so an edit saved in between is refused and survives. Then, in order: `remote/<name>/` is deleted (a link in it is unlinked, never followed; a failure leaves the source whole so a retry finishes), the watchers stop, every row of the source goes in ONE transaction (`remote_sources`, `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`, `remote_copy_stamps`, `remote_copy_revisions`, `remote_clone_state`, `remote_clone_fixes`, and the whole-account tables `remote_source_options`, `remote_account_repos` and `remote_promoted_roots`; a whole-account GitHub source writes the first two, and `source.promote` of a repo or a Drive folder writes the third), the hub's in-memory state for the name is dropped (a source added again under it starts fresh and is served by a new poller), and ONE `graph:changed` carries `sources_changed: [{kind: "removed", name}]`. A removal makes no request to GitHub or Drive (offline or `auth_required` too), never runs a writing `git` command (a clone is discarded by deleting its directory), and never touches the credential store. At start-up a directory under `remote/` that no source owns (a removal cut short) is deleted. Local sources are unchanged; `force` does nothing for them. `tephractl source remove <name> [--force]` calls it.
+- `source.unpromote` (`{name}`): the reverse of `source.promote`. The promoted source `name` folds back into the source it was promoted out of, and the link rewrite goes the other way. The order is the promote's, with one difference: ONE transaction writes the fix-log entry (kind `unpromote`: `old` is `@name:`, `new` is the folder's path in the parent) and the pending list of every link that has to change, moves the cached files back to the parent under the folder, and removes the source's registry row, its `promoted_roots` row and the parent's exclusion of the folder (a file row cannot outlive its source, so the move is inside the transaction, not after it); then the promoted source's watcher stops and the parent's reads the folder again; then each file is rewritten by the same write loop as any fix, with no approval step (a link that crossed the border returns to `@parent:full/path` or to a shortest-unique name within one source; a link inside the folder loses the `@parent:` prefix, and one spelled from the folder's root becomes relative to the parent's root; anchors and aliases stay; only wikilinks change); then ONE `graph:changed` goes out, with `sources_changed: [{kind: "unpromoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start from the pending list. A source that was itself promoted out of `name` stays promoted and becomes a child of `name`'s parent. A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `unknown_source`, `not_promoted` (a normally registered source, or a promoted one whose parent was unregistered: it is top-level) or `source_offline` (the parent is offline). `source.unregister` of a promoted source does exactly this (same rewrites, same log entry, same push); of any other source it only deletes its rows, and an unregistered parent leaves the sources promoted out of it as independent top-level sources, with no rewrites. The reply is `{name, parent, folder, units_moved, files_changed, deferred, status}`. It is not an undo: the `promote` entry stays in the fix log, `unpromote` is a second entry above it, and there is no method that undoes or reverts a fix. `tephractl source unpromote <name>` calls it. A source promoted out of a whole-account GitHub or a whole-Drive source folds back as described under "Folding a repo or a Drive folder back" in the remote reference, and its reply has `kept_clone_path`, `notices` and `skipped` as well.
 - `source.rename` (`{name, new_name}`): the source `name` is called `new_name` from now on, and every `@name:` link in every source is rewritten to `@new_name:`. It works for a normal source and for a promoted one. The order is the promote's: validate (a refusal changes nothing and sends nothing); pause the watchers; then ONE transaction renames the registry row and everything the cache holds by name (the `promoted_roots` rows and the pending list), writes the fix-log entry (kind `source_rename`: `old` is `@name:`, `new` is `@new_name:`) and stores the pending list of every file with a link to rewrite, so a kill after it is finished at the next start; the units and scan state belong to the source by id and do not move, so every `unit.list` and `source.list` id reads `@new_name:` at once and `@name:` no longer resolves; the source's watcher moves to the new name; then each file is rewritten by the same write loop as any fix, with no approval step; then ONE `graph:changed` goes out, with `sources_changed: [{kind: "renamed", name: new_name, old_name: name}]` and the entry in `fixes`. Only the prefix of a link changes: wikilinks, embeds (`![[@name:...]]`), frontmatter-property links and block links (`[[@name:path#^id]]`, anchor kept) are all rewritten, an alias is kept, a link in a code file changes in its comment text only, and a plain Markdown link or any prose around a link is never touched. A document (PDF, Word, PowerPoint) is never written: its links are logged `needs_manual_fix`. A file that is read-only, changed under the write loop, or in an unwritable folder is left (or retried, with bounded back-off) and the reply is `partial` with `deferred` set; the other files are rewritten. The rename's own writes are recorded as Tephra's own (path, size, mtime), so they start no watcher fix and no second log entry. `source.rename` to the source's own name is a success that does nothing: no rewrite, no log entry, no push. Rename, promote, unpromote and every other fix are serialised by one gate, never interleaved. The reply is `{name, new_name, files_changed, deferred, status}`. `tephractl source rename <old> <new>` calls it.
 - Refusals (G14). Every refusal of `source.register`, `source.promote`, `source.unpromote` and `source.rename` is a `SOURCE_ERROR` (-32011) with a plain-English sentence in `error.message` and a stable string in `error.data.reason`, the same over HTTP and WebSocket. A client matches `data.reason`: `invalid_name`, `name_taken`, `not_inside_a_source`, `is_a_source_root`, `not_a_folder`, `source_offline`, `nested_source`, `unknown_source` or `not_promoted` (`source.register` and `source.promote` also answer `not_readable` for a root or folder they cannot read). `source.rename` can answer `invalid_name`, `name_taken`, `unknown_source` and `source_offline`; `source.promote` the path reasons and the name reasons; `source.unpromote` `unknown_source`, `not_promoted` and `source_offline`; only `source.register` answers `nested_source` (a root inside, or above, a registered one) or `is_a_source_root` (the same root). A new name is not empty, at most 64 characters, has no whitespace or control character, none of `/ \ @ : # ^ | [ ] *`, and is not `.` or `..`; it is compared without regard to case with every existing name, so `Notes` is taken when `notes` exists. The name rules apply to a new name only: a source registered under a name that breaks them is never re-checked, and can be renamed away. A refusal changes nothing: the registry, the cache, the files, the fix log and the pushes are as they were.
 - `unit.resolve_link`, `graph.get_backlinks`, `graph.get_forward_links`, `graph.get_edges`
@@ -125,7 +125,7 @@ Each block names itself in `sample`. A call has a `request` (`method` and `param
 
 ### Adding a source
 
-`source.add_github` takes `{name, repo, branch?}` and `source.add_drive` takes `{name, folder}`. Each answers within seconds, with every file listed and nothing on disk, and the text of the files is read once in the background (`status` `indexing`, then `active`). `index_done` and `index_total` count the text files read. The first call below is the GitHub answer (`commit` is the tip the listing was made at); the second is Drive's (`folder` is the folder's Drive id, `folder_name` its name).
+`source.add_github` takes `{name, repo, branch?}` and `source.add_drive` takes `{name, folder?, include_shared_drives?, include_shared_with_me?}`. Each answers within seconds, with every file listed and nothing on disk, and the text of the files is read once in the background (`status` `indexing`, then `active`). `index_done` and `index_total` count the text files read. The first call below is the GitHub answer (`commit` is the tip the listing was made at); the second is Drive's (`folder` is the folder's Drive id, `folder_name` its name).
 
 ```json
 {
@@ -178,7 +178,7 @@ Each block names itself in `sample`. A call has a `request` (`method` and `param
 }
 ```
 
-A call is refused, with nothing registered, with one of these `data.reason` values. `auth_required` means no token is stored, or the provider rejected it. `permission_denied` and `not_found` are told apart where the provider tells them apart (GitHub answers the same for a missing repo and one the token cannot see). `unknown_branch` and `repo_moved` are GitHub's; `shared_drive`, `not_a_folder`, `invalid_folder`, `ambiguous_folder` and `whole_drive` are Drive's. `rate_limited`, `invalid_name` and `name_taken` apply to both, and `pick_one_repo` is the refusal of anything but `owner/repo`. When the provider cannot be reached the refusal has no `data.reason`: the message starts `could not reach`.
+A call is refused, with nothing registered, with one of these `data.reason` values. `auth_required` means no token is stored, or the provider rejected it. `permission_denied` and `not_found` are told apart where the provider tells them apart (GitHub answers the same for a missing repo and one the token cannot see). `unknown_branch` and `repo_moved` are GitHub's; `not_a_folder`, `invalid_folder`, `ambiguous_folder` and `whole_drive` are Drive's. `rate_limited`, `invalid_name` and `name_taken` apply to both, and `pick_one_repo` is the refusal of a `repo` that is not exactly `owner/repo`. A whole-Drive call (no `folder`) is refused like any other add (`auth_required` for no sign-in and `name_taken` for a taken name, both before any listing request), a `folder` of `root`, `/` or the root of My Drive is `whole_drive`, and a bad mix of keys is invalid params (-32602), with the samples below. `read_only` (a write to a repo or file the account may only read) and `already_covered` (a whole-account source for this account already exists, GitHub or Drive) are two more reasons, for the whole-account sources (tephra-3): a second whole-account GitHub add for one login returns `already_covered`, `block.ensure_id` and a link fix on a repo the account may not write to are refused with `read_only` (the whole-account paragraphs below), and `permission_denied` keeps the meaning above. When the provider cannot be reached the refusal has no `data.reason`: the message starts `could not reach`.
 
 ```json
 {
@@ -217,10 +217,365 @@ A call is refused, with nothing registered, with one of these `data.reason` valu
       "data": {
         "reason": "pick_one_repo"
       },
-      "message": "\"danrfletcher\" is not one repository: give owner/repo (pick one repo; a whole account or a list of repos cannot be added)"
+      "message": "\"danrfletcher\" is not one repository: give owner/repo (pick one repo: an owner alone, a wildcard, a URL or a path inside a repo is not one)"
     }
   },
   "sample": "source.add_github refused: pick_one_repo"
+}
+```
+
+A call with no `repo` (GitHub) or no `folder` (Drive) is a whole-account add. For GitHub it lists the account (below). For Drive it is still refused after the name checks, with a plain message and no `data.reason`: nothing is stored, Google is not called, and `source list` shows nothing new. `branch` without `repo`, and a scope switch with a `repo` or a `folder`, are invalid params (-32602) naming the key.
+
+A whole-account GitHub add checks the name, the token (`auth_required`, as for one repo) and who is signed in (`GET /user`), then pages `GET /user/repos` (100 a page; the one call that is not about one repo) and lists every repo it names on its default branch: owned, organisation, collaborator and forks. `include_orgs: false` keeps only the repos the signed-in login owns, so organisation and collaborator repos both drop; `include_forks: false` drops forks. Each repo's tree is read at the head sha taken for it, four repos at a time, and its files are listed under `<owner>/<repo>/<path>`; an empty repo is an empty folder, and an archived repo is listed with `archived` true and `can_push` false. The source is stored in ONE transaction: its `remote_sources` row (`target` `@account`, branch and head null), its items, its `remote_source_options` row (the login, both switches, no subpath) and one `remote_account_repos` row a repo (default branch, head sha, `pushed_at`, `can_push`, `archived`, `fork`). The call returns `{name, kind: "github", repo: "@account", branch, commit, files, status: "indexing", index_done, index_total, repos, skipped}` (`branch` and `commit` are empty). A repo that answers 403 (an organisation's SAML enforcement), 404 or 451, or whose tree GitHub cuts short and cannot be completed level by level, is skipped: it is in `skipped` as `{repo, status: "needs_attention", reason}` and in the log, it has no rows, and the add still succeeds with the others. A rate limit waits until GitHub's reset (at most a minute) and tries the call again; the third refusal fails the add with `rate_limited`, and a token GitHub rejects fails it with `auth_required`. A failed add stores nothing and sends no `sources_changed`. A second whole-account source for a login that already has one (compared without regard to case) is refused with `already_covered`, naming the covering source, before any repo is listed; after the signed-in login changes, a whole-account add is allowed again. A second whole-Drive source for one Google account is refused the same way, whatever its switches, before the start token or any listing is asked for. `source.unregister` of the source deletes every row it owns, the options and repo rows included. The add itself reads no file's bytes. The daemon then reads the repos in the background, and a poller keeps the source current (both below).
+
+Adopting single sources (tephra-3 PR-12; `crates/tephrad/src/remote/adopt.rs`). A whole-account GitHub add and a whole-Drive add take in the single-repo and single-folder sources inside their scope instead of being blocked by them: each becomes a promoted child of the new source, written as a `remote_promoted_roots` row in the SAME transaction that stores the new source (a crash leaves both or neither). A whole-Drive source is registered before its listing, because the start token must be kept first; a daemon that dies in that gap finds the source cut off at the next start, lists it again, and writes the adoption in the transaction that stores that listing, so the source ends with every adoption and no file in two sources (the listing it stored is the one that leaves the roots out). Nothing else is touched: the child keeps its name, branch, clone, pins, items, units, cursor and links, no file is written, no link is rewritten and no fix-log entry or pending row is made, and no tarball or file is read. The new source stores none of the adopted repo's items or `remote_account_repos` row (a Drive folder's files are left out of the listing), and its later listings and polls leave that repo or folder out, so a file is in exactly one source. A source is adopted when the listing the add already took holds its root: a repo with a `remote_account_repos` row after `include_orgs` and `include_forks`, or on Drive a folder id the listing holds (a folder of My Drive or of a Shared Drive, a Shared Drive itself, a top item of Shared with me; found by id, so a folder renamed or moved is still found), after `include_shared_drives` and `include_shared_with_me`. A source whose repo or folder a switch leaves out is not adopted and stays a source of its own, still working. Two single sources on one repo (two branches) or one inside the other count as one root: the older by `created_at`, then by name, is adopted and the other stays standalone with the reason `overlaps_adopted`. The reply of the add gains `adopted: [{source, folder, branch?}]` (`folder` is the root's path in the new source, `branch` is GitHub's) and, when a source in scope stayed standalone, `not_adopted: [{source, reason, message}]`; both are left out when empty. A single source is adopted only by a whole source of its own account (F9): a single add records the signed-in GitHub login, or the Google permission id (else the email address), in the source's `remote_source_options` row (all switches on, no subpath), in the same transaction that stores the source, and a whole add adopts a single source only when that account is the same one (compared without regard to case). A single source with no recorded account (added before this was kept, or one whose GitHub login could not be read) is taken to be of the signed-in account, as the daemon holds one credential per provider. A single source of another account stays standalone and is not in `not_adopted`. A whole source removed with `source.unregister` drops its adopted rows and leaves the children as top-level sources, as for any promote.
+
+The other direction: `source.add_github` of an `owner/repo` (or `source.add_drive` with a `folder`) that a whole-account source already covers is `source.promote` of it under the name given. Whether it is covered is decided from the cache before any request (a Drive folder given by id costs one read of that folder), after `name_taken`, and the parent-state rule of the promote applies (`parent_indexing`, `source_offline`). The reply is the add's own shape with `promoted` set to the promote's reply; nothing is stored twice. A GitHub repo is promoted on the branch the whole source lists it on, its default: a covered add that names another branch is refused with `already_covered`, changing nothing, because the parent holds no other branch to hand over and a source of its own would hold the repo twice. A repo or folder no whole source holds registers as a single source as before.
+
+The first index of a whole-account GitHub source reads ONE tarball per repo, not one blob per file (a single-repo source keeps one blob read per file). For each repo in `remote_account_repos` that has a stored `head_sha` and at least one text file still to read, one at a time and in `owner/repo` order, the daemon sends `GET /repos/{owner}/{repo}/tarball/{head_sha}`: always the commit sha the listing stored (40 hex characters, checked before the request is made), never a branch name or `HEAD`, so one source never mixes commits. GitHub answers with a redirect to a signed URL on its download host. This is the only redirect the adapters follow: it is followed once, by hand, to an `https` URL on `codeload.github.com` with no user info and no port (when the adapter's base URL is a loopback address, a loopback `http` or `https` URL), and the second request carries no `Authorization` header and no cookie. Any other host, or a second redirect, fails that repo; the signed URL is never logged, never put in an error and never stored. The body is decoded as gzip and tar in memory, one entry at a time: at most one file is held (never more than `MAX_INDEXED_BYTES`, 20 MiB; a larger entry is skipped without being buffered), its text is parsed by the code a local file goes through (`write_remote_unit`, in one transaction per file) and the bytes are dropped. Nothing is written to disk. A path is read only if it is a listed item and its git blob sha (computed over the entry's bytes) equals the listed sha; a different sha leaves the item listed by name with the reason `changed_since_listing`. Symlinks, hard links, devices and other special entries are skipped (`not_a_regular_file`), binary extensions are never read, a Git LFS pointer is kept by name with `lfs_pointer`, an entry whose name is not UTF-8 or holds a NUL byte, a `..` part or a leading `/` is ignored and fails nothing, and a listed text file the archive does not hold gets `not_in_tarball`. When every repo has been read or has failed, the source is `active` and its first index is complete; `index_done` and `index_total` rise as repos finish. A repo with no commit is an empty folder and gets no request. A repo GitHub refuses (403, 404, 451), or whose archive is not a valid gzip and tar stream, fails alone: its unread files are `needs_attention` with the reason and the source still becomes `active`. A network that fails, a 5xx or an archive that ends early stops the pass with the source `offline` and the reason; a token GitHub rejects stops it with `auth_required`; a rate limit waits until GitHub's reset. A restart while the source is not complete reads again, from scratch and with a fresh request, every repo whose pass did not finish, and sends no request for a repo that did: a repo is finished when none of its text files is still to be read (each has parsed rows or a reason), and there is no column for it, so a content hash alone is never taken for "the repo is done".
+
+A whole-account GitHub source is polled like a single repo, but from the account list (tephra-3 PR-5; `crates/tephrad/src/remote/poll/account.rs`; a single-repo source keeps its own branch poll and sends the same requests as before). Every 60 s the poller sends ONE request: page 1 of `GET /user/repos?sort=pushed&per_page=100` with `If-None-Match` set to the stored ETag. A 304 writes only `last_sync_at`: no item, unit or `remote_account_repos` row changes, nothing else is requested and no event goes out. A 200 is compared with `remote_account_repos`: a repo whose `pushed_at` or default branch differs is read again as a tree at its new head sha (nothing else is read: the other repos cause no request); a repo that is new is read by the tarball indexer of the first index at its listed head sha, gets its row and shows in `ls` and `search`; a repo whose `can_push`, `archived` or `fork` differs only has its row written. A repo read again is applied as a diff under `<owner>/<repo>/` in ONE transaction (the same plan and commit as the one-repo poll, with the plan limited to that repo's own rows), and its head sha moves only inside that transaction; a repo's tree that GitHub cuts short is finished level by level, one that still cannot be completed marks that repo's files `needs_attention` with the reason and nothing else, and a repo with no commit (409) stays an empty folder. A page-1 answer never removes a repo: removal needs a COMPLETE list. A full, paginated list (every page, following the `Link` header) runs on the first poll after the daemon starts (the time of the last full list is held in the poller, not in a column), every 600 s of the hub clock after that, and at once after any 403 or 404 from a repo read. It refreshes `can_push` and `archived` for every repo, drops the repos outside `include_orgs` and `include_forks`, and removes the items, units and row of every stored repo the list no longer holds, each in one transaction (a cached copy with an edit waiting follows the existing `keep` rule). A repo that answers 403 or 404 when it is read goes the same way. Another status (451, a tree that cannot be completed) marks only that repo `needs_attention`. A rename or a transfer of a REPO is one removal and one addition: no link is rewritten, no fix is logged and no rename event is sent (a link to the old name stays as it is). A file renamed inside a repo that is read again is the exception (see the next paragraph). A poll that changed anything sends exactly one `graph:changed`; one that changed nothing sends none. A rate limit at any step (the 60 s check, a repo read, a page of a full list or a tarball) shows `syncing` with `status_reason` naming the reset (`HH:MM UTC`) and no request is sent until then; repos already read stay committed, the waiting ones keep their old head sha and are read at the next poll, and a limit in the middle of a full list removes nothing (the pages read are not a complete list). After the reset the source is `active` again with no new index. A 401 shows `auth_required` and a connect error or 5xx shows `offline`; neither removes anything and the next good poll returns the source to `active`. The poll sends only GET requests, writes no file under `remote/<name>/` and puts no token or signed download URL in a log line, status, reply or cache row.
+
+Reading and writing the files of a whole-account GitHub source (tephra-3 PR-6; `crates/tephrad/src/remote/write_guard.rs`). The repo of a file is the first two names of its path (`<owner>/<repo>/<path>`), checked against `remote_account_repos` before any request: a bare owner, a file at the owner level, a repo that is not stored, a `..`, an encoded or unicode lookalike or a name that differs only by letter case from two stored rows names no repo, and the call is refused with no request (a name that differs from one stored row only by letter case is that row, spelled as stored). `unit.fetch` and the downloads of `unit.pin` / `unit.unpin` (a repo, or a folder of one) read the blob of that repo by its listed sha, check size and sha, and write the file under `remote/<name>/clone/<owner>/<repo>/<path>` through the same path checks as a single repo, so one file name in two repos is two files; a pin of a repo or folder plans and downloads that repo's files only. No git clone is made (no `.git` anywhere), the clone pass skips the source, and the cache holds only files fetched on request. Browse, search, fetch and pin work on a repo the account cannot write to. `block.ensure_id` is ONE non-forced commit of that one file on the repo's default branch, pinned to the tip it read, and the index shows the ID at once. A file renamed inside a repo that is read again (a removal and an addition of one blob in that repo's diff) is a rename: the links to it in every repo of the account are fixed with ONE commit per repo, each holding only that repo's linking files, with the message every rename fix has (`Tephra: update links after rename <old> → <new>`, the paths as the source names them); a repo with no linking file gets no request. Every write first reads the repo live (one `GET /repos/{owner}/{repo}` per repo per call): `permissions.push` false (or missing) or `archived` true refuses the write with `read_only`, naming the repo, before any blob, tree, commit or ref request; the refusal of `block.ensure_id` carries `data.reason` `read_only`, and a link-fix row of that repo stays pending with a reason that starts `read_only` while the other repos' rows still commit, and is written at a sync after the repo is writable. The stored `can_push` and `archived` are never believed over the live answer, in either direction; a live read that fails is that failure (`permission_denied`, rate limit, offline), never `read_only`. A single-repo source's paths, writes and requests are unchanged.
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "account"
+    }
+  },
+  "response": {
+    "result": {
+      "branch": "",
+      "commit": "",
+      "files": 4,
+      "index_done": 0,
+      "index_total": 3,
+      "kind": "github",
+      "name": "account",
+      "repo": "@account",
+      "repos": 1,
+      "skipped": [],
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_github: whole account"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "include_forks": false,
+      "name": "everything"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "already_covered"
+      },
+      "message": "the GitHub account \"fake-user\" is already covered by the source \"account\": nothing was added and no repository was listed (remove \"account\" first to add the account again)"
+    }
+  },
+  "sample": "source.add_github refused: already_covered"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "account"
+    }
+  },
+  "response": {
+    "result": {
+      "adopted": [
+        {
+          "branch": "main",
+          "folder": "danrfletcher/atlas",
+          "source": "atlas-one"
+        }
+      ],
+      "branch": "",
+      "commit": "",
+      "files": 0,
+      "index_done": 0,
+      "index_total": 0,
+      "kind": "github",
+      "name": "account",
+      "repo": "@account",
+      "repos": 0,
+      "skipped": [],
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_github: whole account adopting a single source"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "include_orgs": false,
+      "name": "again"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "already_covered"
+      },
+      "message": "the GitHub account \"fake-user\" is already covered by the source \"account\": nothing was added and no repository was listed (remove \"account\" first to add the account again)"
+    }
+  },
+  "sample": "source.add_github refused: already_covered, a second whole account"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "name": "all-drive"
+    }
+  },
+  "response": {
+    "result": {
+      "adopted": [
+        {
+          "folder": "My Drive/Notes",
+          "source": "notes-one"
+        }
+      ],
+      "files": 0,
+      "folder": "@drive",
+      "folder_name": "the whole Drive (My Drive, Shared Drives, Shared with me)",
+      "index_done": 0,
+      "index_total": 0,
+      "kind": "drive",
+      "name": "all-drive",
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_drive: whole Drive adopting a single folder"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "include_shared_with_me": false,
+      "name": "again"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "already_covered"
+      },
+      "message": "the Google Drive of \"perm-1\" is already covered by the source \"all-drive\": nothing was added and nothing was listed (remove \"all-drive\" first to add the Drive again)"
+    }
+  },
+  "sample": "source.add_drive refused: already_covered, a second whole Drive"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "atlas-one",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "result": {
+      "branch": "main",
+      "commit": "",
+      "files": 4,
+      "index_done": 3,
+      "index_total": 3,
+      "kind": "github",
+      "name": "atlas-one",
+      "promoted": {
+        "deferred": 0,
+        "files_changed": 0,
+        "folder": "danrfletcher/atlas",
+        "kind": "github",
+        "name": "atlas-one",
+        "parent": "account",
+        "skipped": [],
+        "status": "applied",
+        "target": "danrfletcher/atlas",
+        "units_moved": 4
+      },
+      "repo": "danrfletcher/atlas",
+      "status": "active"
+    }
+  },
+  "sample": "source.add_github: a covered repo is promoted"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "branch": "main",
+      "name": "everything"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32602,
+      "message": "\"branch\" needs \"repo\": a branch belongs to one repository"
+    }
+  },
+  "sample": "source.add_github refused: branch without repo"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "include_shared_with_me": false,
+      "name": "all-drive"
+    }
+  },
+  "response": {
+    "result": {
+      "files": 5,
+      "folder": "@drive",
+      "folder_name": "the whole Drive (My Drive, Shared Drives)",
+      "index_done": 0,
+      "index_total": 3,
+      "kind": "drive",
+      "name": "all-drive",
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_drive: whole Drive"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "folder": "root",
+      "name": "root-drive"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "whole_drive"
+      },
+      "message": "that names the whole Drive: to add it, omit the folder"
+    }
+  },
+  "sample": "source.add_drive refused: whole root as a folder"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "folder": "Notes",
+      "include_shared_drives": false,
+      "name": "all-drive"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32602,
+      "message": "include_shared_drives only applies to the whole Drive: leave \"folder\" out"
+    }
+  },
+  "sample": "source.add_drive refused: switch with folder"
+}
+```
+
+A whole-account source that is stored shows in `source.list` with `branch` and `head_sha` null, `scope`, and `repo_count` (GitHub, the repos the account listing holds) or `folder_count` (Drive, the folders its files sit in); `repo` is `@account` or `@drive`. A single repo's or folder's row has none of `scope`, `head_sha`, `repo_count` and `folder_count`.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 0,
+    "git_bytes": 0,
+    "head_sha": null,
+    "index_done": 0,
+    "index_total": 0,
+    "kind": "github",
+    "last_scanned_at": 1700000000,
+    "name": "everything",
+    "not_pushed": 0,
+    "path": "github:@account",
+    "repo": "@account",
+    "repo_count": 3,
+    "scope": "all repos · forks off · orgs off",
+    "status": "active"
+  },
+  "sample": "source.list row: github, whole account"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": null,
+    "cache": true,
+    "cache_bytes": 0,
+    "folder_count": 2,
+    "git_bytes": 0,
+    "head_sha": null,
+    "index_done": 0,
+    "index_total": 3,
+    "kind": "drive",
+    "last_scanned_at": 1795132800,
+    "name": "all-drive",
+    "not_pushed": 0,
+    "path": "drive:@drive",
+    "repo": "@drive",
+    "scope": "all of Drive · shared with me off",
+    "status": "indexing"
+  },
+  "sample": "source.list row: drive, whole Drive"
 }
 ```
 
@@ -440,7 +795,7 @@ A call is refused, with nothing registered, with one of these `data.reason` valu
 }
 ```
 
-`source.list` has one row per source. A remote row carries `kind` (`github` or `drive`), `repo` (the Drive folder id for a Drive source), `branch` (`null` for Drive), `path` (`github:owner/repo` or `drive:<folder id>`), `status`, `last_scanned_at` (the last good sync, epoch seconds), `cache`, `cache_bytes`, `git_bytes`, `index_done`, `index_total`, `not_pushed` and `behind`. A Drive row adds `pending_upload`, `needs_attention` and `attention` (the first 20 held files, each `{path, reason}`) when there are any, and a row adds `status_reason` when the status needs one.
+`source.list` has one row per source. A remote row carries `kind` (`github` or `drive`), `repo` (the Drive folder id for a Drive source), `branch` (`null` for Drive), `path` (`github:owner/repo` or `drive:<folder id>`), `status`, `last_scanned_at` (the last good sync, epoch seconds), `cache`, `cache_bytes`, `git_bytes`, `index_done`, `index_total`, `not_pushed` and `behind`. A GitHub row has no `git_bytes` when its source is a folder of a repo (no clone slot). A Drive row adds `pending_upload`, `needs_attention` and `attention` (the first 20 held files, each `{path, reason}`) when there are any, and a row adds `status_reason` when the status needs one.
 
 ```json
 {
@@ -1309,6 +1664,285 @@ A download that fails refuses with `auth_required`, `permission_denied`, `remote
 }
 ```
 
+### Promoting a repo or a Drive folder
+
+`source.promote` with `{name, source, folder}` makes one repo of a whole-account GitHub source, or one folder of a whole-Drive source, a source of its own. `source` is the whole-account source and `folder` is `<owner>/<repo>` (GitHub) or the folder's Drive path (`My Drive/Notes/2026`, `Shared Drives/Team`, `Shared with me/Plans`) or its id. A GitHub repo becomes a whole-repo source (`target` is `owner/repo`, the branch is the repo's default branch, paths are relative to the repo's root, and it has its own clone directory, `remote/<name>/clone/`, which Tephra creates nothing in). A folder of a repo (`<owner>/<repo>/<folder>`, for example `danrfletcher/atlas/docs`) becomes a GitHub source of the whole repo that is limited to the folder: `target` is `owner/repo`, the branch is the repo's default branch, the folder is its `subpath` in `remote_source_options`, and its paths are relative to the folder (`docs/api/x.md` is `api/x.md`; only whole path segments match, so `docs-old/` is never taken). It has no clone slot: no `clone/` directory is made, its files are cached directly in `remote/<name>/`, and clone sync, the clone watcher and the clone checks of a write never look at it, whatever is in that directory. The repo stays in the parent's list, minus the folder. Any real Drive folder becomes a single-folder Drive source whose `target` is the folder's id: one under My Drive, a Shared Drive (its root too) or one under Shared with me.
+
+The order is fixed. First the call is checked with no request to GitHub or Drive where the text is enough (the refusals below); a Drive folder's id is then found by reading only. Then ONE cache transaction moves the folder's file rows, units, pins, cached-copy stamps and revisions, and clone state to the new source (every row keeps its id, so no link, tag or block moves; paths lose the prefix), creates the new source's cursor, writes the `remote_promoted_roots` row (the folder id on Drive), and writes the fix-log entry (kind `promote`: `old` is the repo or folder as the parent named it, `new` is `@name:`) with the pending list of every link that has to change. A pin on the folder becomes the new source's root pin; a pin above it stays with the parent and the new source is pinned too, so what was kept stays kept. After it the cached files move to the new source's directory (a kill in between is finished at the next start), the parent's later listings and polls leave the root out, and the links are rewritten by the same write loop as any fix, in ONE entry: `[[@gdrive:My Drive/Notes/2026/x.md]]` becomes `[[@notes:x.md]]`, a link inside the root that was spelled with the parent's prefix loses it, and anchors, aliases, block IDs and the extension a link was spelled with stay; only link text changes. ONE `graph:changed` carries `sources_changed: [{kind: "promoted", name}]` and the entry in `fixes`.
+
+The child of a folder of a repo reads the repo's tree at each new head and keeps only what is under the folder, so a push that changes nothing there moves its cursor and no item. A write maps the source's path to `<subpath>/<path>` (`block.ensure_id` on `api/x.md` edits `docs/api/x.md`, and so does a link fix); a path with `..`, a leading `/`, a NUL or a backslash is refused before it is joined, and the account's right to push to the repo is read live before a write, as for any promoted repo (`read_only`, nothing sent). The parent's polls leave out what is under the folder; a poll that was reading the repo when the promote committed is thrown away whole.
+
+The parent never lists the root again: not at its next poll, not at its ten-minute full re-list and not after a restart (GitHub by the `<owner>/<repo>` prefix, Drive by the folder's id). A poll already running when the promote commits has the root's rows discarded, not written.
+
+A linking file that may not be written is skipped, not forced: a file in a repo the account may not push to or an archived one (the live check of the write rules, `read_only`), a view-only Drive file (`read_only`) or a file of an offline source (`source_offline`). No request is made for it. The promote succeeds and the reply lists each one in `skipped: [{source, path, reason}]`; the fix engine keeps those rows pending and a later retry writes them once the file may be written. The reply is `{name, kind, target, parent, folder, units_moved, files_changed, deferred, status, skipped}`.
+
+A promoted repo that is deleted or hidden from the token (GitHub answers 404 or 403 for the repo's ref), and a promoted Drive folder that is put in the bin or is gone from the account (deleted, or no longer shared: the changes feed says it was removed, or a re-list cannot find it), set the CHILD to `needs_attention` with a `status_reason` that names it and says nothing was removed. The child keeps its rows, units and cached files, and the Drive child applies none of that poll's changes (its feed position is not moved, so the folder coming back is read as one ordinary poll and the child returns to `active`); the parent is untouched: same status, same rows, and it goes on polling. A promoted Drive folder that is renamed, or moved under another folder, keeps working (it is followed by its id), is not listed again in the parent under either name and stays excluded after a restart.
+
+A refusal changes nothing, makes no request and sends nothing. It is a `SOURCE_ERROR` whose `data.reason` is one of: `bare_owner` (an owner and no repo), `my_drive_root`, `shared_drives_root` or `shared_with_me_root` (the whole of it is not one folder), `not_a_folder` (a file), `parent_indexing` (the whole-account source is still reading its first index), `source_offline` (it is offline), `queued_uploads` (the root holds edits waiting to be uploaded), `invalid_name`, `name_taken` (compared without regard to case, against local and remote sources), `already_promoted` (the root is a source already, or inside one), `covers_promoted` (the folder holds a promoted source), `not_whole_account` (`source` is no whole-account source), `invalid_folder` and `not_found` (the repo or folder is not there). `tephractl source promote <name> @<parent>:<folder>` calls it and prints the counts and one line for each skipped link; `--json` prints the reply. Adopting a repo or folder when a whole source is added, and adding one a whole source covers, are in the remote reference (tephra-3 PR-12). Undoing a remote promote is `source.unpromote`, below.
+
+`source.promote` of a folder of a repo, as the daemon answers it (the repo `danrfletcher/atlas` has `docs/`; the child is a GitHub source of the whole repo whose `subpath` is `docs`). The folder `doc` is only part of a name, and is refused:
+
+```json
+{
+  "request": {
+    "method": "source.promote",
+    "params": {
+      "folder": "danrfletcher/atlas/doc",
+      "name": "atlas-docs",
+      "source": "account"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "not_found"
+      },
+      "message": "\"danrfletcher/atlas\" has no folder \"doc\" in \"account\""
+    }
+  },
+  "sample": "source.promote refused: not_found, a folder that is not in the repo"
+}
+```
+
+The folder itself. `units_moved` counts what moved with the folder's paths; `files_changed` is the linking files that were rewritten (the README that links into the folder, and the page in the folder that links out of it):
+
+```json
+{
+  "request": {
+    "method": "source.promote",
+    "params": {
+      "folder": "danrfletcher/atlas/docs",
+      "name": "atlas-docs",
+      "source": "account"
+    }
+  },
+  "response": {
+    "result": {
+      "deferred": 0,
+      "files_changed": 2,
+      "folder": "danrfletcher/atlas/docs",
+      "kind": "github",
+      "name": "atlas-docs",
+      "parent": "account",
+      "skipped": [],
+      "status": "applied",
+      "target": "danrfletcher/atlas",
+      "units_moved": 1
+    }
+  },
+  "sample": "source.promote: a folder of a repo"
+}
+```
+
+The row of that child in `source.list`: it has no clone slot, so it has no `git_bytes` (every other GitHub row has it) and `tephractl source list` prints no `.git` figure for it. `not_pushed` and `behind` stay 0.
+
+```json
+{
+  "request": {
+    "method": "source.list",
+    "params": {}
+  },
+  "row": {
+    "behind": 0,
+    "branch": "main",
+    "cache": true,
+    "cache_bytes": 0,
+    "index_done": 1,
+    "index_total": 1,
+    "kind": "github",
+    "last_scanned_at": 1795132800,
+    "name": "atlas-docs",
+    "not_pushed": 0,
+    "path": "github:danrfletcher/atlas",
+    "repo": "danrfletcher/atlas",
+    "status": "active"
+  },
+  "sample": "source.list row: a folder of a repo"
+}
+```
+
+### Folding a repo or a Drive folder back
+
+`source.unpromote` with `{name}` is the reverse of `source.promote` for a source that a promote made out of a whole-account GitHub source or a whole-Drive source (a whole repo, a folder of a repo, or a Drive folder). The child's items, units, pins, cached files, copy stamps and revisions, and its clone state, fold back into the parent under the prefix they had (`<owner>/<repo>/` on GitHub, the folder's path on Drive), every row keeping its id, so no link, tag or block moves. A Drive folder goes back under its path NOW: a folder renamed or moved since the promote folds back where it is, not where it was. The child's `remote_sources`, `remote_promoted_roots` and cursor rows go, and the parent lists the repo or folder again at its next poll (the next poll is a full list). Links are rewritten by the same write loop as any fix, in ONE entry of kind `unpromote`: `[[@alpha-src:docs/setup.md]]` becomes `[[@gh:danrfletcher/alpha/docs/setup.md]]`, a link inside the child that was spelled from its root keeps that spelling, and anchors, aliases, block IDs and the extension a link was spelled with stay. A promote followed by an unpromote changes nothing but link spans. A linking file that may not be written is skipped as in a promote and listed in `skipped: [{source, path, reason}]`; its row stays pending. ONE `graph:changed` carries `sources_changed: [{kind: "unpromoted", name}]` and the entry in `fixes`.
+
+The clone is the person's, so it is MOVED and nothing else: a rename of `remote/<child>/clone` to `remote/<parent>/kept-clones/<repo>`, with `-2`, `-3` and so on added to the name when it is taken, so nothing is overwritten. Tephra runs no git command in it, resets nothing, deletes nothing (a dirty clone, with edits that are not committed, commits that are not pushed, a stash or other branches, moves byte for byte and does not block the call), and from then on it does not manage it: no fetch, no watcher, no row. `kept_clone_path` is its absolute path, and `tephractl` prints it; it is `null` when the child had no clone (a Drive folder, a folder of a repo, or a repo that was never cloned), and then no `kept-clones` folder is made. `source.remove` of the parent, and the start-up sweep of directories no source owns, never delete `kept-clones` or any directory that holds a `.git`. A kill before the move changes nothing; a kill after the move and before the transaction is undone at the next start (the clone goes back); a kill after the transaction is finished at the next start; the clone is in exactly one place at every step, and a failure after the move moves it back.
+
+If the child followed another branch than the parent's default branch, the parent's wins, the repo goes back on its default branch, and `notices` says so. The reply is `{name, parent, folder, units_moved, files_changed, deferred, status, kept_clone_path, notices, skipped}`: the fields of the local call and the three new ones, and a local source's reply is unchanged.
+
+A refusal changes nothing, moves nothing, sends nothing and makes no request: it is a `SOURCE_ERROR` whose `data.reason` is one of, in the order they are checked: `not_promoted` (the parent is gone or was never one), `source_offline` (the parent is offline), `parent_indexing` (it is still reading its first index), `queued_uploads` (the child holds edits waiting to be uploaded; the message gives the count) and `has_promoted_children` (a source was promoted out of the child; the message names each, and it must be folded back first). `tephractl source unpromote <name>` calls it and prints the counts, the kept clone's path, each notice and one line for each skipped link; `--json` prints the reply. Adopting a repo or folder when a whole source is added, and adding one a whole source covers, are in the remote reference (tephra-3 PR-12).
+
+`source.unpromote` of a folder of a repo:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-docs"
+    }
+  },
+  "response": {
+    "result": {
+      "deferred": 0,
+      "files_changed": 0,
+      "folder": "danrfletcher/atlas/docs",
+      "kept_clone_path": null,
+      "name": "atlas-docs",
+      "notices": [],
+      "parent": "account",
+      "skipped": [],
+      "status": "applied",
+      "units_moved": 1
+    }
+  },
+  "sample": "source.unpromote: a folder of a repo"
+}
+```
+
+A refusal, with edits waiting to be uploaded (the clone is not touched):
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "queued_uploads"
+      },
+      "message": "1 edit(s) in \"atlas-src\" are queued for upload: wait until they are sent"
+    }
+  },
+  "sample": "source.unpromote refused: queued_uploads"
+}
+```
+
+A refusal, with the parent offline:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "source_offline"
+      },
+      "message": "\"account\" is offline: fold \"atlas-src\" back when it is back"
+    }
+  },
+  "sample": "source.unpromote refused: source_offline"
+}
+```
+
+A refusal, with the parent still reading its first index:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "parent_indexing"
+      },
+      "message": "\"account\" is still reading its first index: fold \"atlas-src\" back when it is done"
+    }
+  },
+  "sample": "source.unpromote refused: parent_indexing"
+}
+```
+
+A refusal, with a source that was promoted out of the child:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "has_promoted_children"
+      },
+      "message": "\"atlas-src\" holds the promoted source(s) \"atlas-guide\": fold them back first"
+    }
+  },
+  "sample": "source.unpromote refused: has_promoted_children"
+}
+```
+
+A whole repo with a clone: the clone is where `kept_clone_path` says, and the repo is back in `account`:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "result": {
+      "deferred": 0,
+      "files_changed": 0,
+      "folder": "danrfletcher/atlas",
+      "kept_clone_path": "/data/tephra/remote/account/kept-clones/atlas",
+      "name": "atlas-src",
+      "notices": [],
+      "parent": "account",
+      "skipped": [],
+      "status": "applied",
+      "units_moved": 4
+    }
+  },
+  "sample": "source.unpromote: a repo with a clone"
+}
+```
+
+A source that is not a child:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "account"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "not_promoted"
+      },
+      "message": "the source \"account\" was not promoted out of another"
+    }
+  },
+  "sample": "source.unpromote refused: not_promoted"
+}
+```
+
 ### Pushes
 
 `graph:changed` is sent to every connected WebSocket client. A sync that found a change in a remote source is ONE push with `source` and `paths`; `paths` is empty, which means the whole source: ask again. A change to the list of sources adds `sources_changed`, a list of `{kind, name}` with `kind` one of `added`, `removed`, `renamed` (also `old_name`), `promoted` or `unpromoted`. A client that ignores the new key asks again, as it did before. Nothing in a push is a credential, a path or file content.
@@ -1348,6 +1982,8 @@ A download that fails refuses with `auth_required`, `permission_denied`, `remote
 ### What stays out
 
 There is no File Provider extension, FUSE or other mount, `rclone` or Drive-for-desktop dependency or reference: a remote file is on disk only when it was fetched or pinned, and only in Tephra's own cache. `crates/tephrad/tests/fence_headless_no_gui_or_client_deps.rs` fences the dependency tree. Tephra is headless. The client that shows these sources to a person is Atlas, a separate app; this repository has no client code for it.
+
+Three things are not in the first version of the whole-account sources (tephra-3): a link that follows a renamed or transferred repo (a rename shows as the old repo removed and a new one added, and links to the old name are not fixed by themselves), a changes feed for each Shared Drive (there is one feed for the user plus a re-list of the Shared Drives every ten minutes), and adopting a single source into a whole source of a different signed-in account.
 
 ## Running the daemon on macOS
 

@@ -57,7 +57,7 @@ type Hook = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct Removal {
     /// One removal at a time.
-    lock: Mutex<()>,
+    pub(crate) lock: Mutex<()>,
     /// The sources whose removal is under way: their workers hold still.
     pausing: Mutex<HashSet<String>>,
     /// A number per source name that moves when the source is removed. A
@@ -116,13 +116,13 @@ impl RemoteHub {
 
 /// Marks the source as being removed until it is dropped, however the
 /// removal ends.
-struct Paused<'a> {
+pub(crate) struct Paused<'a> {
     hub: &'a RemoteHub,
     name: &'a str,
 }
 
 impl<'a> Paused<'a> {
-    fn new(hub: &'a RemoteHub, name: &'a str) -> Self {
+    pub(crate) fn new(hub: &'a RemoteHub, name: &'a str) -> Self {
         hub.removal
             .pausing
             .lock()
@@ -188,6 +188,54 @@ pub(crate) fn remove_dir_safely(dir: &Path) -> io::Result<()> {
     Err(last.unwrap_or_else(|| io::Error::other("the directory could not be deleted")))
 }
 
+/// Deletes the files Tephra keeps for a removed source: everything in
+/// `dir` except `kept-clones`, the clones the source gave up when a child of
+/// it was folded back (PR-11). Those are the person's: removing the source
+/// never deletes them (E9, F4).
+pub(crate) fn remove_cache_dir(dir: &Path) -> io::Result<()> {
+    let is_real_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir());
+    let kept = dir.join(crate::remote::unpromote::KEPT_CLONES);
+    if !is_real_dir || std::fs::symlink_metadata(&kept).is_err() {
+        return remove_dir_safely(dir);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == crate::remote::unpromote::KEPT_CLONES {
+            continue;
+        }
+        remove_dir_safely(&entry.path())?;
+    }
+    Ok(())
+}
+
+/// How deep [`holds_clone`] looks: `remote/<x>/clone/<owner>/<repo>/.git` is
+/// four folders below `remote/<x>`.
+const CLONE_SEARCH_DEPTH: usize = 6;
+
+/// Whether `dir` holds a `.git` (a clone of the person's) or the
+/// `kept-clones` folder, at any depth within [`CLONE_SEARCH_DEPTH`]. A link
+/// is not followed. When a folder cannot be read the answer is `true`: what
+/// cannot be looked at is not deleted.
+pub(crate) fn holds_clone(dir: &Path) -> bool {
+    fn walk(dir: &Path, depth: usize) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == ".git" || name == crate::remote::unpromote::KEPT_CLONES {
+                return true;
+            }
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if is_dir && depth > 0 && walk(&entry.path(), depth - 1) {
+                return true;
+            }
+        }
+        false
+    }
+    walk(dir, CLONE_SEARCH_DEPTH)
+}
+
 /// What the person is told about a directory that could not be deleted:
 /// the kind of failure, never a path (the message may reach a client).
 fn io_reason(e: &io::Error) -> String {
@@ -241,7 +289,7 @@ impl SourceRegistry {
 
         // 4. Delete: the directory first (so a failure leaves the source
         // whole), then the rows.
-        if let Err(e) = remove_dir_safely(&hub.cache_dir(name)) {
+        if let Err(e) = remove_cache_dir(&hub.cache_dir(name)) {
             tracing::warn!(source = %name, kind = ?e.kind(), "the directory of a source being removed could not be deleted");
             return Err(RegistryError::Remote(
                 crate::remote_github::RemoteAddError::Failed(format!(
@@ -264,7 +312,7 @@ impl SourceRegistry {
 
     /// What the hub holds in memory for a source that is gone, so a source
     /// added again under the name starts with nothing of the old one.
-    fn forget_remote_source_state(&self, hub: &RemoteHub, name: &str) {
+    pub(crate) fn forget_remote_source_state(&self, hub: &RemoteHub, name: &str) {
         *hub.removal
             .generations
             .lock()
@@ -353,6 +401,15 @@ impl SourceRegistry {
                 continue;
             };
             if owned.contains(&name) || !is_plain_dir_name(&name) {
+                continue;
+            }
+            // Only a directory is swept: not the note of an unpromote under
+            // way, and not a place that holds a clone of the person's or the
+            // clones a parent kept (E9, F4).
+            let is_dir =
+                std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.file_type().is_dir());
+            if !is_dir || holds_clone(&entry.path()) {
+                tracing::info!(source = %name, "a directory no source owns was left: it is not a cache or it holds a clone");
                 continue;
             }
             match remove_dir_safely(&entry.path()) {

@@ -14,3 +14,5 @@ mod fake_servers;
 mod github_commit;
 #[path = "integration/github_fake.rs"]
 mod github_fake;
+#[path = "integration/github_tarball.rs"]
+mod github_tarball;

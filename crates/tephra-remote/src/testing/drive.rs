@@ -78,6 +78,9 @@ fn limited(style: &DriveLimit, secs: u64, _now: u64) -> Response {
 
 type DocEdit = Box<dyn FnOnce(&mut FakeDoc) + Send>;
 
+/// The id Drive gives the root of My Drive, which `files/root` resolves to.
+pub const MY_DRIVE_ROOT_ID: &str = "my-drive-root";
+
 #[derive(Clone)]
 struct Entry {
     id: String,
@@ -94,6 +97,8 @@ struct Entry {
     /// Pretend the file has this size whatever its bytes are (a file past
     /// the index cap, without holding 20 MB in memory).
     claimed_size: Option<u64>,
+    /// The account may only view the file (`capabilities.canEdit` false).
+    view_only: bool,
     /// A native Doc's structure (`FakeDrive::add_google_doc`): what the Docs
     /// routes read and write, and what `content` (its Markdown export) is
     /// rendered from.
@@ -121,6 +126,7 @@ impl Entry {
             "createdTime": self.created,
             "trashed": self.trashed,
             "version": self.revision.to_string(),
+            "capabilities": { "canEdit": !self.view_only },
         });
         if let Some(drive) = &self.drive_id {
             v["driveId"] = json!(drive);
@@ -262,12 +268,27 @@ struct ChangeRecord {
     removed: bool,
 }
 
+/// One Shared Drive of the fake (`FakeDrive::add_shared_drive`).
+#[derive(Clone)]
+struct SharedDriveEntry {
+    id: String,
+    name: String,
+    /// RFC 3339.
+    created: String,
+}
+
 struct State_ {
     files: BTreeMap<String, Entry>,
+    /// The Shared Drives the user is a member of, in the order added.
+    shared_drives: Vec<SharedDriveEntry>,
+    /// Ids of the files and folders shared directly with the user, in the
+    /// order they were shared.
+    shared_with_me: Vec<String>,
     changes: Vec<ChangeRecord>,
     seq: u64,
     page_size: Option<usize>,
     user_name: String,
+    permission_id: String,
     /// Change page tokens below this are answered 400 (Drive forgets old
     /// ones).
     reject_tokens_below: u64,
@@ -324,10 +345,13 @@ impl FakeDrive {
     pub async fn start_with_clock(clock: Arc<dyn Clock>) -> FakeDrive {
         let state = Arc::new(Mutex::new(State_ {
             files: BTreeMap::new(),
+            shared_drives: Vec::new(),
+            shared_with_me: Vec::new(),
             changes: Vec::new(),
             seq: 100,
             page_size: None,
             user_name: "Fake User".to_string(),
+            permission_id: "perm-1".to_string(),
             reject_tokens_below: 0,
             fail_changes_page: None,
             created_counter: 0,
@@ -360,6 +384,7 @@ impl FakeDrive {
             .route("/v1/documents/{rest}", get(document).post(batch_update))
             .route("/drive/v3/about", get(about))
             .route("/drive/v3/files", get(list_files))
+            .route("/drive/v3/drives", get(list_shared_drives))
             .route("/drive/v3/files/{id}", get(file))
             .route(
                 "/upload/drive/v3/files/{id}",
@@ -389,6 +414,12 @@ impl FakeDrive {
     /// The display name `GET /about` answers with.
     pub fn set_user_name(&self, name: &str) {
         self.state().user_name = name.to_string();
+    }
+
+    /// The permission id `GET /about` answers with: the signed-in Google
+    /// account, as a whole-Drive source names it (default `perm-1`).
+    pub fn set_permission_id(&self, id: &str) {
+        self.state().permission_id = id.to_string();
     }
 
     /// At most this many items per page, whatever the request asks for
@@ -429,6 +460,10 @@ impl FakeDrive {
         let mut state = self.state();
         state.created_counter += 1;
         let created = created_time(state.created_counter);
+        // A file put in a Shared Drive is in that drive.
+        let drive_id = parent
+            .and_then(|p| state.files.get(p))
+            .and_then(|p| p.drive_id.clone());
         state.files.insert(
             id.to_string(),
             Entry {
@@ -440,8 +475,9 @@ impl FakeDrive {
                 revision: 1,
                 created,
                 trashed: false,
-                drive_id: None,
+                drive_id,
                 claimed_size: None,
+                view_only: false,
                 doc: None,
             },
         );
@@ -561,6 +597,20 @@ impl FakeDrive {
         state.record(id, false);
     }
 
+    /// Hides the parents of a file: Drive tells a person only the parents
+    /// they can see, so a folder somebody shared from their own My Drive
+    /// comes back with none. A change is recorded.
+    pub fn hide_parents(&self, id: &str) {
+        let mut state = self.state();
+        state
+            .files
+            .get_mut(id)
+            .expect("file was added")
+            .parents
+            .clear();
+        state.record(id, false);
+    }
+
     /// Puts a file in the bin: it stays, with `trashed` true, and a change.
     pub fn trash_file(&self, id: &str) {
         let mut state = self.state();
@@ -580,6 +630,149 @@ impl FakeDrive {
     pub fn set_drive_id(&self, id: &str, drive_id: &str) {
         let mut state = self.state();
         state.files.get_mut(id).expect("file was added").drive_id = Some(drive_id.to_string());
+    }
+
+    /// Adds a Shared Drive the user is a member of, and its root folder: the
+    /// folder has the drive's id and no parent. A file or folder put in the
+    /// drive (`add_folder(id, name, Some(drive_id))`, or in any folder of it)
+    /// is in that drive: it has the drive's `driveId`. Later drives get later
+    /// created times unless a test sets one
+    /// ([`FakeDrive::set_shared_drive_created`]).
+    pub fn add_shared_drive(&self, id: &str, name: &str) {
+        let mut state = self.state();
+        state.created_counter += 1;
+        let created = created_time(state.created_counter);
+        state.shared_drives.push(SharedDriveEntry {
+            id: id.to_string(),
+            name: name.to_string(),
+            created: created.clone(),
+        });
+        state.files.insert(
+            id.to_string(),
+            Entry {
+                id: id.to_string(),
+                name: name.to_string(),
+                mime: FOLDER_MIME.to_string(),
+                parents: Vec::new(),
+                content: Vec::new(),
+                revision: 1,
+                created,
+                trashed: false,
+                drive_id: Some(id.to_string()),
+                claimed_size: None,
+                view_only: false,
+                doc: None,
+            },
+        );
+    }
+
+    /// A Shared Drive the user has just become a member of: its created
+    /// time is the fake's CLOCK now, not the next counter value, so a test
+    /// on a fake clock puts it before or after a re-list by moving the clock.
+    pub fn add_shared_drive_now(&self, id: &str, name: &str) {
+        self.add_shared_drive(id, name);
+        let now = self
+            .common
+            .clock
+            .now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.set_shared_drive_created(id, &rfc3339(now));
+        let mut state = self.state();
+        state.files.get_mut(id).expect("just added").created = rfc3339(now);
+    }
+
+    /// The user leaves a Shared Drive (or loses it): the drive and every
+    /// file in it are gone for them, and the feed says each was removed, as
+    /// Drive does when access is lost.
+    pub fn remove_shared_drive(&self, id: &str) {
+        let mut state = self.state();
+        state.shared_drives.retain(|d| d.id != id);
+        let gone: Vec<String> = state
+            .files
+            .values()
+            .filter(|e| e.drive_id.as_deref() == Some(id))
+            .map(|e| e.id.clone())
+            .collect();
+        for file in gone {
+            state.files.remove(&file);
+            state.shared_with_me.retain(|f| *f != file);
+            state.record(&file, true);
+        }
+    }
+
+    /// The share of a file or folder is revoked: it leaves the "shared with
+    /// me" list, it and everything below it are gone for the user, and the
+    /// feed says each was removed (a lost right of access is a `removed`
+    /// change).
+    pub fn revoke_share(&self, id: &str) {
+        let mut state = self.state();
+        state.shared_with_me.retain(|f| f != id);
+        let mut gone = vec![id.to_string()];
+        let mut at = 0;
+        while at < gone.len() {
+            let parent = gone[at].clone();
+            let below: Vec<String> = state
+                .files
+                .values()
+                .filter(|e| e.parents.contains(&parent) && !gone.contains(&e.id))
+                .map(|e| e.id.clone())
+                .collect();
+            gone.extend(below);
+            at += 1;
+        }
+        for file in gone {
+            if state.files.remove(&file).is_some() {
+                state.record(&file, true);
+            }
+        }
+    }
+
+    /// A file with several parents from the start: it lists under each, the
+    /// first parent is its own.
+    pub fn add_file_with_parents(
+        &self,
+        id: &str,
+        name: &str,
+        mime: &str,
+        parents: &[&str],
+        bytes: &[u8],
+    ) {
+        let first = parents.first().copied();
+        self.add_file(id, name, mime, first, bytes);
+        for parent in parents.iter().skip(1) {
+            self.add_parent(id, parent);
+        }
+    }
+
+    /// The account may only view the file: `capabilities.canEdit` is false
+    /// on every read of it, and an upload to it is refused with a 403.
+    pub fn set_view_only(&self, id: &str, view_only: bool) {
+        let mut state = self.state();
+        state.files.get_mut(id).expect("file was added").view_only = view_only;
+        state.record(id, false);
+    }
+
+    /// Sets the created time (RFC 3339) of a Shared Drive, to order drives
+    /// that share a name.
+    pub fn set_shared_drive_created(&self, id: &str, created: &str) {
+        let mut state = self.state();
+        let drive = state
+            .shared_drives
+            .iter_mut()
+            .find(|d| d.id == id)
+            .expect("shared drive was added");
+        drive.created = created.to_string();
+    }
+
+    /// Somebody shares the file or folder with the user directly: it is in
+    /// the "shared with me" list from now on.
+    pub fn share_with_me(&self, id: &str) {
+        let mut state = self.state();
+        assert!(state.files.contains_key(id), "file was added");
+        if !state.shared_with_me.iter().any(|f| f == id) {
+            state.shared_with_me.push(id.to_string());
+        }
     }
 
     /// Sets the created time (RFC 3339) of a file, to order duplicates.
@@ -722,6 +915,28 @@ impl FakeDrive {
 }
 
 /// A created time that rises with `n` (a fixed day, `n` seconds in).
+/// `secs` since the epoch as RFC 3339 (UTC), as Drive writes `createdTime`.
+fn rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rest = secs % 86_400;
+    // Civil date from a day count (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z",
+        rest / 3600,
+        (rest / 60) % 60,
+        rest % 60
+    )
+}
+
 fn created_time(n: u64) -> String {
     format!(
         "2026-01-01T{:02}:{:02}:{:02}.000Z",
@@ -740,9 +955,12 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State_> {
 }
 
 async fn about(State(shared): State<Shared>, headers: HeaderMap) -> Response {
-    let name = lock(&shared).user_name.clone();
+    let (name, permission_id) = {
+        let state = lock(&shared);
+        (state.user_name.clone(), state.permission_id.clone())
+    };
     let body = json!({
-        "user": { "displayName": name, "emailAddress": "fake@example.test", "permissionId": "perm-1" }
+        "user": { "displayName": name, "emailAddress": "fake@example.test", "permissionId": permission_id }
     });
     etagged(&headers, "application/json", body.to_string().into_bytes())
 }
@@ -754,21 +972,19 @@ fn parent_from_query(q: &str) -> Option<String> {
     Some(q[start..end].to_string())
 }
 
-async fn list_files(
-    State(shared): State<Shared>,
-    Query(query): Query<BTreeMap<String, String>>,
-    headers: HeaderMap,
-) -> Response {
-    shared.1.pass_listing().await;
-    let Some(parent) = query.get("q").and_then(|q| parent_from_query(q)) else {
-        return google_error(400, "invalidQuery", "Invalid Value");
-    };
-    let state = lock(&shared);
-    let children: Vec<&Entry> = state
-        .files
-        .values()
-        .filter(|e| e.parents.contains(&parent) && !e.trashed)
-        .collect();
+/// Whether the request says it wants items of Shared Drives too, as Drive
+/// requires before it shows one (`supportsAllDrives=true`).
+fn supports_all_drives(query: &BTreeMap<String, String>) -> bool {
+    query.get("supportsAllDrives").map(String::as_str) == Some("true")
+}
+
+/// One page of `entries` as `files.list` answers it: `pageSize` and the
+/// fake's own page size, and a `page-N` token.
+fn files_page(
+    state: &State_,
+    query: &BTreeMap<String, String>,
+    entries: &[&Entry],
+) -> Result<Value, Box<Response>> {
     let requested = query
         .get("pageSize")
         .and_then(|p| p.parse::<usize>().ok())
@@ -784,17 +1000,111 @@ async fn list_files(
             .and_then(|n| n.parse::<usize>().ok())
         {
             Some(n) => n,
-            None => return google_error(400, "invalid", "Invalid Value"),
+            None => return Err(Box::new(google_error(400, "invalid", "Invalid Value"))),
         },
     };
-    let page: Vec<Value> = children
+    let page: Vec<Value> = entries
         .iter()
         .skip(offset)
         .take(size)
         .map(|e| e.metadata())
         .collect();
     let mut body = json!({ "files": page });
-    if offset + size < children.len() {
+    if offset + size < entries.len() {
+        body["nextPageToken"] = json!(format!("page-{}", offset + size));
+    }
+    Ok(body)
+}
+
+async fn list_files(
+    State(shared): State<Shared>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    shared.1.pass_listing().await;
+    let q = query.get("q").map(String::as_str).unwrap_or_default();
+    let state = lock(&shared);
+    let all_drives = supports_all_drives(&query);
+    let entries: Vec<&Entry> = if q.contains("sharedWithMe = true") {
+        // What was shared with the user directly, not in the trash.
+        state
+            .shared_with_me
+            .iter()
+            .filter_map(|id| state.files.get(id))
+            .filter(|e| !e.trashed && (all_drives || e.drive_id.is_none()))
+            .collect()
+    } else {
+        let Some(parent) = parent_from_query(q) else {
+            return google_error(400, "invalidQuery", "Invalid Value");
+        };
+        // `corpora=drive` names the drive the listing is limited to.
+        let corpus_drive = match (
+            query.get("corpora").map(String::as_str),
+            query.get("driveId"),
+        ) {
+            (Some("drive"), Some(id)) => Some(id.clone()),
+            (Some("drive"), None) => {
+                return google_error(400, "invalid", "driveId must be given with corpora=drive")
+            }
+            _ => None,
+        };
+        state
+            .files
+            .values()
+            .filter(|e| e.parents.contains(&parent) && !e.trashed)
+            // A file of a Shared Drive is not shown unless the request says
+            // it supports them.
+            .filter(|e| all_drives || e.drive_id.is_none())
+            .filter(|e| {
+                corpus_drive
+                    .as_ref()
+                    .is_none_or(|d| e.drive_id.as_ref() == Some(d))
+            })
+            .collect()
+    };
+    match files_page(&state, &query, &entries) {
+        Ok(body) => etagged(&headers, "application/json", body.to_string().into_bytes()),
+        Err(refusal) => *refusal,
+    }
+}
+
+/// `GET /drive/v3/drives`: the Shared Drives the user is a member of (id,
+/// name, created time), paged like the file lists.
+async fn list_shared_drives(
+    State(shared): State<Shared>,
+    Query(query): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    shared.1.pass_listing().await;
+    let state = lock(&shared);
+    let requested = query
+        .get("pageSize")
+        .and_then(|p| p.parse::<usize>().ok())
+        .unwrap_or(10)
+        .min(100);
+    let size = state
+        .page_size
+        .map_or(requested, |p| p.min(requested))
+        .max(1);
+    let offset = match query.get("pageToken") {
+        None => 0,
+        Some(t) => match t
+            .strip_prefix("page-")
+            .and_then(|n| n.parse::<usize>().ok())
+        {
+            Some(n) => n,
+            None => return google_error(400, "invalid", "Invalid Value"),
+        },
+    };
+    let page: Vec<Value> = state
+        .shared_drives
+        .iter()
+        .skip(offset)
+        .take(size)
+        .map(|d| json!({ "id": d.id, "name": d.name, "createdTime": d.created }))
+        .collect();
+    let mut body = json!({ "drives": page });
+    if offset + size < state.shared_drives.len() {
         body["nextPageToken"] = json!(format!("page-{}", offset + size));
     }
     etagged(&headers, "application/json", body.to_string().into_bytes())
@@ -812,8 +1122,27 @@ async fn file(
             return failed;
         }
     }
+    // The root of My Drive, by its alias and by its own id: a folder with no
+    // parents and no `driveId`, like a folder shared from somebody's My Drive.
+    if (id == "root" || id == MY_DRIVE_ROOT_ID)
+        && query.get("alt").map(String::as_str) != Some("media")
+    {
+        let root = json!({
+            "id": MY_DRIVE_ROOT_ID,
+            "name": "My Drive",
+            "mimeType": FOLDER_MIME,
+            "createdTime": "2020-01-01T00:00:00.000Z",
+            "trashed": false,
+            "version": "1",
+        });
+        return etagged(&headers, "application/json", root.to_string().into_bytes());
+    }
     let state = lock(&shared);
-    let Some(e) = state.files.get(&id) else {
+    let Some(e) = state
+        .files
+        .get(&id)
+        .filter(|e| e.drive_id.is_none() || supports_all_drives(&query))
+    else {
         return not_found();
     };
     if query.get("alt").map(String::as_str) == Some("media") {
@@ -902,6 +1231,13 @@ async fn upload(
         let Some(e) = state.files.get_mut(&id) else {
             return not_found();
         };
+        if e.view_only {
+            return google_error(
+                403,
+                "insufficientFilePermissions",
+                "The user does not have sufficient permissions for this file.",
+            );
+        }
         if e.native() || e.mime == FOLDER_MIME {
             return google_error(
                 403,
@@ -959,7 +1295,12 @@ async fn export(
         return failed;
     }
     let state = lock(&shared);
-    let Some(e) = state.files.get(&id) else {
+    // A file of a Shared Drive is not found without `supportsAllDrives`.
+    let Some(e) = state
+        .files
+        .get(&id)
+        .filter(|e| e.drive_id.is_none() || supports_all_drives(&query))
+    else {
         return not_found();
     };
     if !e.native() || e.mime == FOLDER_MIME {
@@ -1008,7 +1349,22 @@ async fn list_changes(
         .page_size
         .map_or(requested, |p| p.min(requested))
         .max(1);
-    let pending: Vec<&ChangeRecord> = state.changes.iter().filter(|c| c.seq > since).collect();
+    // The feed shows a change to a file of a Shared Drive only to a request
+    // that asks for them (`supportsAllDrives` and `includeItemsFromAllDrives`).
+    let all_drives = supports_all_drives(&query)
+        && query.get("includeItemsFromAllDrives").map(String::as_str) == Some("true");
+    let pending: Vec<&ChangeRecord> = state
+        .changes
+        .iter()
+        .filter(|c| c.seq > since)
+        .filter(|c| {
+            all_drives
+                || state
+                    .files
+                    .get(&c.file_id)
+                    .is_none_or(|e| e.drive_id.is_none())
+        })
+        .collect();
     let page: Vec<&&ChangeRecord> = pending.iter().take(size).collect();
     let changes: Vec<Value> = page
         .iter()

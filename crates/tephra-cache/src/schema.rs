@@ -4,8 +4,11 @@
 //! - Bootstrap tables (`sources`, `schema_version`, `scan_state`,
 //!   `deleting_sources`), the durable history tables (`fix_log`, `pending_fixes`,
 //!   `promoted_roots`) and the durable remote tables (`remote_sources`,
-//!   `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`)
-//!   are created once with `CREATE TABLE IF NOT EXISTS` and are never
+//!   `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`,
+//!   the bookkeeping tables beside them and the whole-account tables
+//!   `remote_source_options`, `remote_account_repos` and
+//!   `remote_promoted_roots`) are created once with
+//!   `CREATE TABLE IF NOT EXISTS` and are never
 //!   dropped, not even by a schema-version rebuild. The history and
 //!   remote tables are not derived from the files, so a rebuild must
 //!   not lose them; they name sources and paths as text and hold no
@@ -383,6 +386,67 @@ const CREATE_REMOTE_CLONE_FIXES: &str = "\
         behind_fix INTEGER NOT NULL DEFAULT 0 \
     )";
 
+/// What a whole-account GitHub source or a whole-Drive source was added
+/// with (a later PR of the whole-account ticket writes it): one row per
+/// source. `account` is the signed-in GitHub login or Google user id as
+/// plain text, which says whether two sources are for the same account
+/// (NULL for a single-repo or single-folder source, which stores none).
+/// The four `include_*` switches are 0/1 and default to 1 (everything
+/// the account can see); `subpath` is the folder inside a repo a
+/// subfolder-scoped source is limited to (NULL when it is not).
+/// Durable and foreign-key free, like the other remote tables, and
+/// created `IF NOT EXISTS` so a cache written before it existed gets it on
+/// its next open with no schema-version bump and no `ALTER TABLE`.
+const CREATE_REMOTE_SOURCE_OPTIONS: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_source_options ( \
+        source TEXT PRIMARY KEY, \
+        account TEXT, \
+        include_orgs INTEGER NOT NULL DEFAULT 1 CHECK (include_orgs IN (0, 1)), \
+        include_forks INTEGER NOT NULL DEFAULT 1 CHECK (include_forks IN (0, 1)), \
+        include_shared_drives INTEGER NOT NULL DEFAULT 1 CHECK (include_shared_drives IN (0, 1)), \
+        include_shared_with_me INTEGER NOT NULL DEFAULT 1 CHECK (include_shared_with_me IN (0, 1)), \
+        subpath TEXT \
+    )";
+
+/// The repos a whole-account GitHub source listed, as the last listing
+/// saw them: one row per `(source, owner, repo)`, which the poller
+/// compares the next listing against. `pushed_at` is GitHub's own
+/// timestamp text. `can_push`, `archived` and `fork` are 0/1. There is
+/// deliberately no repo id and no previous-name column: a rename or a
+/// transfer shows as one repo removed and another added. Durable and
+/// foreign-key free, like [`CREATE_REMOTE_SOURCE_OPTIONS`].
+const CREATE_REMOTE_ACCOUNT_REPOS: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_account_repos ( \
+        source TEXT NOT NULL, \
+        owner TEXT NOT NULL, \
+        repo TEXT NOT NULL, \
+        default_branch TEXT, \
+        head_sha TEXT, \
+        pushed_at TEXT, \
+        can_push INTEGER NOT NULL DEFAULT 0 CHECK (can_push IN (0, 1)), \
+        archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)), \
+        fork INTEGER NOT NULL DEFAULT 0 CHECK (fork IN (0, 1)), \
+        PRIMARY KEY (source, owner, repo) \
+    )";
+
+/// The repos and folders of a whole-account source that were promoted
+/// into a source of their own: one row per promoted `source`, naming its
+/// `parent_source` and the `prefix` it had inside the parent (a GitHub
+/// `owner/repo[/subpath]` or a Drive path). `drive_folder_id` is the Drive
+/// folder's id (NULL on GitHub), which is what keeps the folder excluded
+/// from the parent when it is renamed or moved. Not the local
+/// [`CREATE_PROMOTED_ROOTS`] table, whose rows are keyed by parent and
+/// path. No account column: a promoted child is always of its parent's
+/// account. Durable and foreign-key free, like
+/// [`CREATE_REMOTE_SOURCE_OPTIONS`].
+const CREATE_REMOTE_PROMOTED_ROOTS: &str = "\
+    CREATE TABLE IF NOT EXISTS remote_promoted_roots ( \
+        source TEXT PRIMARY KEY, \
+        parent_source TEXT NOT NULL, \
+        prefix TEXT NOT NULL, \
+        drive_folder_id TEXT \
+    )";
+
 /// One row per link occurrence. `line` is the link's 1-based line in
 /// its file (what a backlink reports); NULL for a link in a document
 /// and for a row carried over from a cache that had no such column.
@@ -571,8 +635,10 @@ pub(crate) fn create_core_indexes(conn: &Connection) -> Result<(), CacheError> {
 /// the durable history tables (`fix_log`, `pending_fixes`, `pending_writes`,
 /// `held_renames`, `promoted_roots`) and the durable remote tables
 /// (`remote_sources`, `remote_items`, `upload_queue`, `remote_pins`,
-/// `remote_cursors`) if absent. Idempotent and safe to call on every
-/// open: never drops or truncates any of them, so none of them is
+/// `remote_cursors`, the bookkeeping tables beside them and the three
+/// whole-account tables `remote_source_options`, `remote_account_repos`
+/// and `remote_promoted_roots`) if absent. Idempotent and safe to call on
+/// every open: never drops or truncates any of them, so none of them is
 /// touched by a rebuild, and a cache written before the remote tables
 /// existed gets them on its next open with no schema-version bump.
 pub(crate) fn create_bootstrap_tables(conn: &Connection) -> Result<(), CacheError> {
@@ -594,6 +660,9 @@ pub(crate) fn create_bootstrap_tables(conn: &Connection) -> Result<(), CacheErro
     conn.execute(CREATE_REMOTE_COPY_REVISIONS, [])?;
     conn.execute(CREATE_REMOTE_CLONE_STATE, [])?;
     conn.execute(CREATE_REMOTE_CLONE_FIXES, [])?;
+    conn.execute(CREATE_REMOTE_SOURCE_OPTIONS, [])?;
+    conn.execute(CREATE_REMOTE_ACCOUNT_REPOS, [])?;
+    conn.execute(CREATE_REMOTE_PROMOTED_ROOTS, [])?;
     Ok(())
 }
 
@@ -629,7 +698,7 @@ fn core_table_ddls_if_not_exists() -> [String; 8] {
 /// `DROP TABLE` in SQLite does not itself enforce foreign keys).
 /// Never touches `sources`, `schema_version`, `scan_state`,
 /// `deleting_sources`, `fix_log`,
-/// `pending_fixes`, `promoted_roots` or any of the five remote tables.
+/// `pending_fixes`, `promoted_roots` or any of the remote tables.
 pub(crate) fn drop_core_tables(conn: &Connection) -> Result<(), CacheError> {
     conn.execute("DROP TABLE IF EXISTS block_fts", [])?;
     conn.execute("DROP TABLE IF EXISTS block_names", [])?;

@@ -1411,6 +1411,11 @@ pub struct SourceRegistry {
     /// fix engine, set once by the daemon. While unset, watchers index
     /// a rename as a delete and a create, as before.
     rename_fixer: Arc<RwLock<Option<Arc<dyn RenameFixer>>>>,
+    /// The engine a covered add (PR-12) promotes through: `source add` of a
+    /// repo or folder a whole-account source covers does what `source
+    /// promote` does. Set once by [`crate::rpc::backend::FixService::new`];
+    /// while unset, such an add is refused rather than stored twice.
+    fix_engine: std::sync::OnceLock<std::sync::Weak<crate::fixes::FixEngine>>,
     /// The pending-delete pool every source's watcher feeds: what
     /// vanished and appeared and is not paired yet, across ALL sources
     /// (G6), and where each source is. The hold a rename the OS did not
@@ -1419,7 +1424,7 @@ pub struct SourceRegistry {
     renames: Arc<RenamePool>,
     /// Held for the whole of a `source.promote`: two promotes, however
     /// they overlap, run one after the other.
-    promote_lock: Mutex<()>,
+    pub(crate) promote_lock: Mutex<()>,
     /// The one task that wakes the pool's detector when a hold ends
     /// ([`rename_detect::run_holds`]).
     _hold_task: AbortOnDrop,
@@ -1469,6 +1474,10 @@ pub struct UnpromoteOutcome {
     pub deferred: i64,
     /// The fix-log status: `applied`, `partial` or `needs_manual_fix`.
     pub status: String,
+    /// What the unpromote of a repo or a Drive folder adds (PR-11): the
+    /// kept clone, the notices, the links not rewritten. `None` for a local
+    /// source.
+    pub remote: Option<crate::remote::unpromote::RemoteUnpromoteExtra>,
 }
 
 /// What a `source.rename` did.
@@ -1667,6 +1676,7 @@ impl SourceRegistry {
             purge_limits,
             write_pause: Mutex::new(WritePause::default()),
             rename_fixer,
+            fix_engine: std::sync::OnceLock::new(),
             renames,
             promote_lock: Mutex::new(()),
             _hold_task: AbortOnDrop(hold_task),
@@ -2125,6 +2135,17 @@ impl SourceRegistry {
         // E9: a source still being indexed is refused before anything else
         // about it is looked at.
         self.refuse_if_indexing(name, "be unpromoted")?;
+        // A repo or a Drive folder promoted out of a whole-account source
+        // (PR-11) folds back through its own path: the clone is kept.
+        if let Some(hub) = self.remote.get().cloned() {
+            let is_remote = {
+                let cache = self.cache.lock().unwrap();
+                cache.get_source(name)?.is_some() && cache.remote_source(name)?.is_some()
+            };
+            if is_remote {
+                return self.unpromote_remote(&hub, name, engine);
+            }
+        }
         let (parent, folder) = {
             let cache = self.cache.lock().unwrap();
             if cache.get_source(name)?.is_none() {
@@ -2169,6 +2190,7 @@ impl SourceRegistry {
             files_changed: done.entry.files_changed,
             deferred: 0,
             status: done.entry.status.clone(),
+            remote: None,
         };
         outcome.deferred = done
             .announcement
@@ -2553,6 +2575,19 @@ impl SourceRegistry {
     /// on, in every running source and every one started later (G1).
     pub fn set_rename_fixer(&self, fixer: Arc<dyn RenameFixer>) {
         *self.rename_fixer.write().unwrap_or_else(|p| p.into_inner()) = Some(fixer);
+    }
+
+    /// Gives the registry the engine a covered add promotes through (PR-12).
+    /// Set once; a second call is ignored.
+    pub fn set_fix_engine(&self, engine: Arc<crate::fixes::FixEngine>) {
+        // Weak: the engine reaches the registry, and a strong hold here
+        // would keep a stopped daemon's registry (and its pollers) alive.
+        let _ = self.fix_engine.set(Arc::downgrade(&engine));
+    }
+
+    /// The engine a covered add promotes through, once one is set.
+    pub(crate) fn fix_engine(&self) -> Option<Arc<crate::fixes::FixEngine>> {
+        self.fix_engine.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// The fixer the rename detections go to, once one is set.
@@ -3904,6 +3939,28 @@ impl SourceRegistry {
         abs_path: &Path,
     ) -> Result<Vec<PathBuf>, RegistryError> {
         self.reindex_paths(source, &[abs_path.to_path_buf()])
+    }
+
+    /// Indexes again the files a promote or an unpromote of a remote source
+    /// rewrote on disk: the notes of local sources that linked into the
+    /// folder. The watcher drops the event of a write the fix engine made
+    /// (it is Tephra's own), so without this their rows keep the old link
+    /// spelling and the next fix does not find them. A file of a remote
+    /// source is never written here (its links go out as a commit or an
+    /// upload), so one is left to its poller.
+    pub(crate) fn reindex_written_files(&self, written: &[crate::fixes::WrittenFile], what: &str) {
+        for file in written {
+            let remote = {
+                let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                cache.remote_source(&file.source).ok().flatten().is_some()
+            };
+            if remote {
+                continue;
+            }
+            if let Err(e) = self.reindex_with_retries(&file.source, &file.path) {
+                tracing::warn!(source = %file.source, path = %file.path.display(), error = %e, "could not index a file the {what} rewrote");
+            }
+        }
     }
 
     /// [`SourceRegistry::reindex_quietly`], tried again a few times when

@@ -178,6 +178,12 @@ impl CloneCtx {
         else {
             return Ok(Outcome::NoClone);
         };
+        // A folder of a repo has no clone slot (E8, PR-10): no git program
+        // is run for it, whatever is in its directory, and no state or
+        // status of it is touched.
+        if source.subpath.is_some() {
+            return Ok(Outcome::NoClone);
+        }
         let Some(branch) = source.branch.clone().filter(|b| safe_branch(b)) else {
             return Ok(Outcome::NoClone);
         };
@@ -419,6 +425,15 @@ pub(crate) fn ensure_watch(ctx: &CloneCtx, runtime: &tokio::runtime::Handle) {
     let hub = &ctx.hub;
     let root = hub.cache_dir(&ctx.name).join("clone");
     if !is_git_clone(&root) {
+        return;
+    }
+    // A folder of a repo has no clone slot (E8): nothing in its directory
+    // is watched as a clone.
+    let is_folder = Cache::open(&ctx.cache_path)
+        .ok()
+        .and_then(|cache| cache.remote_source(&ctx.name).ok().flatten())
+        .is_some_and(|source| source.subpath.is_some());
+    if is_folder {
         return;
     }
     let mut watchers = hub.clone_watchers.lock().unwrap_or_else(|p| p.into_inner());

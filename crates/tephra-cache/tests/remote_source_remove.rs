@@ -7,7 +7,10 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use tephra_cache::{Cache, CloneState, UnsentWork, REMOTE_SOURCE_TABLES, REMOTE_TABLES};
+use tephra_cache::{
+    AccountRepoRow, Cache, CloneState, NewRemoteItem, NewRemoteSource, RemoteSourceOptions,
+    UnsentWork, REMOTE_SOURCE_TABLES, REMOTE_TABLES,
+};
 
 /// Tables that have a `source` column and are not the remote's: the link
 /// fixes (`pending_fixes`, `promoted_roots`) are the vault's history and
@@ -30,7 +33,10 @@ fn seed_remote(cache: &Cache, name: &str, kind: &str) {
              INSERT INTO remote_copy_stamps (source, path, hash) VALUES ('{name}', 'a.md', 'h');
              INSERT INTO remote_copy_revisions (source, path, revision) VALUES ('{name}', 'a.md', 'rev-1');
              INSERT INTO remote_clone_state (source, tip, behind, not_pushed) VALUES ('{name}', 't', 1, 2);
-             INSERT INTO remote_clone_fixes (source, behind_fix) VALUES ('{name}', 1);"
+             INSERT INTO remote_clone_fixes (source, behind_fix) VALUES ('{name}', 1);
+             INSERT INTO remote_source_options (source, account, include_orgs) VALUES ('{name}', 'a-login', 0);
+             INSERT INTO remote_account_repos (source, owner, repo, default_branch, can_push) VALUES ('{name}', 'a-login', 'atlas', 'main', 1);
+             INSERT INTO remote_promoted_roots (source, parent_source, prefix, drive_folder_id) VALUES ('{name}', 'parent-of-{name}', 'a-login/atlas', NULL);"
         ))
         .expect("seed a remote source");
 }
@@ -93,6 +99,14 @@ fn the_list_of_tables_is_every_remote_table_the_schema_has() {
     );
     for table in REMOTE_TABLES {
         assert!(listed.contains(table), "{table} is one of the PR-1 tables");
+    }
+    assert_eq!(REMOTE_SOURCE_TABLES.len(), 12);
+    for table in [
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_promoted_roots",
+    ] {
+        assert!(listed.contains(table), "{table} is a whole-account table");
     }
     for (table, column) in REMOTE_SOURCE_TABLES {
         let found: i64 = cache
@@ -183,42 +197,89 @@ fn delete_remote_source_is_idempotent_and_removes_rows_a_crash_left_without_a_so
 }
 
 #[test]
-fn delete_remote_source_is_all_or_nothing() {
+fn delete_remote_source_drops_the_promoted_root_rows_of_its_children_and_no_other() {
     let dir = tempfile::tempdir().unwrap();
     let cache = common::open_temp_cache(&dir);
-    seed_remote(&cache, "g", "drive");
-    // A table the delete reaches last cannot be written: nothing before it
-    // stays deleted.
+    seed_remote(&cache, "parent", "github");
+    seed_remote(&cache, "child", "github");
+    seed_remote(&cache, "other-child", "github");
+    seed_remote(&cache, "stranger", "github");
     cache
         .connection()
         .execute_batch(
-            "CREATE TRIGGER refuse_clone_fixes_delete BEFORE DELETE ON remote_clone_fixes \
-             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            "UPDATE remote_promoted_roots SET parent_source = 'parent' WHERE source IN ('child', 'other-child');",
         )
         .unwrap();
-    assert!(cache.delete_remote_source("g").is_err());
-    for (table, column) in REMOTE_SOURCE_TABLES {
-        assert!(
-            count(&cache, table, column, "g") > 0,
-            "{table} keeps its rows"
-        );
-    }
-    assert!(
-        cache.get_source("g").unwrap().is_some(),
-        "the source row stays"
-    );
 
-    cache
-        .connection()
-        .execute("DROP TRIGGER refuse_clone_fixes_delete", [])
-        .unwrap();
-    cache.delete_remote_source("g").unwrap();
-    for (table, column) in REMOTE_SOURCE_TABLES {
-        assert_eq!(
-            count(&cache, table, column, "g"),
-            0,
-            "{table} after the retry"
+    cache.delete_remote_source("parent").unwrap();
+
+    // The children are top-level sources now: no row names the parent, so a
+    // source added under its name later is not taken for it.
+    assert_eq!(
+        count(&cache, "remote_promoted_roots", "parent_source", "parent"),
+        0
+    );
+    for kept in ["child", "other-child"] {
+        assert_eq!(count(&cache, "remote_promoted_roots", "source", kept), 0);
+        // ...and nothing else of theirs went.
+        assert_eq!(count(&cache, "remote_items", "source", kept), 2, "{kept}");
+        assert_eq!(count(&cache, "remote_sources", "name", kept), 1, "{kept}");
+    }
+    assert_eq!(
+        count(&cache, "remote_promoted_roots", "source", "stranger"),
+        1,
+        "a root of another parent stays"
+    );
+}
+
+#[test]
+fn delete_remote_source_is_all_or_nothing() {
+    // Whichever table the delete cannot write (the one it reaches last, one
+    // in the middle, or any of the three whole-account tables), nothing
+    // before it stays deleted.
+    for refused in [
+        "remote_clone_fixes",
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_promoted_roots",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = common::open_temp_cache(&dir);
+        seed_remote(&cache, "g", "drive");
+        cache
+            .connection()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_delete BEFORE DELETE ON {refused} \
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+            ))
+            .unwrap();
+        assert!(
+            cache.delete_remote_source("g").is_err(),
+            "{refused} refuses the delete"
         );
+        for (table, column) in REMOTE_SOURCE_TABLES {
+            assert!(
+                count(&cache, table, column, "g") > 0,
+                "{table} keeps its rows when {refused} refuses"
+            );
+        }
+        assert!(
+            cache.get_source("g").unwrap().is_some(),
+            "the source row stays"
+        );
+
+        cache
+            .connection()
+            .execute("DROP TRIGGER refuse_delete", [])
+            .unwrap();
+        cache.delete_remote_source("g").unwrap();
+        for (table, column) in REMOTE_SOURCE_TABLES {
+            assert_eq!(
+                count(&cache, table, column, "g"),
+                0,
+                "{table} after the retry"
+            );
+        }
     }
 }
 
@@ -384,4 +445,242 @@ fn a_name_that_is_no_remote_source_has_nothing_unsent() {
         tephra_cache::SourceStatus::Active,
     );
     assert!(unsent(&cache, "local").is_empty());
+}
+
+// ---- a whole-account GitHub source, added by the real call --------------------
+
+fn repo_row(owner: &str, repo: &str, head: Option<&str>) -> AccountRepoRow {
+    AccountRepoRow {
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        default_branch: Some("main".to_string()),
+        head_sha: head.map(str::to_string),
+        pushed_at: Some("2026-01-01T00:00:00Z".to_string()),
+        can_push: true,
+        archived: false,
+        fork: false,
+    }
+}
+
+fn try_add_whole(
+    cache: &Cache,
+    name: &str,
+    login: &str,
+    repos: &[AccountRepoRow],
+) -> Result<i64, tephra_cache::CacheError> {
+    let items: Vec<NewRemoteItem<'_>> = vec![NewRemoteItem {
+        path: "dan/atlas/README.md",
+        kind: "prose",
+        sha: "abc",
+        size: Some(8),
+        file_id: None,
+        revision: None,
+    }];
+    let options = RemoteSourceOptions {
+        account: Some(login.to_string()),
+        include_orgs: false,
+        include_forks: true,
+        include_shared_drives: true,
+        include_shared_with_me: true,
+        subpath: None,
+    };
+    cache.add_whole_github_source(
+        &NewRemoteSource {
+            name,
+            kind: "github",
+            target: "@account",
+            branch: None,
+            cursor: "",
+            now: 1,
+        },
+        &options,
+        &items,
+        repos,
+        1 << 20,
+    )
+}
+
+fn add_whole(cache: &Cache, name: &str, login: &str, repos: &[AccountRepoRow]) {
+    try_add_whole(cache, name, login, repos).expect("add a whole-account source");
+}
+
+#[test]
+fn removing_a_whole_account_source_clears_its_options_and_repo_rows_and_no_other_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    add_whole(
+        &cache,
+        "gh",
+        "dan",
+        &[
+            repo_row("dan", "atlas", Some("s1")),
+            repo_row("dan", "empty", None),
+            repo_row("org", "tool", Some("s2")),
+        ],
+    );
+    add_whole(
+        &cache,
+        "other",
+        "someone",
+        &[repo_row("someone", "x", Some("s3"))],
+    );
+    assert_eq!(count(&cache, "remote_source_options", "source", "gh"), 1);
+    assert_eq!(count(&cache, "remote_account_repos", "source", "gh"), 3);
+
+    cache.delete_remote_source("gh").unwrap();
+
+    for table in [
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_items",
+        "remote_cursors",
+    ] {
+        assert_eq!(count(&cache, table, "source", "gh"), 0, "{table}");
+    }
+    assert_eq!(count(&cache, "remote_sources", "name", "gh"), 0);
+    assert_eq!(count(&cache, "remote_source_options", "source", "other"), 1);
+    assert_eq!(count(&cache, "remote_account_repos", "source", "other"), 1);
+    assert_eq!(cache.remote_account_repo_count("gh").unwrap(), 0);
+    assert!(cache.remote_source_options("gh").unwrap().is_none());
+}
+
+#[test]
+fn a_whole_account_source_that_fails_part_way_leaves_no_row_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    // The same repo twice breaks the primary key after the source, its
+    // options and its items were written.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        add_whole(
+            &cache,
+            "gh",
+            "dan",
+            &[
+                repo_row("dan", "atlas", Some("s1")),
+                repo_row("dan", "atlas", Some("s1")),
+            ],
+        )
+    }));
+    assert!(result.is_err(), "the duplicate repo row is refused");
+    for table in [
+        "remote_sources",
+        "remote_source_options",
+        "remote_account_repos",
+        "remote_items",
+        "remote_cursors",
+    ] {
+        let column = if table == "remote_sources" {
+            "name"
+        } else {
+            "source"
+        };
+        assert_eq!(count(&cache, table, column, "gh"), 0, "{table}");
+    }
+    assert!(cache.get_source("gh").unwrap().is_none());
+}
+
+#[test]
+fn the_account_a_source_covers_is_found_by_login_without_regard_to_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    add_whole(&cache, "gh", "DanRFletcher", &[]);
+    for login in ["danrfletcher", "DANRFLETCHER", "DanRFletcher"] {
+        assert_eq!(
+            cache
+                .whole_account_source_for("github", "@account", login)
+                .unwrap(),
+            Some("gh".to_string()),
+            "{login}"
+        );
+    }
+    assert_eq!(
+        cache
+            .whole_account_source_for("github", "@account", "other")
+            .unwrap(),
+        None
+    );
+    // A drive source of the same account name is another kind of source.
+    assert_eq!(
+        cache
+            .whole_account_source_for("drive", "@drive", "danrfletcher")
+            .unwrap(),
+        None
+    );
+    seed_remote(&cache, "single", "github");
+    assert_eq!(
+        cache
+            .whole_account_source_for("github", "@account", "a-login")
+            .unwrap(),
+        None,
+        "a one-repo source covers no account"
+    );
+}
+
+#[test]
+fn a_repo_with_no_commit_is_an_empty_folder_of_the_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    add_whole(
+        &cache,
+        "gh",
+        "dan",
+        &[
+            repo_row("dan", "atlas", Some("s1")),
+            repo_row("dan", "empty", None),
+            repo_row("zed", "blank", None),
+        ],
+    );
+    let empties = cache.remote_empty_repo_folders("gh").unwrap();
+    assert_eq!(empties, ["dan/empty", "zed/blank"]);
+
+    let names = |folder: &str, recursive: bool| -> Vec<(String, String)> {
+        let listing = cache
+            .list_folder_with_empty("gh", folder, recursive, &empties)
+            .unwrap();
+        listing
+            .entries
+            .iter()
+            .map(|e| (e.rel_path.clone(), e.kind.clone()))
+            .collect()
+    };
+    // The root: both owners are folders, `zed` only because of its empty repo.
+    assert_eq!(
+        names("", false),
+        [
+            ("dan".to_string(), "folder".to_string()),
+            ("zed".to_string(), "folder".to_string())
+        ]
+    );
+    // An owner: the repo with files and the empty one, both folders.
+    assert_eq!(
+        names("dan", false),
+        [
+            ("dan/atlas".to_string(), "folder".to_string()),
+            ("dan/empty".to_string(), "folder".to_string())
+        ]
+    );
+    // The empty repo itself is a folder with nothing in it, not a missing one.
+    let listing = cache
+        .list_folder_with_empty("gh", "dan/empty", false, &empties)
+        .unwrap();
+    assert_eq!(listing.state, tephra_cache::FolderState::Folder);
+    assert!(listing.entries.is_empty());
+    // Without the empty folders it is not there (the plain listing is unchanged).
+    assert_eq!(
+        cache.list_folder("gh", "dan/empty", false).unwrap().state,
+        tephra_cache::FolderState::Missing
+    );
+    // Recursive: the whole tree, empty repos included.
+    let all: Vec<String> = names("", true).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(
+        all,
+        [
+            "dan",
+            "dan/atlas",
+            "dan/atlas/README.md",
+            "dan/empty",
+            "zed",
+            "zed/blank"
+        ]
+    );
 }

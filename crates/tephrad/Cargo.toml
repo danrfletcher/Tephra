@@ -65,6 +65,8 @@ tephra-remote = { path = "../tephra-remote", features = ["test-support"] }
 tephrad = { path = ".", features = ["test-harness"] }
 reqwest = { version = "0.13.5", features = ["json"] }
 tempfile = "3"
+# The `log`-crate bridge of the F2 TRACE log test (what a dependency logs).
+tracing-log = "0.2"
 tokio = { version = "1", features = ["test-util"] }
 tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"

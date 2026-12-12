@@ -55,6 +55,8 @@ use crate::registry::SourceRegistry;
 use crate::remote::drive_write::{record_text, CopyHold, DriveTarget, ItemStamp, Landing};
 use crate::remote::github_fix::{GithubFixer, Hold};
 use crate::remote::safe_path;
+use crate::remote::subfolder;
+use crate::remote::write_guard::{self, AccountFile, Verdict};
 use crate::remote_github::{hhmm_utc, printable, RemoteHub, DRIVE_KIND, GITHUB_KIND};
 
 /// The refusal for a file that is not as Tephra last read it.
@@ -77,6 +79,19 @@ pub(crate) fn ensure(
         return None;
     }
     Some(Run::begin(reg, rng, unit, source, rel_path, target).and_then(Run::go))
+}
+
+/// Where one GitHub file is: see [`Run::github_place`].
+struct Place {
+    repo: RepoRef,
+    branch: String,
+    /// The file's path in the repo's tree.
+    path: String,
+    /// The file as a whole-account source places it, or as a folder of a
+    /// repo does (its repo is guarded the same way); `None` for a
+    /// single-repo source (whose writes are not guarded: the write itself
+    /// says when the token may not write, as it always did).
+    account: Option<AccountFile>,
 }
 
 /// One call, with everything it looked up.
@@ -230,8 +245,33 @@ impl<'a> Run<'a> {
     // GitHub
     // ---------------------------------------------------------------------
 
-    fn github(mut self) -> Result<EnsureIdWire, BlockIdError> {
-        let unit = self.unit;
+    /// Where the file is in GitHub: the repo, the branch and the file's path
+    /// in that repo's tree. A single-repo source has them in its row; a
+    /// whole-account source finds them from the first two names of the
+    /// file's path, checked against the stored list of the account's repos
+    /// (PR-6), and refuses a path that is in no stored repo before any
+    /// request.
+    fn github_place(&self) -> Result<Place, BlockIdError> {
+        if write_guard::is_whole_account(&self.source) {
+            let file = write_guard::resolve(&self.cache, &self.source.name, self.rel_path)
+                .map_err(|why| refused(format!("{}: {why}", self.unit)))?;
+            let repo = file
+                .repo_ref()
+                .map_err(|why| refused(format!("{}: {why}", self.unit)))?;
+            let Some(branch) = file.repo.default_branch.clone() else {
+                return Err(refused(format!(
+                    "{} has no commit to write on: {} has no default branch",
+                    self.unit,
+                    file.full_name()
+                )));
+            };
+            return Ok(Place {
+                repo,
+                branch,
+                path: file.path.clone(),
+                account: Some(file),
+            });
+        }
         let (Ok(repo), Some(branch)) = (
             RepoRef::parse(&self.source.target),
             self.source.branch.clone(),
@@ -241,6 +281,39 @@ impl<'a> Run<'a> {
                 self.source.name
             )));
         };
+        // A folder of a repo (PR-10): the file is `<subpath>/<rel>` in the
+        // repo's tree. A path that could leave the folder is refused before
+        // it is joined, and before any request.
+        let path = subfolder::repo_path(self.source.subpath.as_deref(), self.rel_path)
+            .map_err(|why| refused(format!("{}: {why}", self.unit)))?;
+        // The account's right to push to the repo is read live before the
+        // write, as for any file of a whole-account source (E3, F6): the
+        // child of a promote writes under the rule its parent had.
+        let account = self.source.subpath.is_some().then(|| AccountFile {
+            repo: tephra_cache::AccountRepoRow {
+                owner: repo.owner().to_string(),
+                repo: repo.name().to_string(),
+                default_branch: Some(branch.clone()),
+                head_sha: None,
+                pushed_at: None,
+                can_push: true,
+                archived: false,
+                fork: false,
+            },
+            path: path.clone(),
+        });
+        Ok(Place {
+            repo,
+            branch,
+            path,
+            account,
+        })
+    }
+
+    fn github(mut self) -> Result<EnsureIdWire, BlockIdError> {
+        let unit = self.unit;
+        let place = self.github_place()?;
+        let branch = place.branch.clone();
 
         // One writer per file from the first look at it to the commit.
         let _file = file_lock::lock(&self.lock_path());
@@ -284,7 +357,7 @@ impl<'a> Run<'a> {
         let made = self
             .reg
             .runtime
-            .block_on(self.github_read_and_commit(&repo, &branch, &recorded))?;
+            .block_on(self.github_read_and_commit(&place, &recorded))?;
         match made {
             Decision::Nothing(wire) => Ok(wire),
             Decision::Write { id, new_content } => {
@@ -310,15 +383,25 @@ impl<'a> Run<'a> {
     }
 
     /// Reads the file at the branch tip, plans, and commits when there is
-    /// something to write.
+    /// something to write. In a whole-account source the repo is read live
+    /// FIRST (the write guard, once per call): a repo the account may not
+    /// write to is refused as `read_only` before anything else is asked of
+    /// GitHub.
     async fn github_read_and_commit(
         &self,
-        repo: &RepoRef,
-        branch: &str,
+        place: &Place,
         recorded: &str,
     ) -> Result<Decision, BlockIdError> {
         let unit = self.unit;
         let adapter = &*self.hub.adapter;
+        let (repo, branch, path) = (&place.repo, place.branch.as_str(), place.path.as_str());
+        if let Some(file) = &place.account {
+            match write_guard::check(adapter, file).await {
+                Verdict::Allow => {}
+                Verdict::ReadOnly(why) => return Err(refused(why.to_string())),
+                Verdict::Failed(e) => return Err(github_failure(e)),
+            }
+        }
         let head = match adapter
             .poll_ref(repo, branch, None)
             .await
@@ -335,7 +418,7 @@ impl<'a> Run<'a> {
         let entry = tree
             .entries
             .iter()
-            .find(|e| e.path == self.rel_path)
+            .find(|e| e.path == path)
             .ok_or_else(|| refused(format!("{STALE} ({unit} is gone from GitHub)")))?;
         if entry.kind != TreeEntryKind::Blob || !matches!(entry.mode.as_str(), "100644" | "100755")
         {
@@ -371,7 +454,7 @@ impl<'a> Run<'a> {
         let Decision::Write { id, new_content } = &decision else {
             return Ok(decision);
         };
-        let message = format!("Tephra: add block ID ^{id} to {}", printable(self.rel_path));
+        let message = format!("Tephra: add block ID ^{id} to {}", printable(path));
         let made = self
             .hub
             .github_committer
@@ -381,7 +464,7 @@ impl<'a> Run<'a> {
                 tip: head.sha.clone(),
                 message,
                 edits: vec![FileEdit {
-                    path: self.rel_path.to_string(),
+                    path: path.to_string(),
                     mode: entry.mode.clone(),
                     content: new_content.clone(),
                 }],
@@ -514,7 +597,12 @@ impl<'a> Run<'a> {
     ) -> Result<Decision, BlockIdError> {
         let unit = self.unit;
         let drive = &*self.hub.drive;
-        let head = drive.get_file(file_id).await.map_err(drive_failure)?;
+        let head = crate::remote::drive_write::head_for_write(drive, file_id)
+            .await
+            .map_err(drive_failure)?;
+        if let Some(why) = crate::remote::drive_write::view_only_refusal(&head) {
+            return Err(refused(why));
+        }
         if head.trashed {
             return Err(refused(format!("{unit} is in the Drive trash")));
         }
@@ -617,7 +705,12 @@ impl<'a> Run<'a> {
     ) -> Result<DriveOutcome, BlockIdError> {
         let unit = self.unit;
         let drive = &*self.hub.drive;
-        let head = drive.get_file(file_id).await.map_err(drive_failure)?;
+        let head = crate::remote::drive_write::head_for_write(drive, file_id)
+            .await
+            .map_err(drive_failure)?;
+        if let Some(why) = crate::remote::drive_write::view_only_refusal(&head) {
+            return Err(refused(why));
+        }
         if head.trashed {
             return Err(refused(format!("{unit} is in the Drive trash")));
         }
@@ -642,7 +735,9 @@ impl<'a> Run<'a> {
 
         // The check right before the bytes go (E3): Drive's head is still
         // the revision the text was read at.
-        let before_send = drive.get_file(file_id).await.map_err(drive_failure)?;
+        let before_send = crate::remote::drive_write::head_for_write(drive, file_id)
+            .await
+            .map_err(drive_failure)?;
         if before_send.trashed || before_send.revision() != Some(recorded) {
             return Err(refused(STALE));
         }
