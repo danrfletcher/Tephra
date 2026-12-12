@@ -327,7 +327,9 @@ fn real(files: &[(&str, &str)]) -> Real {
     for (path, body) in files {
         source.write(path, body);
     }
-    registry.register("s", source.root()).expect("register");
+    registry
+        .register_and_wait("s", source.root())
+        .expect("register");
     Real {
         registry,
         source,

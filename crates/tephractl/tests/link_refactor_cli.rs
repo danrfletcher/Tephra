@@ -58,6 +58,9 @@ struct RealDaemon {
     addr: std::net::SocketAddr,
     token: String,
     _cache_dir: tempfile::TempDir,
+    /// Rebuilds the graph: this harness runs no forwarder, which does it in
+    /// the daemon when a background scan finishes (G1).
+    refresh: GraphRefresh,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -70,7 +73,7 @@ impl RealDaemon {
         let token = "e".repeat(64);
         std::fs::write(&token_path, &token).expect("write token");
 
-        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<(std::net::SocketAddr, GraphRefresh)>();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let thread_cache_path = cache_path.clone();
@@ -87,6 +90,7 @@ impl RealDaemon {
                     UnitGraph::build_from_cache(&graph_cache).expect("build initial graph");
                 let shared_graph = Arc::new(SharedGraph::new(initial_graph));
                 let graph_refresh = GraphRefresh::new(shared_graph.clone(), thread_cache_path);
+                let refresh_out = graph_refresh.clone();
 
                 let listener = TcpListener::bind("127.0.0.1:0")
                     .await
@@ -108,7 +112,9 @@ impl RealDaemon {
                 ));
                 let router = build_router(state);
 
-                addr_tx.send(addr).expect("send real daemon addr");
+                addr_tx
+                    .send((addr, refresh_out))
+                    .expect("send real daemon addr");
 
                 // Run the server as its own spawned task (mirroring
                 // `tephrad`'s own `TestDaemon::stop`, which `abort()`s
@@ -139,7 +145,7 @@ impl RealDaemon {
             rt.shutdown_background();
         });
 
-        let addr = addr_rx
+        let (addr, refresh) = addr_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("real daemon failed to report its address");
 
@@ -147,6 +153,7 @@ impl RealDaemon {
             addr,
             token,
             _cache_dir: cache_dir,
+            refresh,
             shutdown: Some(shutdown_tx),
             thread: Some(thread),
         }
@@ -154,6 +161,27 @@ impl RealDaemon {
 
     fn client(&self) -> RpcClient {
         RpcClient::new(self.addr.to_string(), self.token.clone())
+    }
+
+    /// `source add` of a local folder returns before it is indexed (G1):
+    /// waits until `source.list` stops reporting `name` as being indexed,
+    /// then rebuilds the graph.
+    fn wait_indexed(&self, name: &str) {
+        let client = self.client();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let list = client.call("source.list", json!({})).expect("source.list");
+            let busy = list.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["name"] == name && r.get("index_total").is_some())
+            });
+            if !busy {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{name} not indexed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.refresh.refresh().expect("refresh the graph");
     }
 
     fn stop(mut self) {
@@ -189,6 +217,7 @@ fn link_refactor_preview_then_apply_then_staleness_against_a_real_daemon() {
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: source.path().to_string_lossy().to_string(),
+            no_wait: false,
         },
         true,
         &client,
@@ -199,6 +228,7 @@ fn link_refactor_preview_then_apply_then_staleness_against_a_real_daemon() {
         "source.register failed: {}",
         register_outcome.stderr
     );
+    daemon.wait_indexed("notes");
 
     // 1. Preview (R6a: real engine, not a mock) renders the one real
     // change and leaves the files untouched.
@@ -351,12 +381,14 @@ fn link_refactor_preview_renders_a_human_readable_diff_against_a_real_daemon() {
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: source.path().to_string_lossy().to_string(),
+            no_wait: false,
         },
         true,
         &client,
         &mut std::io::empty(),
     );
     assert_eq!(register_outcome.exit_code, 0, "{}", register_outcome.stderr);
+    daemon.wait_indexed("notes");
 
     let preview_outcome = commands::execute(
         &Command::LinkRefactor {
@@ -420,12 +452,14 @@ fn link_refactor_apply_renders_a_human_readable_summary_against_a_real_daemon() 
         &Command::SourceAdd {
             name: "notes".to_string(),
             path: source.path().to_string_lossy().to_string(),
+            no_wait: false,
         },
         true,
         &client,
         &mut std::io::empty(),
     );
     assert_eq!(register_outcome.exit_code, 0, "{}", register_outcome.stderr);
+    daemon.wait_indexed("notes");
 
     let preview_outcome = commands::execute(
         &Command::LinkRefactor {

@@ -37,6 +37,9 @@ struct Daemon {
     url: String,
     token: String,
     server: tokio::task::JoinHandle<()>,
+    /// Rebuilds the graph: this harness runs no forwarder, which does it in
+    /// the daemon when a background scan finishes (G1).
+    refresh: GraphRefresh,
     _data_dir: tempfile::TempDir,
 }
 
@@ -56,6 +59,7 @@ impl Daemon {
             UnitGraph::build_from_cache(&graph_cache).expect("graph"),
         ));
         let graph_refresh = GraphRefresh::new(shared_graph.clone(), cache_path.clone());
+        let refresh = graph_refresh.clone();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
@@ -81,6 +85,7 @@ impl Daemon {
             url: format!("http://{addr}/rpc"),
             token,
             server,
+            refresh,
             _data_dir: data_dir,
         }
     }
@@ -106,6 +111,33 @@ impl Daemon {
             )
             .await;
         assert!(reply.get("error").is_none(), "register failed: {reply}");
+        self.wait_indexed(name).await;
+    }
+
+    /// `source.register` returns before the folder is indexed (G1): waits
+    /// until `source.list` no longer reports `name` as being indexed.
+    async fn wait_indexed(&self, name: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let list = self.rpc("source.list", json!({})).await;
+            let busy = list["result"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["name"] == name && r.get("index_total").is_some())
+            });
+            if !busy {
+                let refresh = self.refresh.clone();
+                tokio::task::spawn_blocking(move || refresh.refresh())
+                    .await
+                    .unwrap()
+                    .expect("refresh the graph");
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name} was not indexed in time: {list}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     async fn search(&self, params: Value) -> Vec<Value> {

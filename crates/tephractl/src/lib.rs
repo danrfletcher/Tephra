@@ -16,6 +16,8 @@
 //!   daemon, and add no RPC method.
 //! - [`daemon`]: `daemon install|uninstall|status`, the launchd agent
 //!   (macOS only; needs no token and no running daemon).
+//! - [`progress`]: `source add`'s add call and the live progress view that
+//!   follows it (`source.list` polling, `Ctrl-C` detach, `--no-wait`).
 //! - [`commands`]: wires a parsed command to the right RPC call and
 //!   renderer.
 
@@ -24,6 +26,7 @@ pub mod cli;
 pub mod commands;
 pub mod daemon;
 pub mod paths;
+pub mod progress;
 pub mod render;
 pub mod since;
 pub mod token;

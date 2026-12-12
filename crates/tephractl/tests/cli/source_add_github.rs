@@ -26,6 +26,7 @@ fn github(name: &str, repo: &str, branch: Option<&str>) -> Command {
         branch: branch.map(str::to_string),
         include_orgs: true,
         include_forks: true,
+        no_wait: false,
     }
 }
 
@@ -194,6 +195,7 @@ fn a_local_source_named_github_takes_local() {
         Command::SourceAdd {
             name: "github".to_string(),
             path: "/home/dan/gh-notes".to_string(),
+            no_wait: false,
         }
     );
     // Flags still follow, as for any local add.
@@ -258,6 +260,7 @@ fn other_local_names_are_untouched_by_the_rule() {
         Command::SourceAdd {
             name: "notes".to_string(),
             path: "/home/dan/Notes".to_string(),
+            no_wait: false,
         }
     );
     // `github-atlas` is just a name.
@@ -267,6 +270,7 @@ fn other_local_names_are_untouched_by_the_rule() {
         Command::SourceAdd {
             name: "github-atlas".to_string(),
             path: "/p".to_string(),
+            no_wait: false,
         }
     );
 }
@@ -515,6 +519,7 @@ fn whole(name: &str) -> Command {
         branch: None,
         include_orgs: true,
         include_forks: true,
+        no_wait: false,
     }
 }
 
@@ -651,4 +656,114 @@ fn a_covered_add_prints_the_promote() {
         "{}",
         outcome.stdout
     );
+}
+
+// ---- PR-4 G2: --no-wait and the watch --------------------------------------
+
+fn terminal_env(draw: indicatif::ProgressDrawTarget) -> tephractl::progress::WatchEnv {
+    tephractl::progress::WatchEnv {
+        allow_watch: true,
+        stdout_is_terminal: true,
+        poll_interval: std::time::Duration::ZERO,
+        draw_target: draw,
+        interrupt: std::sync::Arc::new(tephractl::progress::NoInterrupt),
+        exit_on_interrupt: false,
+        unwatched: tephractl::progress::Unwatched::NoWaitLine,
+    }
+}
+
+#[test]
+fn github_no_wait_prints_the_registered_line_after_one_add_call_with_the_branch_sent() {
+    let parsed = run(&[
+        "source",
+        "add",
+        "github",
+        "github-atlas",
+        "danrfletcher/atlas",
+        "--branch",
+        "main",
+        "--no-wait",
+    ])
+    .unwrap();
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_add_github_success"),
+    }]);
+    let client = client_for(&server);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = tephractl::progress::run_source_add(
+        &parsed.command,
+        parsed.json,
+        &client,
+        terminal_env(indicatif::ProgressDrawTarget::hidden()),
+        &mut out,
+        &mut err,
+    );
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "Registered source \"github-atlas\" at github:danrfletcher/atlas — indexing in background (run tephractl source list)\n"
+    );
+    assert!(err.is_empty());
+    assert_eq!(server.call_count(), 1);
+    let call = &server.received()[0].body;
+    assert_eq!(call["method"], "source.add_github");
+    assert_eq!(call["params"]["branch"], "main");
+}
+
+#[test]
+fn github_watch_ends_with_a_completion_line_once_the_row_stops_indexing() {
+    let parsed = run(&[
+        "source",
+        "add",
+        "github",
+        "github-atlas",
+        "danrfletcher/atlas",
+    ])
+    .unwrap();
+    let row = |status: &str, done: u64| {
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": [{
+            "name": "github-atlas", "path": "github:danrfletcher/atlas", "status": status,
+            "last_scanned_at": null, "kind": "github", "repo": "danrfletcher/atlas",
+            "branch": "main", "cache": true, "cache_bytes": 0, "git_bytes": 0,
+            "index_done": done, "index_total": 3}]})
+    };
+    let server = MockServer::start(vec![
+        Behavior::Respond {
+            status: 200,
+            body: load_fixture("source_add_github_success"),
+        },
+        Behavior::Respond {
+            status: 200,
+            body: row("indexing", 1),
+        },
+        Behavior::Respond {
+            status: 200,
+            body: row("active", 3),
+        },
+    ]);
+    let client = client_for(&server);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+
+    let code = tephractl::progress::run_source_add(
+        &parsed.command,
+        parsed.json,
+        &client,
+        terminal_env(indicatif::ProgressDrawTarget::hidden()),
+        &mut out,
+        &mut err,
+    );
+
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.starts_with(
+        "Registered GitHub source \"github-atlas\": danrfletcher/atlas @ main (commit 3fa2b1c)\n"
+    ));
+    assert!(
+        out.ends_with("Indexed source \"github-atlas\": 3 files\n"),
+        "{out}"
+    );
+    assert_eq!(server.call_count(), 3);
 }

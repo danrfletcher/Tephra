@@ -39,6 +39,7 @@ rand = "0.8"
 tokio = { version = "1", features = ["rt", "time", "net"] }
 # `auth google`: the consent URL and the callback query.
 percent-encoding = "2.3.2"
+indicatif = "0.18.6"
 
 [dev-dependencies]
 # The fake GitHub and Google sign-in servers.
@@ -55,3 +56,4 @@ tephra-graph = { path = "../tephra-graph" }
 # — the only way to actually reach the staleness gate's "aborted"
 # result rather than the unrelated "no prior preview" error path.
 filetime = "0.2.29"
+indicatif = { version = "0.18.6", features = ["in_memory"] }

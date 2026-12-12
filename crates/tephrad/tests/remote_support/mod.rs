@@ -566,9 +566,29 @@ impl Daemon {
 
     /// `result` of a call that must succeed.
     pub fn ok(&self, method: &str, params: Value) -> Value {
+        let name = params["name"].as_str().map(str::to_string);
         let reply = self.rpc(method, params);
         assert!(reply.get("error").is_none(), "{method}: {reply}");
+        if let (true, Some(name)) = (method == "source.register", name) {
+            self.wait_indexed(&name);
+        }
         reply["result"].clone()
+    }
+
+    /// A local `source.register` returns before the folder is indexed (G1):
+    /// waits until `source.list` no longer reports `name` as being indexed.
+    pub fn wait_indexed(&self, name: &str) {
+        let start = Instant::now();
+        loop {
+            let busy = self
+                .source_row(name)
+                .is_some_and(|r| r.get("index_total").is_some());
+            if !busy {
+                return;
+            }
+            assert!(start.elapsed() < WAIT, "{name} was not indexed in time");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Like [`Daemon::ok`], but retries (bounded by [`WAIT`]) while the

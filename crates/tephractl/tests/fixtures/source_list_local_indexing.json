@@ -1,0 +1,20 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": [
+    {
+      "name": "notes",
+      "path": "/home/dan/Notes",
+      "status": "active",
+      "last_scanned_at": 1700000000
+    },
+    {
+      "name": "big",
+      "path": "/data/big",
+      "status": "active",
+      "last_scanned_at": null,
+      "index_done": 1200,
+      "index_total": 46000
+    }
+  ]
+}

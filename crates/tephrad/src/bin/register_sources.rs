@@ -76,7 +76,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        match registry.register(name, root) {
+        match registry.register_and_wait(name, root) {
             Ok(stats) => {
                 eprintln!(
                     "register_sources: registered {name:?} at {root:?} \

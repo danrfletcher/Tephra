@@ -233,6 +233,7 @@ fn local_adds_a_local_source_named_github_or_drive_through_source_register() {
             Command::SourceAdd {
                 name: name.to_string(),
                 path: "/some/folder".to_string(),
+                no_wait: false,
             }
         );
         let client = RpcClient::new(server.addr.clone(), "test-token".to_string());

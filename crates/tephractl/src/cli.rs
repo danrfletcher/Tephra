@@ -19,10 +19,10 @@ pub const USAGE: &str = "\
 tephractl - command-line client for the tephrad daemon
 
 USAGE:
-    tephractl source add <name> <path> [--json]
-    tephractl source add --local <name> <path> [--json]
-    tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks] [--json]
-    tephractl source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me] [--json]
+    tephractl source add <name> <path> [--no-wait] [--json]
+    tephractl source add --local <name> <path> [--no-wait] [--json]
+    tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks] [--no-wait] [--json]
+    tephractl source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me] [--no-wait] [--json]
     tephractl source promote <name> <path> [--json]
     tephractl source promote <name> @<parent>:<folder> [--json]
     tephractl source unpromote <name> [--json]
@@ -63,6 +63,23 @@ LOCAL SOURCES:
                           github or drive (`source add --local github <path>`), because
                           `source add github` and `source add drive` are always the remote forms.
                           `--local` takes no --branch and no scope switch.
+
+ADD PROGRESS:
+    source add (every form) returns as soon as the daemon has registered the source;
+                          indexing carries on in the daemon. On an interactive terminal the
+                          command then follows it: a spinner (Counting files...) while the
+                          files are counted, then a progress bar with a percentage and
+                          done/total, polling `source list` about every 250 ms, until the
+                          source is indexed. Ctrl-C stops watching and exits 0: the daemon keeps
+                          indexing. Exit 1 if tephrad becomes unreachable (the source stays
+                          registered: run `tephractl status`), the source goes offline or
+                          permission_denied, or another client removes it.
+    --no-wait             Do not follow the index: print one line and return at once. --json (the
+                          daemon's answer, unchanged) and a stdout that is not a terminal do the
+                          same. Only the `source add` forms take it, in any position
+                          among their trailing flags.
+    `source list` and `status` show `indexing done/total` for a local source that is still being
+    indexed (its wire status stays `active`), then `active`.
 
 GITHUB SOURCES:
     source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks]
@@ -325,6 +342,9 @@ pub enum Command {
     SourceAdd {
         name: String,
         path: String,
+        /// `--no-wait`: return right after the add call, never watch the
+        /// index.
+        no_wait: bool,
     },
     /// `source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs]
     /// [--no-forks]`: one repo on one branch (`None` for `branch`: the
@@ -338,6 +358,8 @@ pub enum Command {
         branch: Option<String>,
         include_orgs: bool,
         include_forks: bool,
+        /// `--no-wait`, as for [`Command::SourceAdd`].
+        no_wait: bool,
     },
     /// `source add drive <name> [<folder>] [--no-shared-drives]
     /// [--no-shared-with-me]`: one Drive folder (a path from My Drive, an
@@ -349,6 +371,8 @@ pub enum Command {
         folder: Option<String>,
         include_shared_drives: bool,
         include_shared_with_me: bool,
+        /// `--no-wait`, as for [`Command::SourceAdd`].
+        no_wait: bool,
     },
     /// `source remove <name> [--force]`. A GitHub or Drive source that
     /// holds work the remote does not have is refused unless `force`,
@@ -780,6 +804,8 @@ struct AddArgs<'a> {
     /// The scope switches given (`--no-orgs`, ...), once each, in the order
     /// they were typed.
     switches: Vec<&'static str>,
+    /// `--no-wait` was given (any form, any position).
+    no_wait: bool,
 }
 
 const GITHUB_SWITCHES: [&str; 2] = ["--no-orgs", "--no-forks"];
@@ -799,12 +825,14 @@ fn scan_add_args<'a>(tokens: Vec<&'a str>) -> Result<AddArgs<'a>, ArgsError> {
         local_first: false,
         branch: None,
         switches: Vec::new(),
+        no_wait: false,
     };
     let mut tokens = tokens.into_iter();
     while let Some(token) = tokens.next() {
         match token {
             "--json" => args.json = true,
             "--addr" => args.addr = Some(take_value(&mut tokens, "--addr")?),
+            "--no-wait" => args.no_wait = true,
             "--local" => {
                 args.locals += 1;
                 if args.locals == 1 && args.positionals.is_empty() {
@@ -920,6 +948,7 @@ fn parse_local_add(
         Command::SourceAdd {
             name: name.to_string(),
             path: path.to_string(),
+            no_wait: args.no_wait,
         },
         args.json,
         args.addr,
@@ -982,6 +1011,7 @@ fn parse_source_add_github(
             branch: args.branch,
             include_orgs: !args.switches.contains(&"--no-orgs"),
             include_forks: !args.switches.contains(&"--no-forks"),
+            no_wait: args.no_wait,
         },
         args.json,
         args.addr,
@@ -1036,6 +1066,7 @@ fn parse_source_add_drive(args: AddArgs<'_>) -> Result<(Command, bool, Option<St
             folder: folder.map(str::to_string),
             include_shared_drives: !args.switches.contains(&"--no-shared-drives"),
             include_shared_with_me: !args.switches.contains(&"--no-shared-with-me"),
+            no_wait: args.no_wait,
         },
         args.json,
         args.addr,
@@ -1905,6 +1936,7 @@ mod tests {
             Command::SourceAdd {
                 name: "notes".to_string(),
                 path: "/home/dan/Notes".to_string(),
+                no_wait: false,
             }
         );
         assert!(!parsed.json);
@@ -1961,6 +1993,7 @@ mod tests {
             Command::SourceAdd {
                 name: "notes".to_string(),
                 path: "/home/dan/Notes".to_string(),
+                no_wait: false,
             }
         );
         assert!(parsed.json);
@@ -2597,6 +2630,7 @@ mod tests {
             branch: branch.map(str::to_string),
             include_orgs,
             include_forks,
+            no_wait: false,
         }
     }
 
@@ -2610,6 +2644,7 @@ mod tests {
             folder: folder.map(str::to_string),
             include_shared_drives,
             include_shared_with_me,
+            no_wait: false,
         }
     }
 
@@ -2617,6 +2652,7 @@ mod tests {
         Command::SourceAdd {
             name: name.to_string(),
             path: path.to_string(),
+            no_wait: false,
         }
     }
 
@@ -2962,9 +2998,9 @@ mod tests {
     #[test]
     fn usage_lists_the_new_forms_the_four_switches_and_local() {
         for line in [
-            "tephractl source add --local <name> <path> [--json]",
-            "tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks] [--json]",
-            "tephractl source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me] [--json]",
+            "tephractl source add --local <name> <path> [--no-wait] [--json]",
+            "tephractl source add github <name> [<owner/repo>] [--branch <b>] [--no-orgs] [--no-forks] [--no-wait] [--json]",
+            "tephractl source add drive <name> [<folder>] [--no-shared-drives] [--no-shared-with-me] [--no-wait] [--json]",
             "--no-orgs leaves out",
             "--no-forks",
             "--no-shared-drives leaves out",

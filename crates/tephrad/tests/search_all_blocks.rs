@@ -112,6 +112,28 @@ impl Daemon {
             )
             .await;
         assert!(reply.get("error").is_none(), "register failed: {reply}");
+        self.wait_indexed(name).await;
+    }
+
+    /// `source.register` returns before the folder is indexed (G1): waits
+    /// until `source.list` no longer reports `name` as being indexed.
+    async fn wait_indexed(&self, name: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let list = self.rpc("source.list", json!({})).await;
+            let busy = list["result"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["name"] == name && r.get("index_total").is_some())
+            });
+            if !busy {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name} was not indexed in time: {list}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     async fn search(&self, params: Value) -> Vec<Value> {

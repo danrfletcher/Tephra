@@ -1,8 +1,8 @@
 //! SQL DDL and the single drop-and-recreate rebuild path (F2).
 //!
 //! Two groups of tables:
-//! - Bootstrap tables (`sources`, `schema_version`, `scan_state`), the
-//!   durable history tables (`fix_log`, `pending_fixes`,
+//! - Bootstrap tables (`sources`, `schema_version`, `scan_state`,
+//!   `deleting_sources`), the durable history tables (`fix_log`, `pending_fixes`,
 //!   `promoted_roots`) and the durable remote tables (`remote_sources`,
 //!   `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`,
 //!   the bookkeeping tables beside them and the whole-account tables
@@ -96,6 +96,19 @@ const CREATE_SCAN_STATE: &str = "\
         source_id INTEGER PRIMARY KEY REFERENCES sources(id), \
         started_at INTEGER NOT NULL, \
         finished_at INTEGER \
+    )";
+
+/// The sources removed logically and still waiting for their rows to be
+/// deleted in bounded batches ([`crate::Cache::tombstone_source`]). A
+/// source is a tombstone exactly when its id is here. Bootstrap table like
+/// `sources`: created `IF NOT EXISTS` on every open and never dropped, so a
+/// cache written before it existed gains tombstoning with no `ALTER TABLE`,
+/// no change to `sources.status`'s CHECK and no schema-version bump.
+/// `deleted_at` is the Unix time of the tombstone, which orders the purges.
+const CREATE_DELETING_SOURCES: &str = "\
+    CREATE TABLE IF NOT EXISTS deleting_sources (\
+        source_id INTEGER PRIMARY KEY REFERENCES sources(id), \
+        deleted_at INTEGER NOT NULL \
     )";
 
 const CREATE_UNITS: &str = "\
@@ -618,8 +631,8 @@ pub(crate) fn create_core_indexes(conn: &Connection) -> Result<(), CacheError> {
     Ok(())
 }
 
-/// Creates `sources`, `schema_version`, `scan_state`, the durable
-/// history tables (`fix_log`, `pending_fixes`, `pending_writes`,
+/// Creates `sources`, `schema_version`, `scan_state`, `deleting_sources`,
+/// the durable history tables (`fix_log`, `pending_fixes`, `pending_writes`,
 /// `held_renames`, `promoted_roots`) and the durable remote tables
 /// (`remote_sources`, `remote_items`, `upload_queue`, `remote_pins`,
 /// `remote_cursors`, the bookkeeping tables beside them and the three
@@ -632,6 +645,7 @@ pub(crate) fn create_bootstrap_tables(conn: &Connection) -> Result<(), CacheErro
     conn.execute(CREATE_SOURCES, [])?;
     conn.execute(CREATE_SCHEMA_VERSION, [])?;
     conn.execute(CREATE_SCAN_STATE, [])?;
+    conn.execute(CREATE_DELETING_SOURCES, [])?;
     conn.execute(CREATE_FIX_LOG, [])?;
     conn.execute(CREATE_PENDING_FIXES, [])?;
     conn.execute(CREATE_PENDING_WRITES, [])?;
@@ -682,7 +696,8 @@ fn core_table_ddls_if_not_exists() -> [String; 8] {
 
 /// Drops every core table (children first, parents last, though
 /// `DROP TABLE` in SQLite does not itself enforce foreign keys).
-/// Never touches `sources`, `schema_version`, `scan_state`, `fix_log`,
+/// Never touches `sources`, `schema_version`, `scan_state`,
+/// `deleting_sources`, `fix_log`,
 /// `pending_fixes`, `promoted_roots` or any of the remote tables.
 pub(crate) fn drop_core_tables(conn: &Connection) -> Result<(), CacheError> {
     conn.execute("DROP TABLE IF EXISTS block_fts", [])?;
@@ -933,14 +948,24 @@ pub(crate) fn assert_fts5_available(conn: &Connection) -> Result<(), CacheError>
 /// cache, is left alone, so a source that legitimately has no text does
 /// not rescan on every start.
 pub(crate) fn fts_needs_backfill(conn: &Connection) -> Result<bool, CacheError> {
-    let any_fts: bool =
-        conn.query_row("SELECT EXISTS (SELECT 1 FROM block_fts)", [], |r| r.get(0))?;
+    // A tombstoned source's rows are about to be deleted: they neither
+    // count as an index that has rows nor as files that should have some.
+    let any_fts: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM block_fts f \
+         WHERE NOT EXISTS (SELECT 1 FROM units fu \
+                           JOIN deleting_sources d ON d.source_id = fu.source_id \
+                           WHERE fu.id = f.unit_id))",
+        [],
+        |r| r.get(0),
+    )?;
     if any_fts {
         return Ok(false);
     }
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM units u JOIN sources s ON s.id = u.source_id \
-         WHERE s.status != 'offline' AND u.kind IN ('prose', 'code', 'text-other') \
+         WHERE s.status != 'offline' \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id) \
+           AND u.kind IN ('prose', 'code', 'text-other') \
            AND u.too_large = 0 \
            AND u.needs_rescan = 0 AND COALESCE(u.size, 1) > 0)",
         [],
@@ -973,7 +998,8 @@ pub(crate) fn snapshot_offline_rows(conn: &Connection) -> Result<OfflineRows, Ca
     let mut units_stmt = conn.prepare(
         "SELECT u.id, u.source_id, u.rel_path, u.mtime, u.frontmatter_json \
          FROM units u JOIN sources s ON s.id = u.source_id \
-         WHERE s.status = 'offline'",
+         WHERE s.status = 'offline' \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id)",
     )?;
     let mut rows = units_stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -999,7 +1025,8 @@ pub(crate) fn snapshot_offline_rows(conn: &Connection) -> Result<OfflineRows, Ca
          FROM links l \
          JOIN units u ON u.id = l.from_unit_id \
          JOIN sources s ON s.id = u.source_id \
-         WHERE s.status = 'offline'"
+         WHERE s.status = 'offline' \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id)"
     ))?;
     let mut rows = links_stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -1018,7 +1045,8 @@ pub(crate) fn snapshot_offline_rows(conn: &Connection) -> Result<OfflineRows, Ca
          FROM tags t \
          JOIN units u ON u.id = t.unit_id \
          JOIN sources s ON s.id = u.source_id \
-         WHERE s.status = 'offline'",
+         WHERE s.status = 'offline' \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id)",
     )?;
     let mut rows = tags_stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -1034,7 +1062,8 @@ pub(crate) fn snapshot_offline_rows(conn: &Connection) -> Result<OfflineRows, Ca
          FROM blocks b \
          JOIN units u ON u.id = b.unit_id \
          JOIN sources s ON s.id = u.source_id \
-         WHERE s.status = 'offline'",
+         WHERE s.status = 'offline' \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id)",
     )?;
     let mut rows = blocks_stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -1129,11 +1158,15 @@ pub(crate) fn restore_offline_rows(
 /// is never dropped, so without this an online source would keep its
 /// old "finished" record and silently stay empty. Offline sources are
 /// skipped: their rows were carried across and they can't be scanned.
+/// So are tombstoned ones ([`crate::Cache::tombstone_source`]): they are
+/// being deleted, and a scan record would have the daemon rescan a source
+/// that no longer exists.
 pub(crate) fn flag_online_sources_for_rescan(conn: &Connection) -> Result<(), CacheError> {
     conn.execute(
         "INSERT INTO scan_state (source_id, started_at, finished_at) \
          SELECT id, CAST(strftime('%s','now') AS INTEGER), NULL FROM sources \
          WHERE status != 'offline' \
+           AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = sources.id) \
          ON CONFLICT(source_id) DO UPDATE SET \
              started_at = excluded.started_at, finished_at = NULL",
         [],

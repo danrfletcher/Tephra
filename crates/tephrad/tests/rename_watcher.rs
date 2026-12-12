@@ -106,8 +106,12 @@ impl World {
             )),
         ));
         registry.set_rename_fixer(engine.clone());
-        registry.register("notes", notes.root()).expect("notes");
-        registry.register("tephra", tephra.root()).expect("tephra");
+        registry
+            .register_and_wait("notes", notes.root())
+            .expect("notes");
+        registry
+            .register_and_wait("tephra", tephra.root())
+            .expect("tephra");
         // A watcher that is deaf (seen under load on this Mac: no event
         // for the whole life of a source) makes every wait below run out.
         // It is shown to hear before the test starts, and made again if
@@ -118,7 +122,9 @@ impl World {
             }
             eprintln!("the watcher of notes was deaf; registering it again");
             registry.unregister("notes").expect("unregister notes");
-            registry.register("notes", notes.root()).expect("notes");
+            registry
+                .register_and_wait("notes", notes.root())
+                .expect("notes");
         }
         World {
             notes,

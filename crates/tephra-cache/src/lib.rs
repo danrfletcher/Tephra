@@ -108,6 +108,7 @@ pub use sources::{validate_transition, InvalidTransition, SourceRow, SourceStatu
 pub use units::{
     BlockOccurrence, BlockRow, HeadingRow, IdBlockText, LinkRow, NewBlock, NewHeading, NewLink,
     NewSymbol, NewTag, NewUnit, SymbolRow, TagRow, UnitRow, UnitWithSourceStatus,
+    DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE,
 };
 
 /// The schema version this build of the crate expects. Bumping this

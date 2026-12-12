@@ -566,7 +566,9 @@ pub fn register_live(
     use tephrad::registry::DaemonEvent;
     for attempt in 1..=4 {
         let mut events = registry.subscribe();
-        registry.register(name, source.root()).expect("register");
+        registry
+            .register_and_wait(name, source.root())
+            .expect("register");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut round = 0;
         while std::time::Instant::now() < deadline {
@@ -617,7 +619,9 @@ impl FixWorld {
             tephra_cache::Cache::open(&cache_path).expect("open cache"),
         )
         .expect("registry");
-        registry.register("notes", notes.root()).expect("register");
+        registry
+            .register_and_wait("notes", notes.root())
+            .expect("register");
         FixWorld {
             notes,
             cache_path,

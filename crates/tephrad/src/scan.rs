@@ -108,6 +108,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Transaction, TransactionBehavior};
@@ -183,6 +184,11 @@ pub enum ScanError {
     /// rows must not be cleared. The caller marks the source
     /// `permission_denied`.
     PermissionDenied(PathBuf),
+    /// The scan's cancellation token was set (a `source.rescan` restart,
+    /// an unregister or a shutdown): the walk stopped at the next file and
+    /// the chunk it had open was rolled back. Only a [`ScanControl`] scan
+    /// can return it.
+    Cancelled,
 }
 
 impl fmt::Display for ScanError {
@@ -195,6 +201,7 @@ impl fmt::Display for ScanError {
             ScanError::PermissionDenied(path) => {
                 write!(f, "permission denied reading {}", path.display())
             }
+            ScanError::Cancelled => write!(f, "the scan was cancelled"),
         }
     }
 }
@@ -252,6 +259,55 @@ impl From<rusqlite::Error> for ScanError {
 /// corruption) — already a serious failure mode regardless of
 /// transaction boundaries.
 const SCAN_COMMIT_CHUNK_SIZE: usize = 500;
+
+/// The pause a background (controlled) scan takes after each chunk commit
+/// (F3, G6): on top of the writer-gate hand-off, a short real yield so a
+/// reader or another source's writer is never starved by a long run of
+/// back-to-back chunks. Paid once per [`SCAN_COMMIT_CHUNK_SIZE`] files
+/// (about 2 ms in 500 files), and only by a [`ScanControl`] scan: the
+/// synchronous paths keep R18's "no tax when nothing contends".
+const CHUNK_YIELD: Duration = Duration::from_millis(2);
+
+/// What a background local scan hands the walk: the cancellation token it
+/// checks before every file, and the live progress counters it moves as
+/// files are processed (`source.list`'s `index_done`/`index_total`).
+///
+/// `total` is set by the pre-count ([`count_files`]) before the walk and
+/// only ever raised by the walk: a file created after the pre-count
+/// raises it to `done`, so `done <= total` always holds (the walk stores
+/// `total` first, then `done`), and a file deleted after the pre-count
+/// just leaves the final `done` below `total` (the counters are dropped
+/// when the scan completes).
+pub struct ScanControl<'a> {
+    pub cancel: &'a AtomicBool,
+    pub done: &'a AtomicUsize,
+    pub total: &'a AtomicUsize,
+    /// Called after every chunk commit with the files done so far. A test
+    /// seam (it can hold the scan between chunks); a no-op in the daemon.
+    pub on_chunk: Option<&'a dyn Fn(usize)>,
+    /// `true` for a scan resumed after a restart (G4): the source already
+    /// has rows from the run that was cut short, so the walk starts from
+    /// file 0 but reuses a row whose size and modification time still
+    /// match the file, and, once it has finished, deletes (in batches)
+    /// the rows of files it did not meet (gone, or now ignored such as a
+    /// `venv/` tree) instead of clearing the source first.
+    pub incremental: bool,
+}
+
+impl ScanControl<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// One more file processed.
+    fn file_done(&self) {
+        let n = self.done.load(Ordering::SeqCst) + 1;
+        // `total` first, then `done`: a reader that loads `done` and then
+        // `total` can never see `done > total`.
+        self.total.fetch_max(n, Ordering::SeqCst);
+        self.done.store(n, Ordering::SeqCst);
+    }
+}
 
 /// How many times a `SQLITE_BUSY` failure is retried, and the backoff
 /// slept between attempts (R11). SQLite's own `busy_timeout` (set on
@@ -1225,6 +1281,108 @@ fn delete_existing_unit(cache: &Cache, source_id: i64, rel_path: &str) -> Result
     }
 }
 
+/// One cached row of a source whose scan is being resumed.
+struct ResumeRow {
+    id: i64,
+    size: Option<i64>,
+    mtime: Option<i64>,
+    /// A provisional row restored across a rebuild: always indexed again.
+    provisional: bool,
+}
+
+/// What an incremental walk (a scan resumed after a restart, G4) knows
+/// about the rows the interrupted run already wrote.
+struct ResumeState {
+    /// The cached rows of the source the walk has not met yet, by
+    /// `rel_path`. A file the walk meets and finds unchanged leaves it;
+    /// what is left at the end is gone from disk or ignored now.
+    unmet: HashMap<String, ResumeRow>,
+    /// Set when the walk could not list something below the root: a row
+    /// it did not meet may still be on disk, so none is pruned.
+    incomplete: bool,
+}
+
+/// How many rows one pruning transaction deletes (F3).
+const PRUNE_CHUNK_SIZE: usize = 250;
+
+fn load_resume_state(cache: &Cache, source_id: i64) -> Result<ResumeState, ScanError> {
+    let mut stmt = cache.connection().prepare(
+        "SELECT id, rel_path, size, mtime, needs_rescan FROM units WHERE source_id = ?1",
+    )?;
+    let rows = stmt.query_map([source_id], |r| {
+        Ok((
+            r.get::<_, String>(1)?,
+            ResumeRow {
+                id: r.get(0)?,
+                size: r.get(2)?,
+                mtime: r.get(3)?,
+                provisional: r.get(4)?,
+            },
+        ))
+    })?;
+    let mut unmet = HashMap::new();
+    for row in rows {
+        let (path, row) = row?;
+        unmet.insert(path, row);
+    }
+    Ok(ResumeState {
+        unmet,
+        incomplete: false,
+    })
+}
+
+/// Whether the file at `abs` still has the size and modification time its
+/// cached `row` was indexed with (so it need not be read again).
+fn unchanged_since(row: &ResumeRow, abs: &Path) -> bool {
+    if row.provisional || row.size.is_none() {
+        return false;
+    }
+    match fs::symlink_metadata(abs) {
+        Ok(m) if m.file_type().is_symlink() => return false,
+        Ok(_) => {}
+        Err(_) => return false,
+    }
+    match fs::metadata(abs) {
+        Ok(m) => i64::try_from(m.len()).ok() == row.size && metadata_mtime(&m) == row.mtime,
+        Err(_) => false,
+    }
+}
+
+/// Deletes the rows an incremental walk did not meet, in transactions of
+/// [`PRUNE_CHUNK_SIZE`] rows with a pause between them (F3), stopping at
+/// the next chunk once `ctl` is cancelled. Nothing is deleted when the
+/// walk could not list part of the tree.
+fn prune_unmet(
+    cache: &Cache,
+    gate: &WriterGate,
+    resume: ResumeState,
+    ctl: &ScanControl<'_>,
+) -> Result<usize, ScanError> {
+    if resume.incomplete {
+        if !resume.unmet.is_empty() {
+            tracing::warn!(
+                rows = resume.unmet.len(),
+                "the resumed walk could not list part of the tree; keeping the rows it did not meet"
+            );
+        }
+        return Ok(0);
+    }
+    let ids: Vec<i64> = resume.unmet.into_values().map(|r| r.id).collect();
+    for chunk in ids.chunks(PRUNE_CHUNK_SIZE) {
+        if ctl.cancelled() {
+            return Err(ScanError::Cancelled);
+        }
+        let (permit, tx) = open_chunk(cache, gate)?;
+        for id in chunk {
+            cache.delete_unit(*id)?;
+        }
+        tx.commit()?;
+        drop(permit);
+        std::thread::sleep(CHUNK_YIELD);
+    }
+    Ok(ids.len())
+}
+
 /// Shared walk core for [`scan_source`] and [`rescan_source`]: walks
 /// `root` (streaming — see the module doc and E1), applying `ignore`
 /// before descending into any directory so an ignored subtree's files
@@ -1256,6 +1414,9 @@ fn delete_existing_unit(cache: &Cache, source_id: i64, rel_path: &str) -> Result
 /// chunk (R11/R18 — see the module doc comment for the full
 /// rationale), and the final (possibly partial) chunk is committed
 /// (and its permit released) once the walk is exhausted.
+// `ctl` (PR-2) is the one argument over clippy's limit; the walk's inputs
+// are each a distinct piece of the scan, not a group worth a struct.
+#[allow(clippy::too_many_arguments)]
 fn walk_and_write(
     cache: &Cache,
     source_id: i64,
@@ -1264,6 +1425,8 @@ fn walk_and_write(
     gate: &WriterGate,
     first_chunk: (WriterGateGuard<'_>, Transaction<'_>),
     dup: Option<DupSource<'_>>,
+    ctl: Option<&ScanControl<'_>>,
+    mut resume: Option<&mut ResumeState>,
 ) -> Result<ScanStats, ScanError> {
     let mut stats = ScanStats::default();
     let (mut permit, mut tx) = (Some(first_chunk.0), Some(first_chunk.1));
@@ -1284,6 +1447,11 @@ fn walk_and_write(
         });
 
     for entry in walker {
+        // A cancelled background scan stops before the next file: the
+        // open chunk is dropped (rolled back) with this return.
+        if ctl.is_some_and(|c| c.cancelled()) {
+            return Err(ScanError::Cancelled);
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -1295,7 +1463,19 @@ fn walk_and_write(
                 if walk_error_is_root_permission_denied(&e) {
                     return Err(ScanError::PermissionDenied(root.to_path_buf()));
                 }
+                // A background scan whose root vanished is not a scan of
+                // an empty folder either: it fails, and the registry
+                // marks the source offline.
+                if ctl.is_some() && walk_error_is_root_gone(&e) {
+                    return Err(ScanError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("the source root {} is gone", root.display()),
+                    )));
+                }
                 tracing::warn!(error = %e, "failed to walk a directory entry during scan; skipping");
+                if let Some(resume) = resume.as_deref_mut() {
+                    resume.incomplete = true;
+                }
                 continue;
             }
         };
@@ -1345,6 +1525,20 @@ fn walk_and_write(
             stats.files_ignored += 1;
             continue;
         }
+        // A resumed scan (G4) leaves a file alone whose cached row still
+        // has its size and modification time; it is counted as done.
+        if let Some(resume) = resume.as_deref_mut() {
+            if let Some(row) =
+                to_rel_string(root, entry.path()).and_then(|rel| resume.unmet.remove(&rel))
+            {
+                if unchanged_since(&row, entry.path()) {
+                    if let Some(ctl) = ctl {
+                        ctl.file_done();
+                    }
+                    continue;
+                }
+            }
+        }
         let ctx = dup.and_then(|d| {
             let cached = d.cached.get(&to_rel_string(root, entry.path())?)?;
             Some(DupCtx {
@@ -1365,6 +1559,9 @@ fn walk_and_write(
         } else if let Some(file_stats) = written {
             stats.accumulate(file_stats);
         }
+        if let Some(ctl) = ctl {
+            ctl.file_done();
+        }
 
         since_commit += 1;
         if since_commit >= SCAN_COMMIT_CHUNK_SIZE {
@@ -1378,6 +1575,15 @@ fn walk_and_write(
             // either side (see `crate::writer_gate`'s module doc
             // comment).
             drop(permit.take());
+            if let Some(ctl) = ctl {
+                // F3/G6: a background scan gives readers and other
+                // writers a real turn between chunks, and a test can hold
+                // it here.
+                std::thread::sleep(CHUNK_YIELD);
+                if let Some(on_chunk) = ctl.on_chunk {
+                    on_chunk(ctl.done.load(Ordering::SeqCst));
+                }
+            }
             let (next_permit, next_tx) = open_chunk(cache, gate)?;
             permit = Some(next_permit);
             tx = Some(next_tx);
@@ -1389,6 +1595,15 @@ fn walk_and_write(
         tx.commit()?;
     }
     Ok(stats)
+}
+
+/// Whether a walk error is the walk's own root (depth 0) failing because
+/// it is gone.
+fn walk_error_is_root_gone(err: &walkdir::Error) -> bool {
+    err.depth() == 0
+        && err
+            .io_error()
+            .is_some_and(|io| io.kind() == io::ErrorKind::NotFound)
 }
 
 /// Whether a walk error is the walk's own root (depth 0) failing with a
@@ -1515,9 +1730,157 @@ pub fn scan_source(
     let gate = writer_gate::for_path(cache.path());
     record_scan_started(cache, &gate, source_id)?;
     let first_chunk = open_chunk(cache, &gate)?;
-    let stats = walk_and_write(cache, source_id, root, ignore, &gate, first_chunk, None)?;
+    let stats = walk_and_write(
+        cache,
+        source_id,
+        root,
+        ignore,
+        &gate,
+        first_chunk,
+        None,
+        None,
+        None,
+    )?;
     record_scan_finished(cache, &gate, source_id)?;
     Ok(stats)
+}
+
+/// [`scan_source`] as the background local scan worker runs it: the same
+/// walk and the same chunked commits, but it stops at the next file once
+/// `ctl`'s token is set ([`ScanError::Cancelled`]), moves `ctl`'s progress
+/// counters as it goes, pauses briefly after each chunk, and fails when
+/// the root went away or became unreadable during the walk (instead of
+/// finishing "empty", E13) before it records the scan as finished. With
+/// `ctl.incremental` (a scan resumed after a restart) it keeps the rows the
+/// interrupted run wrote for files that have not changed and deletes, in
+/// batches, the rows of files it no longer meets (see
+/// [`ScanControl::incremental`]), never clearing the source in one
+/// transaction.
+pub fn scan_source_controlled(
+    cache: &Cache,
+    source_id: i64,
+    root: &Path,
+    ignore: &IgnoreRules,
+    ctl: &ScanControl<'_>,
+) -> Result<ScanStats, ScanError> {
+    let gate = writer_gate::for_path(cache.path());
+    record_scan_started(cache, &gate, source_id)?;
+    let mut resume = if ctl.incremental {
+        Some(load_resume_state(cache, source_id)?)
+    } else {
+        None
+    };
+    let first_chunk = open_chunk(cache, &gate)?;
+    let stats = walk_and_write(
+        cache,
+        source_id,
+        root,
+        ignore,
+        &gate,
+        first_chunk,
+        None,
+        Some(ctl),
+        resume.as_mut(),
+    )?;
+    // The walk skips an unreadable subfolder and goes on, so a root that
+    // vanished or was locked after its first listing would read as a
+    // finished scan. It must not be recorded as one.
+    check_root_listable(root)?;
+    if ctl.cancelled() {
+        return Err(ScanError::Cancelled);
+    }
+    if let Some(resume) = resume {
+        let pruned = prune_unmet(cache, &gate, resume, ctl)?;
+        if pruned > 0 {
+            tracing::info!(
+                source_id,
+                pruned,
+                "the resumed scan removed rows of files that are gone or ignored now"
+            );
+        }
+    }
+    record_scan_finished(cache, &gate, source_id)?;
+    Ok(stats)
+}
+
+/// Whether `root` can still be listed: `Err` with the same errors a walk
+/// of it would give (`PermissionDenied`, or an I/O `NotFound`).
+fn check_root_listable(root: &Path) -> Result<(), ScanError> {
+    match fs::read_dir(root) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1) => {
+            Err(ScanError::PermissionDenied(root.to_path_buf()))
+        }
+        Err(e) => Err(ScanError::Io(e)),
+    }
+}
+
+/// The ignore-aware pre-count of a background scan: how many files the
+/// walk will process (every file that is not ignored and not a stale
+/// refactor temp file), found by the same pruned walk but with no read of
+/// any file, so `index_total` is known within a second or so on a large
+/// source. A snapshot: the walk raises the total if the tree grew since.
+/// Stops with [`ScanError::Cancelled`] once `cancel` is set, and fails as
+/// the walk does when the root is unreadable or gone.
+pub fn count_files(
+    root: &Path,
+    ignore: &IgnoreRules,
+    cancel: &AtomicBool,
+) -> Result<usize, ScanError> {
+    check_root_listable(root)?;
+    let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if !entry.file_type().is_dir() {
+                return true;
+            }
+            let rel = match entry.path().strip_prefix(root) {
+                Ok(r) => r,
+                Err(_) => return true,
+            };
+            !ignore.is_ignored(rel)
+        });
+    let mut count = 0usize;
+    for entry in walker {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ScanError::Cancelled);
+        }
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                if walk_error_is_root_permission_denied(&e) {
+                    return Err(ScanError::PermissionDenied(root.to_path_buf()));
+                }
+                if walk_error_is_root_gone(&e) {
+                    return Err(ScanError::Io(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("the source root {} is gone", root.display()),
+                    )));
+                }
+                continue;
+            }
+        };
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if entry
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(refactor::is_stale_temp_file_name)
+        {
+            continue;
+        }
+        if ignore.is_ignored(rel) {
+            continue;
+        }
+        count += 1;
+    }
+    Ok(count)
 }
 
 /// `source.rescan`'s forced full re-walk: clears this source's
@@ -1573,6 +1936,8 @@ pub fn rescan_source_with(
             cached: &cached,
             deferred: &deferred,
         }),
+        None,
+        None,
     )?;
     // A file whose rename could not be written during the walk (another
     // writer held it, or it changed under the read) has no rows yet:

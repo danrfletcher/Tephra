@@ -200,6 +200,20 @@ impl Daemon {
         names
     }
 
+    /// Waits until `[[@name:two]]` resolves: a source's index is built in
+    /// the background (G1), so it resolves once the scan has finished and
+    /// the forwarder has refreshed the graph, not when it is registered.
+    fn resolves_soon(&self, name: &str) -> bool {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if self.resolves(name) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
     /// Whether `[[@name:two]]` resolves, as a client that re-queries sees.
     fn resolves(&self, name: &str) -> bool {
         let reply = self.rpc(
@@ -268,6 +282,22 @@ impl Client {
     /// The next push, which the caller expects to be there.
     fn push(&mut self) -> Value {
         self.next_push(WAIT).expect("a push within the timeout")
+    }
+
+    /// The push that says `name`'s background scan has finished (G1): the
+    /// whole-source push (`source` is `name`, `paths` empty) that carries
+    /// no `sources_changed`. Pushes in between are skipped.
+    fn completed(&mut self, name: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let push = self
+                .next_push(left)
+                .unwrap_or_else(|| panic!("no completion push for {name} within the timeout"));
+            if sources_changed(&push).is_none() && push["params"]["source"] == json!(name) {
+                return push;
+            }
+        }
     }
 
     /// The next push that carries `sources_changed`, which the caller
@@ -340,9 +370,12 @@ fn register_then_unregister_over_rpc_send_one_push_each_and_a_requery_agrees_at_
     assert_eq!(keys, ["paths", "source", "sources_changed"]);
     // A client that re-queries on receipt already sees the change.
     assert_eq!(d.listed(), ["notes"]);
+    // The folder is indexed in the background (G1): when its scan has
+    // finished, ONE more push says so, and the link resolves on receipt.
+    client.completed("notes");
     assert!(
         d.resolves("notes"),
-        "[[@notes:two]] must resolve on receipt"
+        "[[@notes:two]] must resolve on receipt of the completion push"
     );
 
     let reply = d.unregister("notes");
@@ -393,15 +426,19 @@ fn the_forwarder_refreshes_the_graph_before_it_broadcasts_a_direct_register() {
     let src = notes();
     let registry = d.registry.clone();
     let root = src.root().to_path_buf();
-    let worker = std::thread::spawn(move || registry.register("notes", root).map(|_| ()));
+    let worker = std::thread::spawn(move || registry.register_and_wait("notes", root).map(|_| ()));
     let push = client.sources_push();
     worker.join().unwrap().expect("register");
     assert_eq!(push["params"]["sources_changed"], added("notes"));
+    assert_eq!(d.listed(), ["notes"]);
+    // `register_and_wait` returned, so the scan is done and its completion
+    // push was sent: the forwarder refreshes the graph before it
+    // broadcasts that one too.
+    client.completed("notes");
     assert!(
         d.resolves("notes"),
-        "the graph was stale when the push landed"
+        "the graph was stale when the completion push landed"
     );
-    assert_eq!(d.listed(), ["notes"]);
 
     let registry = d.registry.clone();
     let worker = std::thread::spawn(move || registry.unregister("notes"));
@@ -621,7 +658,7 @@ fn two_concurrent_registers_send_two_pushes_and_both_sources_resolve() {
     names.sort();
     assert_eq!(names, ["alpha", "beta"]);
     assert_eq!(d.listed(), ["alpha", "beta"]);
-    assert!(d.resolves("alpha") && d.resolves("beta"));
+    assert!(d.resolves_soon("alpha") && d.resolves_soon("beta"));
     d.close();
 }
 

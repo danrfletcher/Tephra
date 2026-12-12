@@ -32,6 +32,9 @@ struct Daemon {
     url: String,
     token: String,
     server: tokio::task::JoinHandle<()>,
+    /// Rebuilds the graph: this harness runs no forwarder, which does it in
+    /// the daemon when a background scan finishes (G1).
+    refresh: GraphRefresh,
     _data_dir: tempfile::TempDir,
 }
 
@@ -51,6 +54,7 @@ impl Daemon {
             UnitGraph::build_from_cache(&graph_cache).expect("graph"),
         ));
         let graph_refresh = GraphRefresh::new(shared_graph.clone(), cache_path.clone());
+        let refresh = graph_refresh.clone();
         // No live-watcher settle wait: the cache is updated before the
         // verb returns, which is what these tests read back.
         let engine = Arc::new(BlockIdEngine::new(registry.clone()).with_settle(Duration::ZERO));
@@ -81,6 +85,7 @@ impl Daemon {
             url: format!("http://{addr}/rpc"),
             token,
             server,
+            refresh,
             _data_dir: data_dir,
         }
     }
@@ -106,6 +111,33 @@ impl Daemon {
             )
             .await;
         assert!(reply.get("error").is_none(), "register failed: {reply}");
+        self.wait_indexed(name).await;
+    }
+
+    /// `source.register` returns before the folder is indexed (G1): waits
+    /// until `source.list` no longer reports `name` as being indexed.
+    async fn wait_indexed(&self, name: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let list = self.rpc("source.list", json!({})).await;
+            let busy = list["result"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["name"] == name && r.get("index_total").is_some())
+            });
+            if !busy {
+                let refresh = self.refresh.clone();
+                tokio::task::spawn_blocking(move || refresh.refresh())
+                    .await
+                    .unwrap()
+                    .expect("refresh the graph");
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name} was not indexed in time: {list}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     async fn ensure(&self, unit: &str, line: u64) -> Value {
@@ -582,7 +614,7 @@ fn concurrent_ensure_id_calls_on_one_file_lose_no_write() {
         .collect();
     src.write("n.md", &content);
     registry
-        .register("notes", src.root())
+        .register_and_wait("notes", src.root())
         .expect("register source");
 
     let engine = Arc::new(BlockIdEngine::new(registry.clone()).with_settle(Duration::ZERO));
@@ -808,7 +840,7 @@ fn rig(files: &[(&str, &[u8])]) -> Rig {
     for (path, bytes) in files {
         src.write_bytes(path, bytes);
     }
-    registry.register("notes", src.root()).unwrap();
+    registry.register_and_wait("notes", src.root()).unwrap();
     let fs = Arc::new(RecordingFs::default());
     let watcher = Arc::new(RecordingWatcher::default());
     let engine = Arc::new(
@@ -1044,7 +1076,7 @@ fn a_rescan_during_the_write_does_not_sweep_the_writers_live_temp_file() {
         Arc::new(SourceRegistry::new(Cache::open(data.path().join("cache.db")).unwrap()).unwrap());
     let src = fixtures::empty_source();
     src.write_bytes("n.md", b"first\nsecond\n");
-    registry.register("notes", src.root()).unwrap();
+    registry.register_and_wait("notes", src.root()).unwrap();
     let engine = BlockIdEngine::with_parts(
         registry.clone(),
         Arc::new(RescanBetweenWriteAndRename {

@@ -189,6 +189,7 @@ mod remove_contract {
                 branch: None,
                 include_orgs: true,
                 include_forks: true,
+                no_wait: false,
             },
             true,
         );

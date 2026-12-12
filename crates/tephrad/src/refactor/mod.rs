@@ -3037,6 +3037,8 @@ mod tests {
                 path: self.path.clone(),
                 status: "active".to_string(),
                 last_scanned_at: None,
+                index_done: None,
+                index_total: None,
                 remote: None,
             }])
         }
@@ -3048,6 +3050,9 @@ mod tests {
                 links_written: 0,
                 tags_written: 0,
                 blocks_written: 0,
+                status: None,
+                index_done: None,
+                index_total: None,
             })
         }
     }

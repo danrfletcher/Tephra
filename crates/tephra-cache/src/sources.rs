@@ -134,10 +134,21 @@ pub(crate) fn row_from_query(
     })
 }
 
+/// What a tombstoned source's `sources.name` is rewritten to (followed by
+/// its id), so `UNIQUE(name)` is free for a new source of the old name the
+/// moment the source is removed. The row is invisible to every reader
+/// (see [`crate::Cache::tombstone_source`]); the name is never shown.
+pub(crate) const TOMBSTONE_NAME_PREFIX: &str = "__tephra_tombstone__";
+
+/// The `sources` row named `name`, unless it is a tombstone (a tombstone's
+/// name is a sentinel nobody asks for, but the check keeps one from ever
+/// being returned).
 pub(crate) fn get_by_name(conn: &Connection, name: &str) -> Result<Option<SourceRow>, CacheError> {
     let row = conn
         .query_row(
-            "SELECT id, name, path, status, last_scanned_at FROM sources WHERE name = ?1",
+            "SELECT id, name, path, status, last_scanned_at FROM sources s \
+             WHERE s.name = ?1 \
+               AND NOT EXISTS (SELECT 1 FROM deleting_sources d WHERE d.source_id = s.id)",
             [name],
             |row| {
                 Ok((

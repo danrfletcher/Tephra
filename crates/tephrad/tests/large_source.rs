@@ -157,7 +157,7 @@ fn a_100k_plus_ignored_subtree_is_pruned_before_the_walk_descends_into_it() {
     // must hold on a busy host (it failed at load 20-30 on wall-clock).
     let started = cpu_timer::CpuTimer::start();
     let stats = registry
-        .register("big-vault", fixture.root())
+        .register_and_wait("big-vault", fixture.root())
         .expect("register");
     let elapsed = started.elapsed();
 

@@ -313,7 +313,7 @@ fn restart_after_a_kill_mid_scan_redoes_the_scan_from_the_top() {
 
     let source_id = {
         let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-        registry.register("kinds", fixture.root()).unwrap();
+        registry.register_and_wait("kinds", fixture.root()).unwrap();
         let id = registry.list().unwrap()[0].id;
         // Nothing unfinished after a clean register: a restart now is a no-op.
         assert!(registry.rescan_unfinished(|| false).is_empty());
@@ -349,11 +349,13 @@ fn restart_after_a_kill_mid_scan_redoes_the_scan_from_the_top() {
         2
     );
 
-    let outcomes = registry.rescan_unfinished(|| false);
+    let outcomes = registry.rescan_unfinished_and_wait(|| false);
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].0, "kinds");
     let stats = outcomes[0].1.as_ref().expect("rescan ok");
-    assert_eq!(stats.units_written as i64, expected_units);
+    // G4: the resumed scan writes what the interrupted run had not, and
+    // leaves the two rows it kept (unchanged files) alone.
+    assert_eq!(stats.units_written as i64, expected_units - 2);
 
     let cache = Cache::open(&cache_path).unwrap();
     assert_eq!(
@@ -383,7 +385,7 @@ fn an_unfinished_source_whose_root_vanished_goes_offline_and_stays_unfinished() 
     let root = fixture.root().canonicalize().unwrap();
     {
         let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-        registry.register("v", &root).unwrap();
+        registry.register_and_wait("v", &root).unwrap();
     }
     Cache::open(&cache_path)
         .unwrap()
@@ -392,7 +394,7 @@ fn an_unfinished_source_whose_root_vanished_goes_offline_and_stays_unfinished() 
     drop(fixture); // deletes the directory
 
     let registry = SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap();
-    let outcomes = registry.rescan_unfinished(|| false);
+    let outcomes = registry.rescan_unfinished_and_wait(|| false);
     assert_eq!(outcomes.len(), 1);
     assert!(outcomes[0].1.is_ok(), "a missing root is not an error");
     let cache = Cache::open(&cache_path).unwrap();
