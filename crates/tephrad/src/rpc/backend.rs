@@ -1141,6 +1141,11 @@ pub struct UnpromoteWire {
     pub deferred: i64,
     /// `applied`, `partial` or `needs_manual_fix`.
     pub status: String,
+    /// `kept_clone_path`, `notices` and `skipped` of the unpromote of a
+    /// repo or a Drive folder (PR-11): absent for a local source, so its
+    /// answer is what it always was.
+    #[serde(flatten)]
+    pub remote: Option<crate::remote::unpromote::RemoteUnpromoteExtra>,
 }
 
 impl From<crate::registry::UnpromoteOutcome> for UnpromoteWire {
@@ -1153,6 +1158,7 @@ impl From<crate::registry::UnpromoteOutcome> for UnpromoteWire {
             files_changed: o.files_changed,
             deferred: o.deferred,
             status: o.status,
+            remote: o.remote,
         }
     }
 }
@@ -1365,6 +1371,12 @@ fn unpromote_rpc_error(e: RegistryError) -> PromoteRpcError {
             reason: u.reason(),
             message: u.to_string(),
         },
+        // A repo or a Drive folder (PR-11): the reason is the one the
+        // refusal carries (`queued_uploads`, `parent_indexing`, ...).
+        RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+            reason,
+            message,
+        }) => PromoteRpcError::Refused { reason, message },
         e => PromoteRpcError::Failed(e.to_string()),
     }
 }

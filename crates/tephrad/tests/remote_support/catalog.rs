@@ -20,7 +20,7 @@ use tephra_cache::{Cache, NewRemoteItem, NewRemoteSource};
 use tephra_remote::testing::GithubLimit;
 
 use super::world::{World, DRIVE_FOLDER, DRIVE_SOURCE, GITHUB_SOURCE};
-use super::{exec_sql, save, MemStore, Tuning, QUIET, REPO, WAIT};
+use super::{exec_sql, save, seed_queued_upload, MemStore, Tuning, QUIET, REPO, WAIT};
 
 /// One block of the reference: `name` is the block's `"sample"` key, `body`
 /// its other keys (`request` and `response`, `entry`, `row` or
@@ -71,6 +71,10 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "promoted folder",
             run: promoted_folder,
+        },
+        Scenario {
+            name: "unpromoted",
+            run: unpromoted,
         },
         Scenario {
             name: "signed out",
@@ -488,6 +492,101 @@ fn promoted_folder() -> Run {
     ));
     // The child has no clone slot: its row has no `git_bytes`.
     out.push(row(&w, "source.list row: a folder of a repo", "atlas-docs"));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A folder or a whole repo that was promoted goes back into the account
+/// source (PR-11): the reply of `source.unpromote` for a folder, for a repo
+/// whose clone is kept, and the refusals that change nothing.
+fn unpromoted() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok("source.add_github", json!({ "name": "account" }));
+    w.d.wait_active("account");
+    let mut out = Vec::new();
+
+    // A folder of a repo has no clone to keep.
+    w.d.ok(
+        "source.promote",
+        json!({ "name": "atlas-docs", "source": "account", "folder": "danrfletcher/atlas/docs" }),
+    );
+    out.push(call(
+        "source.unpromote: a folder of a repo",
+        w.call("source.unpromote", json!({ "name": "atlas-docs" })),
+    ));
+
+    // A whole repo does: its clone is moved, not copied.
+    w.d.ok(
+        "source.promote",
+        json!({ "name": "atlas-src", "source": "account", "folder": "danrfletcher/atlas" }),
+    );
+    let clone = w.d.data_dir.join("remote").join("atlas-src").join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    git(&clone, &["init", "-b", "main", "."]);
+    write(&clone, "README.md", b"# atlas\n");
+    git(&clone, &["add", "README.md"]);
+    git(&clone, &["commit", "-m", "first"]);
+    // Edits waiting to be written to GitHub: nothing moves.
+    seed_queued_upload(&w.d.cache_path, "atlas-src", "README.md");
+    out.push(call(
+        "source.unpromote refused: queued_uploads",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    exec_sql(&w.d.cache_path, "DELETE FROM upload_queue;");
+
+    // The other refusals, each with the clone and the child where they were
+    // (the reply of each is the reference's, and nothing moved).
+    exec_sql(
+        &w.d.cache_path,
+        "UPDATE remote_sources SET status = 'offline' WHERE name = 'account';",
+    );
+    out.push(call(
+        "source.unpromote refused: source_offline",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    exec_sql(
+        &w.d.cache_path,
+        "UPDATE remote_sources SET status = 'indexing' WHERE name = 'account';",
+    );
+    out.push(call(
+        "source.unpromote refused: parent_indexing",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    exec_sql(
+        &w.d.cache_path,
+        "UPDATE remote_sources SET status = 'active' WHERE name = 'account';",
+    );
+    // A source promoted out of the child (nothing but a whole-account source
+    // can be promoted out of today, so the row is seeded).
+    exec_sql(
+        &w.d.cache_path,
+        "INSERT INTO remote_sources (name, kind, target, status, created_at) \
+         VALUES ('atlas-guide', 'github', 'danrfletcher/atlas/docs', 'active', 1700000000); \
+         INSERT INTO remote_promoted_roots (source, parent_source, prefix) \
+         VALUES ('atlas-guide', 'atlas-src', 'docs');",
+    );
+    out.push(call(
+        "source.unpromote refused: has_promoted_children",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    exec_sql(
+        &w.d.cache_path,
+        "DELETE FROM remote_promoted_roots WHERE source = 'atlas-guide'; \
+         DELETE FROM remote_sources WHERE name = 'atlas-guide';",
+    );
+    out.push(call(
+        "source.unpromote: a repo with a clone",
+        w.call("source.unpromote", json!({ "name": "atlas-src" })),
+    ));
+    out.push(call(
+        "source.unpromote refused: not_promoted",
+        w.call("source.unpromote", json!({ "name": "account" })),
+    ));
     Run {
         samples: out,
         world: w,

@@ -1,0 +1,24 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "name": "tephra",
+    "parent": "gh",
+    "folder": "danrfletcher/Tephra",
+    "units_moved": 31,
+    "files_changed": 3,
+    "deferred": 1,
+    "status": "partial",
+    "kept_clone_path": "/Users/dan/.local/share/tephra/remote/gh/kept-clones/Tephra",
+    "notices": [
+      "\"tephra\" tracked the branch \"dev\" but the default branch of the repo is \"main\": \"gh\" follows \"main\" from now on"
+    ],
+    "skipped": [
+      {
+        "source": "gh",
+        "path": "northcoders/course/notes/setup-ref.md",
+        "reason": "read_only: northcoders/course is archived"
+      }
+    ]
+  }
+}

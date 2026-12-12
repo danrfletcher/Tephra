@@ -188,3 +188,60 @@ fn the_scan_does_catch_what_it_is_for() {
         assert!(problems("x.rs", fine).is_empty(), "{fine} was flagged");
     }
 }
+
+// ---- PR-11 (F4): the unpromote keeps the clone, it never deletes it --------
+
+/// The code of `src/remote/<name>` before its test module.
+fn remote_code(name: &str) -> String {
+    let (_, source) = remote_sources()
+        .into_iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("{name} exists"));
+    source.split("#[cfg(test)]").next().unwrap().to_string()
+}
+
+#[test]
+fn the_unpromote_module_never_deletes_a_tree_and_never_runs_a_process() {
+    let code = remote_code("unpromote.rs");
+    // Only what is written below a `//` is prose; strip comments and docs.
+    let code: String = code
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for banned in [
+        "remove_dir_all",
+        "remove_dir_safely",
+        "remove_cache_dir",
+        "set_permissions",
+        "Command::new",
+        "std::process",
+        "fs::copy",
+    ] {
+        assert!(!code.contains(banned), "unpromote.rs uses {banned}");
+    }
+    // What it does delete: its own note (a file) and an empty directory.
+    assert_eq!(code.matches("remove_file(").count(), 1);
+    assert_eq!(code.matches("remove_dir(").count(), 2);
+    // The clone moves by rename.
+    assert!(code.contains("std::fs::rename("));
+}
+
+#[test]
+fn removing_a_source_and_the_sweep_leave_kept_clones_and_any_dir_with_a_git() {
+    let code = remote_code("remove.rs");
+    // Removing a source goes through the one function that skips them.
+    assert!(code.contains("fn remove_cache_dir"));
+    assert!(code.contains("KEPT_CLONES"));
+    assert!(code.contains("remove_cache_dir(&hub.cache_dir("));
+    // The sweep asks `holds_clone` before it deletes anything.
+    let sweep = code
+        .split("fn remove_orphan_remote_dirs")
+        .nth(1)
+        .expect("the sweep");
+    assert!(
+        sweep.find("holds_clone(").expect("the sweep checks")
+            < sweep.find("remove_dir_safely(").expect("the sweep deletes"),
+        "the clone check comes before the delete"
+    );
+}

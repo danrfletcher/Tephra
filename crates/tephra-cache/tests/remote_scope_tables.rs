@@ -572,11 +572,17 @@ fn delete_remote_source_removes_a_sources_rows_from_all_three_and_only_its_own()
         count("SELECT count(*) FROM remote_account_repos WHERE source = 'acct'"),
         0
     );
-    // The children's own rows are keyed by their own name: removing the
-    // parent does not remove them (the daemon removes each child itself).
+    // The children promoted out of the parent are top-level sources from now
+    // on: their rows name a parent that is gone, so they go with it (a source
+    // added under the parent's name later is not taken for it). The rest of
+    // a child's rows stay: the daemon removes a child itself.
     assert_eq!(
         count("SELECT count(*) FROM remote_promoted_roots WHERE source = 'acct-atlas'"),
-        1
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM remote_promoted_roots WHERE parent_source = 'acct'"),
+        0
     );
     cache.delete_remote_source("acct-atlas").unwrap();
     assert_eq!(

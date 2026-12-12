@@ -579,7 +579,9 @@ impl Cache {
     /// join it). All or nothing: a failure leaves every row in place.
     /// Idempotent. The rows of a name with no `sources` row go too, so
     /// what a crash left behind is removed by the next call. Only the
-    /// named source's rows are deleted; the link fixes (`fix_log`,
+    /// named source's rows are deleted, and the `remote_promoted_roots` rows
+    /// of the children promoted out of it (`parent_source = name`), which
+    /// leaves each child a top-level source; the link fixes (`fix_log`,
     /// `pending_fixes`, `promoted_roots`) are the vault's history and stay.
     pub fn delete_remote_source(&self, name: &str) -> Result<(), CacheError> {
         let own_tx = if self.conn.is_autocommit() {
@@ -592,6 +594,15 @@ impl Cache {
             self.conn
                 .execute(&format!("DELETE FROM {table} WHERE {column} = ?1"), [name])?;
         }
+        // The roots promoted OUT of this source: each child is a top-level
+        // source from now on. A row left behind would be taken for a child of
+        // whatever source is added under this name later (that source would
+        // leave the repo out of its listing, and an unpromote would fold the
+        // child into it).
+        self.conn.execute(
+            "DELETE FROM remote_promoted_roots WHERE parent_source = ?1",
+            [name],
+        )?;
         if let Some(tx) = own_tx {
             tx.commit()?;
         }

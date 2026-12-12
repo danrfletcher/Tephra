@@ -189,6 +189,7 @@ impl SourceRegistry {
             }
         };
 
+        self.reindex_written_files(&done.announcement.written, "promote");
         let skipped = match done.moved.fix_id {
             Some(fix_id) => self.skipped_links(fix_id),
             None => Vec::new(),
@@ -567,7 +568,7 @@ impl SourceRegistry {
     /// The links of the entry `fix_id` that were left pending because the
     /// file may not be written (a read-only repo, a view-only file) or its
     /// source is offline.
-    fn skipped_links(&self, fix_id: i64) -> Vec<SkippedLink> {
+    pub(crate) fn skipped_links(&self, fix_id: i64) -> Vec<SkippedLink> {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let Ok(rows) = cache.pending_fixes(None, Some(fix_id)) else {
             return Vec::new();

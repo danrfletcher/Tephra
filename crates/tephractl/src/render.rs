@@ -477,9 +477,14 @@ pub fn render_source_promoted_remote(result: &Value) -> String {
     out
 }
 
-/// `source unpromote` success (G12): the source folded back, where it
-/// went and what it took. A line is added only when some linking file is
-/// still waiting for a retry or a person.
+/// `source unpromote` success (G12, PR-11): the source folded back, where it
+/// went and what it took. A promoted repo or Drive folder adds the three
+/// fields of its reply: the path of the clone that was kept (`kept_clone_path`,
+/// only when there was one), each notice (`notices`: the parent's branch won)
+/// and one line for each link file not rewritten (`skipped`, as in a
+/// promote). A line for waiting link fixes is added only when some linking
+/// file is still waiting for a retry or a person and is not one of those.
+/// A local source's reply has none of the three and renders as before.
 pub fn render_source_unpromoted(result: &Value) -> String {
     let name = str_field(result, "name");
     let parent = str_field(result, "parent");
@@ -493,10 +498,39 @@ pub fn render_source_unpromoted(result: &Value) -> String {
         count("units_moved"),
         count("files_changed"),
     ));
-    let deferred = count("deferred");
-    if deferred > 0 {
+    if let Some(path) = result.get("kept_clone_path").and_then(Value::as_str) {
         out.push_str(&format!(
-            "  {deferred} file(s) still need a link fix; see `tephractl fixes`\n"
+            "  clone kept at {path} (moved as it was; Tephra no longer manages it)\n"
+        ));
+    }
+    if let Some(notices) = result.get("notices").and_then(Value::as_array) {
+        for notice in notices.iter().filter_map(Value::as_str) {
+            out.push_str(&format!("  note: {notice}\n"));
+        }
+    }
+    let skipped = result
+        .get("skipped")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !skipped.is_empty() {
+        out.push_str(&format!(
+            "  {} link file(s) not rewritten; they stay pending and are written when they can be:\n",
+            skipped.len()
+        ));
+        for s in &skipped {
+            out.push_str(&format!(
+                "    @{}:{} - {}\n",
+                str_field(s, "source"),
+                str_field(s, "path"),
+                str_field(s, "reason"),
+            ));
+        }
+    }
+    let waiting = count("deferred") - skipped.len() as i64;
+    if waiting > 0 {
+        out.push_str(&format!(
+            "  {waiting} file(s) still need a link fix; see `tephractl fixes`\n"
         ));
     }
     out

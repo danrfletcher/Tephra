@@ -373,7 +373,13 @@ impl PollJob {
                 return Step::Next(None);
             }
         };
-        let full = self.account.full_due(started);
+        let asked = self
+            .hub
+            .full_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.name);
+        let full = self.account.full_due(started) || asked;
         let mut run = Run::default();
         // The newest fix log entry before this poll fixes its renames: a row
         // this poll makes is not tried again by the same poll (E15).

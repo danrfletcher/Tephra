@@ -108,3 +108,21 @@ pub const PROMOTE_ALL: [&str; 16] = [
     NOT_FOUND,
     READ_ONLY,
 ];
+
+/// The repo or folder holds sources promoted out of it: they are folded
+/// back first (`source.unpromote`, PR-11).
+pub const HAS_PROMOTED_CHILDREN: &str = "has_promoted_children";
+
+/// Every reason `source.unpromote` of a repo or a Drive folder answers
+/// beyond the ones every source call has (`unknown_source`), in the order
+/// the "Folding a repo or a Drive folder back" paragraph of
+/// `docs/ARCHITECTURE.md` lists them. `not_promoted` is the existing word for
+/// a source that has no parent (the parent was removed, or it was never
+/// promoted).
+pub const UNPROMOTE_ALL: [&str; 5] = [
+    "not_promoted",
+    SOURCE_OFFLINE,
+    PARENT_INDEXING,
+    QUEUED_UPLOADS,
+    HAS_PROMOTED_CHILDREN,
+];

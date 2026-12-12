@@ -131,6 +131,7 @@ fn the_calls_answer_the_same_over_http_and_websocket() {
             json!({ "unit": "@gdrive:Plan.md", "keep": "mine" }),
         ),
         ("unit.pin", json!({ "unit": "@gdrive:nothing/" })),
+        ("source.unpromote", json!({ "name": GITHUB_SOURCE })),
     ];
     let mut ws = w.d.connect();
     for (method, params) in calls {
@@ -266,4 +267,28 @@ fn the_dropped_reason_word_appears_nowhere_in_crates_or_docs() {
         }
     }
     assert!(files_read > 100, "the scan read {files_read} files only");
+}
+
+/// Every reason of `tephrad::remote::reasons::UNPROMOTE_ALL` is named, in
+/// backticks and in the order the code lists them, in the refusal paragraph
+/// of "Folding a repo or a Drive folder back".
+#[test]
+fn every_unpromote_reason_is_named_in_order_in_the_folding_back_paragraph() {
+    let start = ARCHITECTURE
+        .find("### Folding a repo or a Drive folder back")
+        .expect("the reference has the folding-back section");
+    let section = &ARCHITECTURE[start..];
+    let section = &section[..section.find("\n### Pushes").expect("the next section")];
+    let paragraph = section
+        .split("\n\n")
+        .find(|p| p.starts_with("A refusal changes nothing"))
+        .expect("the refusal paragraph");
+    let mut last = 0;
+    for reason in tephrad::remote::reasons::UNPROMOTE_ALL {
+        let at = paragraph
+            .find(&format!("`{reason}`"))
+            .unwrap_or_else(|| panic!("the paragraph does not name `{reason}`"));
+        assert!(at >= last, "`{reason}` is out of order");
+        last = at;
+    }
 }

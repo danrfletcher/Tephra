@@ -401,6 +401,71 @@ impl From<tephra_cache::RemotePromoteError> for RemotePromoteFailure {
     }
 }
 
+/// A repo or Drive folder promoted out of a whole-account source, to fold
+/// back into it ([`FixEngine::unpromote_remote`], PR-11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteUnpromoteSpec {
+    /// The promoted child.
+    pub name: String,
+    /// The whole-account source it was promoted out of.
+    pub parent: String,
+    /// Where the root goes in `parent`, forward slashes, no trailing slash:
+    /// `owner/repo`, or the Drive folder's path NOW.
+    pub prefix: String,
+    /// What the parent's list says of a whole repo (its default branch
+    /// and whether the account can push); `None` when it could not be read.
+    pub listing: Option<tephra_cache::RepoListing>,
+    /// The child's fetched copies stay behind in its kept git clone, not in
+    /// the parent's cache directory: the items that had a copy are `remote`
+    /// again ([`tephra_cache::NewRemoteUnpromote::copies_left_behind`]).
+    pub copies_left_behind: bool,
+    /// Test-only: the transaction fails after this step (`None` always in
+    /// production).
+    pub fail_after: Option<tephra_cache::RemoteUnpromoteStep>,
+}
+
+/// What [`FixEngine::unpromote_remote`] did.
+pub struct RemoteUnpromoteDone {
+    /// What the one transaction moved.
+    pub moved: tephra_cache::RemoteUnpromoted,
+    /// The log entry as it stands at the end.
+    pub entry: FixEntryWire,
+    /// The files written and the entry, for the one push.
+    pub announcement: FixAnnouncement,
+}
+
+/// Why [`FixEngine::unpromote_remote`] did not fold the child back.
+#[derive(Debug)]
+pub enum RemoteUnpromoteFailure {
+    /// A refusal of the transaction: nothing was written.
+    Refused(tephra_cache::RemoteUnpromoteError),
+    /// The engine failed (or a test hook stopped it).
+    Fix(FixError),
+}
+
+impl From<FixError> for RemoteUnpromoteFailure {
+    fn from(e: FixError) -> Self {
+        RemoteUnpromoteFailure::Fix(e)
+    }
+}
+
+impl From<tephra_cache::CacheError> for RemoteUnpromoteFailure {
+    fn from(e: tephra_cache::CacheError) -> Self {
+        RemoteUnpromoteFailure::Fix(FixError::from(e))
+    }
+}
+
+impl From<tephra_cache::RemoteUnpromoteError> for RemoteUnpromoteFailure {
+    fn from(e: tephra_cache::RemoteUnpromoteError) -> Self {
+        match e {
+            tephra_cache::RemoteUnpromoteError::Cache(c) => {
+                RemoteUnpromoteFailure::Fix(FixError::Cache(c.to_string()))
+            }
+            other => RemoteUnpromoteFailure::Refused(other),
+        }
+    }
+}
+
 /// A promoted source to fold back into its parent
 /// ([`FixEngine::unpromote`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1620,6 +1685,137 @@ impl FixEngine {
         })
     }
 
+    // -- unpromoting a repo or a Drive folder (PR-11) ---------------
+
+    /// Runs a cache call that answers [`tephra_cache::RemoteUnpromoteError`]
+    /// through the writer gate: a busy database is retried, a refusal comes
+    /// back as one.
+    fn remote_unpromote_call<T>(
+        &self,
+        gate: &crate::writer_gate::WriterGate,
+        mut call: impl FnMut() -> Result<T, tephra_cache::RemoteUnpromoteError>,
+    ) -> Result<T, RemoteUnpromoteFailure> {
+        use tephra_cache::RemoteUnpromoteError;
+        let out = crate::registry::retry_cache_on_busy(gate, || match call() {
+            Ok(v) => Ok(Ok(v)),
+            Err(RemoteUnpromoteError::Cache(e)) => Err(e),
+            Err(refusal) => Ok(Err(refusal)),
+        })
+        .map_err(|e| RemoteUnpromoteFailure::Fix(FixError::Cache(e.to_string())))?;
+        out.map_err(RemoteUnpromoteFailure::Refused)
+    }
+
+    /// Folds a repo or a Drive folder that was promoted out of a
+    /// whole-account source back into it, in the order
+    /// [`FixEngine::promote_remote`] uses:
+    ///
+    /// 1. the pending list is worked out against the cache as it WILL be
+    ///    ([`Cache::simulate_remote_unpromote`], always rolled back), then
+    ///    ONE transaction ([`Cache::begin_remote_unpromote`]) moves every
+    ///    row back, deletes the child's rows and writes the log entry (kind
+    ///    `unpromote`) and that list;
+    /// 2. `after_commit` runs (the caller moves the cached files back and
+    ///    starts the parent's poll), then
+    /// 3. every pending file is rewritten by the same write loop as any
+    ///    fix. A file of a read-only repo, a view-only Drive file or an
+    ///    offline source is not written and no write request is made for
+    ///    it: its row waits (`pending`) for a later retry.
+    pub fn unpromote_remote(
+        &self,
+        spec: &RemoteUnpromoteSpec,
+        after_commit: &dyn Fn(&tephra_cache::RemoteUnpromoted),
+    ) -> Result<RemoteUnpromoteDone, RemoteUnpromoteFailure> {
+        use tephra_cache::NewRemoteUnpromote;
+
+        let _guard = self.lock();
+        let cache = self.open()?;
+        let gate = crate::writer_gate::for_path(&self.cache_path);
+        let now = self.clock.now();
+        if cache.get_source(&spec.parent)?.is_none() {
+            return Err(
+                FixError::Refused(format!("source {} is not registered", spec.parent)).into(),
+            );
+        }
+        let as_folder = UnpromoteSpec {
+            name: spec.name.clone(),
+            parent: spec.parent.clone(),
+            folder: spec.prefix.clone(),
+        };
+        let first_log = NewFixLog {
+            created_at: now,
+            kind: KIND_UNPROMOTE.to_string(),
+            status: STATUS_APPLIED.to_string(),
+            old_source: Some(spec.name.clone()),
+            old_path: Some(format!("@{}:", spec.name)),
+            new_source: Some(spec.parent.clone()),
+            new_path: Some(spec.prefix.clone()),
+            files_changed: 0,
+            detail_json: None,
+        };
+        let plan = NewRemoteUnpromote {
+            name: &spec.name,
+            parent: &spec.parent,
+            prefix: &spec.prefix,
+            listing: spec.listing.as_ref(),
+            created_at: now,
+            log: &first_log,
+            pending: &[],
+            copies_left_behind: spec.copies_left_behind,
+            fail_after: None,
+        };
+        let rows = self.remote_unpromote_call(&gate, || {
+            cache.simulate_remote_unpromote(&plan, |after| unpromote_rows(after, &as_folder))
+        })??;
+
+        let files: BTreeSet<&(String, String)> = rows.iter().map(|r| &r.file).collect();
+        let detail = FixDetail {
+            files: files
+                .iter()
+                .map(|(s, p)| FileEntry::pending(s, p))
+                .collect(),
+            ..FixDetail::default()
+        };
+        let pending: Vec<NewPendingFix> = rows
+            .iter()
+            .map(|r| NewPendingFix {
+                source: r.file.0.clone(),
+                file_path: r.file.1.clone(),
+                old_source: Some(spec.name.clone()),
+                old_path: Some(r.old.clone()),
+                new_source: Some(spec.parent.clone()),
+                new_path: Some(r.new.clone()),
+            })
+            .collect();
+        let log = NewFixLog {
+            status: overall_status(&detail.files).to_string(),
+            detail_json: Some(detail.to_json()),
+            ..first_log.clone()
+        };
+        let real = NewRemoteUnpromote {
+            log: &log,
+            pending: &pending,
+            fail_after: spec.fail_after,
+            ..plan
+        };
+        let begun = self.remote_unpromote_call(&gate, || cache.begin_remote_unpromote(&real))?;
+        if self.stop_after_promote_commit {
+            return Err(FixError::Stopped.into());
+        }
+        after_commit(&begun);
+        if self.fail_after_promote_reown {
+            return Err(FixError::Cache(
+                "injected failure after the unpromote moved its rows".to_string(),
+            )
+            .into());
+        }
+        let (entry, announcement) = self.run_fix(&cache, begun.fix_id)?;
+        Ok(RemoteUnpromoteDone {
+            moved: begun,
+            entry,
+            announcement,
+        })
+    }
+
     // -- renaming a source ------------------------------------------
 
     /// Renames the source `spec.old_name` to `spec.new_name` (G13) and
@@ -1843,8 +2039,11 @@ impl FixEngine {
             return Ok(None);
         }
         // A remote source that is offline is no different for the links a
-        // promote left to rewrite: no request is made, the row waits (PR-9).
-        if promoted_row(cache, &row)? && self.remote_offline(cache, &row.source)? {
+        // promote or a remote unpromote left to rewrite: no request is
+        // made, the row waits (PR-9, PR-11).
+        if (promoted_row(cache, &row)? || remote_unpromote_row(cache, &row)?)
+            && self.remote_offline(cache, &row.source)?
+        {
             summary.skipped_offline += 1;
             return Ok(None);
         }
@@ -1962,7 +2161,7 @@ impl FixEngine {
                     links,
                 }),
             )
-        } else if row.source == target_source {
+        } else if row.source == target_source && !remote_unpromote_row(cache, &row)? {
             (
                 file_edges(graph, &old_id, &new_id, &file_id),
                 RewriteMode::Move(MoveRewrite::NewSource {
@@ -1970,9 +2169,15 @@ impl FixEngine {
                     bare_resolves: spelling.plain_bare(),
                 }),
             )
-        } else if promoted_row(cache, &row)? && remote_promote_root(cache, &target_source)? {
+        } else if (promoted_row(cache, &row)? && remote_promote_root(cache, &target_source)?)
+            || remote_unpromote_row(cache, &row)?
+        {
             // The links into a repo or a Drive folder that became a source
-            // keep the spelling they had, extension included (PR-9).
+            // (or that went back into the account's) keep the spelling they
+            // had, extension included (PR-9, PR-11). A file of the parent
+            // that names a folded-back repo or folder gets the full
+            // `@parent:<prefix>/x` spelling too, so a round trip changes
+            // nothing but the source of the link.
             (
                 file_edges(graph, &old_id, &new_id, &file_id),
                 RewriteMode::Move(MoveRewrite::OldSourceKeepingExt {
@@ -2055,12 +2260,12 @@ impl FixEngine {
         let Some(id) = row.fix_id else {
             return Ok(false);
         };
-        // A rename, and a promote of a repo or folder of a whole-account
-        // source (PR-9): a file of a remote source is never written on
-        // disk, whatever the entry is for.
-        Ok(cache
-            .get_fix_log(id)?
-            .is_some_and(|entry| entry.kind == KIND_RENAME || entry.kind == KIND_PROMOTE))
+        // A rename, and a promote or an unpromote of a repo or folder of a
+        // whole-account source (PR-9, PR-11): a file of a remote source is
+        // never written on disk, whatever the entry is for.
+        Ok(cache.get_fix_log(id)?.is_some_and(|entry| {
+            entry.kind == KIND_RENAME || entry.kind == KIND_PROMOTE || entry.kind == KIND_UNPROMOTE
+        }))
     }
 
     /// Whether `source` is a remote source that says it is offline
@@ -2855,6 +3060,24 @@ fn promoted_row(cache: &Cache, row: &PendingFixRow) -> Result<bool, FixError> {
     Ok(cache
         .get_fix_log(fix_id)?
         .is_some_and(|e| e.kind == KIND_PROMOTE))
+}
+
+/// Whether the pending row belongs to the unpromote of a repo or a Drive
+/// folder (PR-11): an `unpromote` entry whose parent is a remote source.
+fn remote_unpromote_row(cache: &Cache, row: &PendingFixRow) -> Result<bool, FixError> {
+    let Some(fix_id) = row.fix_id else {
+        return Ok(false);
+    };
+    let Some(entry) = cache
+        .get_fix_log(fix_id)?
+        .filter(|e| e.kind == KIND_UNPROMOTE)
+    else {
+        return Ok(false);
+    };
+    match entry.new_source {
+        Some(parent) => Ok(cache.remote_source(&parent)?.is_some()),
+        None => Ok(false),
+    }
 }
 
 /// The folder of the parent a pending row's fix folded a promoted source

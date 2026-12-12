@@ -197,6 +197,42 @@ fn delete_remote_source_is_idempotent_and_removes_rows_a_crash_left_without_a_so
 }
 
 #[test]
+fn delete_remote_source_drops_the_promoted_root_rows_of_its_children_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    seed_remote(&cache, "parent", "github");
+    seed_remote(&cache, "child", "github");
+    seed_remote(&cache, "other-child", "github");
+    seed_remote(&cache, "stranger", "github");
+    cache
+        .connection()
+        .execute_batch(
+            "UPDATE remote_promoted_roots SET parent_source = 'parent' WHERE source IN ('child', 'other-child');",
+        )
+        .unwrap();
+
+    cache.delete_remote_source("parent").unwrap();
+
+    // The children are top-level sources now: no row names the parent, so a
+    // source added under its name later is not taken for it.
+    assert_eq!(
+        count(&cache, "remote_promoted_roots", "parent_source", "parent"),
+        0
+    );
+    for kept in ["child", "other-child"] {
+        assert_eq!(count(&cache, "remote_promoted_roots", "source", kept), 0);
+        // ...and nothing else of theirs went.
+        assert_eq!(count(&cache, "remote_items", "source", kept), 2, "{kept}");
+        assert_eq!(count(&cache, "remote_sources", "name", kept), 1, "{kept}");
+    }
+    assert_eq!(
+        count(&cache, "remote_promoted_roots", "source", "stranger"),
+        1,
+        "a root of another parent stays"
+    );
+}
+
+#[test]
 fn delete_remote_source_is_all_or_nothing() {
     // Whichever table the delete cannot write (the one it reaches last, one
     // in the middle, or any of the three whole-account tables), nothing

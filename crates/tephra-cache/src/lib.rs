@@ -32,6 +32,7 @@ mod remote_ops;
 mod remote_pins;
 mod remote_promote;
 mod remote_sync;
+mod remote_unpromote;
 mod remote_unsent;
 mod remote_upload;
 mod schema;
@@ -89,6 +90,9 @@ pub use remote_sync::{
     decode_cursor, encode_cursor, is_kept_deleted, PollState, ITEM_STATE_NEEDS_ATTENTION,
     REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE, STATUS_AUTH_REQUIRED,
     STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
+};
+pub use remote_unpromote::{
+    NewRemoteUnpromote, RemoteUnpromoteError, RemoteUnpromoteStep, RemoteUnpromoted, RepoListing,
 };
 pub use remote_unsent::UnsentWork;
 pub use remote_upload::{

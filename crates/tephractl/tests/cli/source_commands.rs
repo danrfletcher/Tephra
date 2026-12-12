@@ -562,6 +562,47 @@ fn source_unpromote_says_when_a_link_fix_is_still_waiting() {
 }
 
 #[test]
+fn source_unpromote_of_a_repo_prints_the_kept_clone_the_notice_and_each_skipped_link() {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_unpromote_kept_clone"),
+    }]);
+    let client = client_for(&server);
+
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(&unpromote_command(), false, &client, &mut stdin);
+
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        load_expected("source_unpromote_kept_clone_rendered")
+    );
+    assert_eq!(outcome.stderr, "");
+    // The skipped link is not also counted as "still needs a link fix".
+    assert!(!outcome.stdout.contains("still need a link fix"));
+}
+
+#[test]
+fn source_unpromote_of_a_repo_without_a_clone_prints_no_clone_line() {
+    let mut body = load_fixture("source_unpromote_kept_clone");
+    body["result"]["kept_clone_path"] = serde_json::Value::Null;
+    body["result"]["notices"] = serde_json::json!([]);
+    body["result"]["skipped"] = serde_json::json!([]);
+    body["result"]["deferred"] = serde_json::json!(0);
+    let server = MockServer::start(vec![Behavior::Respond { status: 200, body }]);
+    let client = client_for(&server);
+
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(&unpromote_command(), false, &client, &mut stdin);
+
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "Unpromoted the source \"tephra\" (its files are \"danrfletcher/Tephra\" in \"gh\" again)\n  files moved: 31, files with links rewritten: 3\n"
+    );
+}
+
+#[test]
 fn source_unpromote_refusals_exit_non_zero_and_show_the_reason_verbatim() {
     for (reason, message) in [
         (

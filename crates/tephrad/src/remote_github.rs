@@ -176,10 +176,15 @@ pub struct RemoteHub {
     /// What the add of a whole-Drive source learned from its listing, for
     /// the poller started right after it (taken once, by name).
     pub(crate) whole_seeds: Mutex<HashMap<String, crate::remote_drive::WholeMemory>>,
+    /// Whole-account sources whose next poll is a full list whatever the
+    /// clock says (a repo was folded back into one: PR-11), taken once.
+    pub(crate) full_requests: Mutex<std::collections::HashSet<String>>,
     /// The pin downloads running now (PR-12), one per source.
     pub(crate) pin_jobs: crate::remote::pin::PinJobs,
     /// What the removal of a source (PR-13) shares with its workers.
     pub(crate) removal: crate::remote::remove::Removal,
+    /// The test-only seams of a remote unpromote (PR-11).
+    pub(crate) unpromote_hooks: crate::remote::unpromote::Hooks,
     /// The registry the pin downloads fetch through: set by
     /// [`SourceRegistry::set_remote_hub`]. Weak, so the hub never keeps a
     /// registry alive.
@@ -262,8 +267,10 @@ impl RemoteHub {
             drive_watchers: Mutex::new(HashMap::new()),
             resolve_lock: Mutex::new(()),
             whole_seeds: Mutex::new(HashMap::new()),
+            full_requests: Mutex::new(std::collections::HashSet::new()),
             pin_jobs: Mutex::new(HashMap::new()),
             removal: crate::remote::remove::Removal::default(),
+            unpromote_hooks: crate::remote::unpromote::Hooks::default(),
             registry: std::sync::OnceLock::new(),
         })
     }
@@ -844,6 +851,7 @@ impl SourceRegistry {
     pub fn resume_remote_sources(&self) {
         if let Some(hub) = self.remote.get() {
             // A removal cut short between its two deletes (PR-13).
+            self.complete_remote_unpromotes();
             self.remove_orphan_remote_dirs(hub);
             // A promote of a repo or folder cut off before its cached files
             // moved (PR-9).

@@ -60,7 +60,7 @@ JSON-RPC 2.0 over HTTP (`POST /rpc`) and WebSocket (`GET /rpc`) on `127.0.0.1:48
 - A GitHub source's git clone (G13, G15, E12, E23). Tephra never creates a clone: when Dan has made one himself at `<data_dir>/remote/<source>/clone/` (a `.git` directly in it, not a link), the daemon looks after it; a `clone/` without a `.git` is the plain cache above and none of this applies. The numbers: `source.list` and `unit.list` carry `not_pushed` (the files that differ from the remote tip) and `behind` (commits of the tracked branch the clone lacks), both left out of `unit.list` and 0 in `source.list` for a source with no clone. `not_pushed` counts every file Dan changed since the merge base of his HEAD and the tip: edits (staged or not), new files, deleted files, and files that exist only in unpushed commits; a file edited and committed counts once, and an untracked file that is byte for byte the tip's own does not count (decided from one `git diff --raw` of HEAD and the tip: no git call per file, so 10,000 new files count in well under 5 s). Each counted file has item state `not_pushed` (precedence `needs_attention` > `not_pushed` > `downloading` > `pinned` > `cached` > `remote`; a `pending_upload`, `downloading` or other-reason `needs_attention` file keeps its own state), and goes back to `pinned`, `cached` or `remote` when its content is the tip's again. `tephractl source list` prints `<name>: N changes not pushed` (`1 change not pushed` for one, no line for 0) and `<name>: behind by N` under the source. The count is redone after every sync (the 60 s poll, whether or not the API poll found anything) and about 250 ms to 1 s after a save in the clone (the watcher's debounce; events under `.git` are dropped), and it survives a restart in the `remote_clone_state` table. The pull rules, on every sync: `git fetch` of the tracked branch (it writes only inside `.git`); then, ONLY when the clone is on the tracked branch, clean (no tracked edit, no untracked file) and strictly behind (behind, not ahead), `git merge --ff-only --no-overwrite-ignore` (git then also refuses to replace one of Dan's ignored files, such as a `.env` upstream starts tracking; the pass leaves it, and the clone stays behind), after which cached files hold the new content, the listing updates and `graph:changed` goes out. In every other state (local commits, edits, untracked files, ahead and behind, another branch) nothing in the clone moves: the working tree, index, HEAD, branch and reflog are exactly as they were, and `source list` shows `behind by N`. When both sides have commits the other lacks, the source stays `active` and carries the note `the clone and GitHub have diverged; ... run `git pull --rebase` in the clone yourself`: that note is the only guidance, Tephra merges and rebases nothing, and `git rev-list --merges` stays empty. A file changed on both sides since the merge base is `needs_attention` with the reason `changed locally and on GitHub; run `git pull --rebase` in the clone yourself ...`; a file changed on one side keeps its normal state. A force-push (the tip recorded at the last good pass is not an ancestor of the new tip, whether the branch was replaced or moved back so the new tip is an ancestor of the old one) is never pulled, whatever the clone's state: the source goes `needs_attention` with the reason `history rewritten on GitHub; ... run `git pull --rebase` yourself ...`, nothing in the clone is touched, and the old tip stays recorded so the flag stays until Dan's own git moves the clone off the old history (HEAD no longer holds the old tip and is the new tip or has it below his commits). A clone that is not on the tracked branch, a failed fetch (`offline` or `auth_required` with a reason starting `git fetch failed:`; the last counts are kept) and a clone in the middle of a rebase, merge, cherry-pick or revert (or holding `index.lock`: that pass is skipped) are told the same way or left alone. These statuses are written only over `active` or over a status this pass wrote, so the poller's own statuses and this pass never overwrite each other, and a poll that sees a file deleted on GitHub never deletes a file in a clone. Tephra never commits, pushes, rebases, resets, stashes, checks out or force-fetches: the only git commands the daemon runs are `fetch`, `rev-parse`, `rev-list`, `merge-base`, `diff`, `status`, `ls-files` and `merge --ff-only --no-overwrite-ignore <ref>`, checked against an allowlist before a process starts (`crates/tephrad/src/remote/clone_state.rs`), with no token on any command line (git uses the clone's own `origin` and credential helper). A `git` program other than the one on the path is a test hook only.
 - `source.promote` (`{name, root}`): a folder strictly inside a registered source becomes the source `name`. `root` is made canonical like `source.register`'s (a symlink out of the parent is refused as `not_inside_a_source`). Ownership of a file is the deepest registered root containing it, so the folder's files leave the parent and the parent never scans, watches or lists the folder again (the `promoted_roots` table, which a cache rebuild never drops, says which folders a source gave up). It works at any depth and for a folder inside an Obsidian vault; a folder that already holds a promoted source is fine, and that source stays its own. The order is fixed: one transaction writes the registry row, the exclusion, the fix-log entry (kind `promote`: `old` is the folder's path in the parent, `new` is `@name:`) and the pending list of every link that has to change; then the cached units are re-owned in place (no file is ever in two sources); then each file is rewritten by the same write loop as any fix, with no approval step (a link that crosses the new border gains or changes its `@source:` prefix, and one inside the folder spelled from the parent's root becomes relative to the new root, shortest unique; anchors and aliases stay; only wikilinks change); then the new source is scanned and watched and ONE `graph:changed` goes out, with `sources_changed: [{kind: "promoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start (the rows are re-owned, then the pending list is retried). A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `is_a_source_root`, `not_inside_a_source`, `not_a_folder`, `not_readable`, `source_offline`, `invalid_name` or `name_taken` (compared without regard to case). `source.register` still refuses a root nested in, or above, a registered one: promote is the only way to nest. The reply is `{name, root, parent, folder, units_moved, files_changed, deferred, status}`. `tephractl source promote <name> <path>` calls it. Given `{name, source, folder}` instead of `{name, root}` it promotes a repo or a Drive folder of a whole-account source: see [Promoting a repo or a Drive folder](#promoting-a-repo-or-a-drive-folder). Both shapes, neither, or only one of `source` and `folder` is `invalid_params`.
 - `source.unregister` (`{name, force?}`) of a GitHub or Drive source (atlas-27 PR-13): the daemon decides. It looks at the clone (a pass that makes no request) or the Drive cache as they are on disk, and counts what the remote does not have, the same rows `source.list` shows: `not_pushed` (GitHub), `pending_upload` (a Drive item or a queued upload) and `needs_attention` (a Drive conflict holding the person's version). Without `force` a non-zero count is refused with nothing changed and no event: a `SOURCE_ERROR` whose `data` is `{reason: "unsent_work", not_pushed, pending_upload, needs_attention}`. `force` must be the JSON boolean `true` (or `false`, or absent); any other value is invalid params and nothing is removed. After the first look the source's workers are paused (no poll request, no upload, downloads stop at their next chunk, clone passes wait on the clone lock) and the count is taken again just before the delete, so an edit saved in between is refused and survives. Then, in order: `remote/<name>/` is deleted (a link in it is unlinked, never followed; a failure leaves the source whole so a retry finishes), the watchers stop, every row of the source goes in ONE transaction (`remote_sources`, `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`, `remote_copy_stamps`, `remote_copy_revisions`, `remote_clone_state`, `remote_clone_fixes`, and the whole-account tables `remote_source_options`, `remote_account_repos` and `remote_promoted_roots`; a whole-account GitHub source writes the first two, and `source.promote` of a repo or a Drive folder writes the third), the hub's in-memory state for the name is dropped (a source added again under it starts fresh and is served by a new poller), and ONE `graph:changed` carries `sources_changed: [{kind: "removed", name}]`. A removal makes no request to GitHub or Drive (offline or `auth_required` too), never runs a writing `git` command (a clone is discarded by deleting its directory), and never touches the credential store. At start-up a directory under `remote/` that no source owns (a removal cut short) is deleted. Local sources are unchanged; `force` does nothing for them. `tephractl source remove <name> [--force]` calls it.
-- `source.unpromote` (`{name}`): the reverse of `source.promote`. The promoted source `name` folds back into the source it was promoted out of, and the link rewrite goes the other way. The order is the promote's, with one difference: ONE transaction writes the fix-log entry (kind `unpromote`: `old` is `@name:`, `new` is the folder's path in the parent) and the pending list of every link that has to change, moves the cached files back to the parent under the folder, and removes the source's registry row, its `promoted_roots` row and the parent's exclusion of the folder (a file row cannot outlive its source, so the move is inside the transaction, not after it); then the promoted source's watcher stops and the parent's reads the folder again; then each file is rewritten by the same write loop as any fix, with no approval step (a link that crossed the border returns to `@parent:full/path` or to a shortest-unique name within one source; a link inside the folder loses the `@parent:` prefix, and one spelled from the folder's root becomes relative to the parent's root; anchors and aliases stay; only wikilinks change); then ONE `graph:changed` goes out, with `sources_changed: [{kind: "unpromoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start from the pending list. A source that was itself promoted out of `name` stays promoted and becomes a child of `name`'s parent. A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `unknown_source`, `not_promoted` (a normally registered source, or a promoted one whose parent was unregistered: it is top-level) or `source_offline` (the parent is offline). `source.unregister` of a promoted source does exactly this (same rewrites, same log entry, same push); of any other source it only deletes its rows, and an unregistered parent leaves the sources promoted out of it as independent top-level sources, with no rewrites. The reply is `{name, parent, folder, units_moved, files_changed, deferred, status}`. It is not an undo: the `promote` entry stays in the fix log, `unpromote` is a second entry above it, and there is no method that undoes or reverts a fix. `tephractl source unpromote <name>` calls it.
+- `source.unpromote` (`{name}`): the reverse of `source.promote`. The promoted source `name` folds back into the source it was promoted out of, and the link rewrite goes the other way. The order is the promote's, with one difference: ONE transaction writes the fix-log entry (kind `unpromote`: `old` is `@name:`, `new` is the folder's path in the parent) and the pending list of every link that has to change, moves the cached files back to the parent under the folder, and removes the source's registry row, its `promoted_roots` row and the parent's exclusion of the folder (a file row cannot outlive its source, so the move is inside the transaction, not after it); then the promoted source's watcher stops and the parent's reads the folder again; then each file is rewritten by the same write loop as any fix, with no approval step (a link that crossed the border returns to `@parent:full/path` or to a shortest-unique name within one source; a link inside the folder loses the `@parent:` prefix, and one spelled from the folder's root becomes relative to the parent's root; anchors and aliases stay; only wikilinks change); then ONE `graph:changed` goes out, with `sources_changed: [{kind: "unpromoted", name}]` and the entry in `fixes`. A kill after the transaction is finished at the next start from the pending list. A source that was itself promoted out of `name` stays promoted and becomes a child of `name`'s parent. A refusal changes nothing and sends nothing; it is a `SOURCE_ERROR` whose `data.reason` is `unknown_source`, `not_promoted` (a normally registered source, or a promoted one whose parent was unregistered: it is top-level) or `source_offline` (the parent is offline). `source.unregister` of a promoted source does exactly this (same rewrites, same log entry, same push); of any other source it only deletes its rows, and an unregistered parent leaves the sources promoted out of it as independent top-level sources, with no rewrites. The reply is `{name, parent, folder, units_moved, files_changed, deferred, status}`. It is not an undo: the `promote` entry stays in the fix log, `unpromote` is a second entry above it, and there is no method that undoes or reverts a fix. `tephractl source unpromote <name>` calls it. A source promoted out of a whole-account GitHub or a whole-Drive source folds back as described under "Folding a repo or a Drive folder back" in the remote reference, and its reply has `kept_clone_path`, `notices` and `skipped` as well.
 - `source.rename` (`{name, new_name}`): the source `name` is called `new_name` from now on, and every `@name:` link in every source is rewritten to `@new_name:`. It works for a normal source and for a promoted one. The order is the promote's: validate (a refusal changes nothing and sends nothing); pause the watchers; then ONE transaction renames the registry row and everything the cache holds by name (the `promoted_roots` rows and the pending list), writes the fix-log entry (kind `source_rename`: `old` is `@name:`, `new` is `@new_name:`) and stores the pending list of every file with a link to rewrite, so a kill after it is finished at the next start; the units and scan state belong to the source by id and do not move, so every `unit.list` and `source.list` id reads `@new_name:` at once and `@name:` no longer resolves; the source's watcher moves to the new name; then each file is rewritten by the same write loop as any fix, with no approval step; then ONE `graph:changed` goes out, with `sources_changed: [{kind: "renamed", name: new_name, old_name: name}]` and the entry in `fixes`. Only the prefix of a link changes: wikilinks, embeds (`![[@name:...]]`), frontmatter-property links and block links (`[[@name:path#^id]]`, anchor kept) are all rewritten, an alias is kept, a link in a code file changes in its comment text only, and a plain Markdown link or any prose around a link is never touched. A document (PDF, Word, PowerPoint) is never written: its links are logged `needs_manual_fix`. A file that is read-only, changed under the write loop, or in an unwritable folder is left (or retried, with bounded back-off) and the reply is `partial` with `deferred` set; the other files are rewritten. The rename's own writes are recorded as Tephra's own (path, size, mtime), so they start no watcher fix and no second log entry. `source.rename` to the source's own name is a success that does nothing: no rewrite, no log entry, no push. Rename, promote, unpromote and every other fix are serialised by one gate, never interleaved. The reply is `{name, new_name, files_changed, deferred, status}`. `tephractl source rename <old> <new>` calls it.
 - Refusals (G14). Every refusal of `source.register`, `source.promote`, `source.unpromote` and `source.rename` is a `SOURCE_ERROR` (-32011) with a plain-English sentence in `error.message` and a stable string in `error.data.reason`, the same over HTTP and WebSocket. A client matches `data.reason`: `invalid_name`, `name_taken`, `not_inside_a_source`, `is_a_source_root`, `not_a_folder`, `source_offline`, `nested_source`, `unknown_source` or `not_promoted` (`source.register` and `source.promote` also answer `not_readable` for a root or folder they cannot read). `source.rename` can answer `invalid_name`, `name_taken`, `unknown_source` and `source_offline`; `source.promote` the path reasons and the name reasons; `source.unpromote` `unknown_source`, `not_promoted` and `source_offline`; only `source.register` answers `nested_source` (a root inside, or above, a registered one) or `is_a_source_root` (the same root). A new name is not empty, at most 64 characters, has no whitespace or control character, none of `/ \ @ : # ^ | [ ] *`, and is not `.` or `..`; it is compared without regard to case with every existing name, so `Notes` is taken when `notes` exists. The name rules apply to a new name only: a source registered under a name that breaks them is never re-checked, and can be renamed away. A refusal changes nothing: the registry, the cache, the files, the fix log and the pushes are as they were.
 - `unit.resolve_link`, `graph.get_backlinks`, `graph.get_forward_links`, `graph.get_edges`
@@ -1528,7 +1528,7 @@ A linking file that may not be written is skipped, not forced: a file in a repo 
 
 A promoted repo that is deleted or hidden from the token (GitHub answers 404 or 403 for the repo's ref), and a promoted Drive folder that is put in the bin or is gone from the account (deleted, or no longer shared: the changes feed says it was removed, or a re-list cannot find it), set the CHILD to `needs_attention` with a `status_reason` that names it and says nothing was removed. The child keeps its rows, units and cached files, and the Drive child applies none of that poll's changes (its feed position is not moved, so the folder coming back is read as one ordinary poll and the child returns to `active`); the parent is untouched: same status, same rows, and it goes on polling. A promoted Drive folder that is renamed, or moved under another folder, keeps working (it is followed by its id), is not listed again in the parent under either name and stays excluded after a restart.
 
-A refusal changes nothing, makes no request and sends nothing. It is a `SOURCE_ERROR` whose `data.reason` is one of: `bare_owner` (an owner and no repo), `my_drive_root`, `shared_drives_root` or `shared_with_me_root` (the whole of it is not one folder), `not_a_folder` (a file), `parent_indexing` (the whole-account source is still reading its first index), `source_offline` (it is offline), `queued_uploads` (the root holds edits waiting to be uploaded), `invalid_name`, `name_taken` (compared without regard to case, against local and remote sources), `already_promoted` (the root is a source already, or inside one), `covers_promoted` (the folder holds a promoted source), `not_whole_account` (`source` is no whole-account source), `invalid_folder` and `not_found` (the repo or folder is not there). `tephractl source promote <name> @<parent>:<folder>` calls it and prints the counts and one line for each skipped link; `--json` prints the reply. Not part of this call: undoing a remote promote, and adopting or covering a repo (a later change).
+A refusal changes nothing, makes no request and sends nothing. It is a `SOURCE_ERROR` whose `data.reason` is one of: `bare_owner` (an owner and no repo), `my_drive_root`, `shared_drives_root` or `shared_with_me_root` (the whole of it is not one folder), `not_a_folder` (a file), `parent_indexing` (the whole-account source is still reading its first index), `source_offline` (it is offline), `queued_uploads` (the root holds edits waiting to be uploaded), `invalid_name`, `name_taken` (compared without regard to case, against local and remote sources), `already_promoted` (the root is a source already, or inside one), `covers_promoted` (the folder holds a promoted source), `not_whole_account` (`source` is no whole-account source), `invalid_folder` and `not_found` (the repo or folder is not there). `tephractl source promote <name> @<parent>:<folder>` calls it and prints the counts and one line for each skipped link; `--json` prints the reply. Not part of this call: adopting or covering a repo (a later change). Undoing a remote promote is `source.unpromote`, below.
 
 `source.promote` of a folder of a repo, as the daemon answers it (the repo `danrfletcher/atlas` has `docs/`; the child is a GitHub source of the whole repo whose `subpath` is `docs`). The folder `doc` is only part of a name, and is refused:
 
@@ -1609,6 +1609,187 @@ The row of that child in `source.list`: it has no clone slot, so it has no `git_
     "status": "active"
   },
   "sample": "source.list row: a folder of a repo"
+}
+```
+
+### Folding a repo or a Drive folder back
+
+`source.unpromote` with `{name}` is the reverse of `source.promote` for a source that a promote made out of a whole-account GitHub source or a whole-Drive source (a whole repo, a folder of a repo, or a Drive folder). The child's items, units, pins, cached files, copy stamps and revisions, and its clone state, fold back into the parent under the prefix they had (`<owner>/<repo>/` on GitHub, the folder's path on Drive), every row keeping its id, so no link, tag or block moves. A Drive folder goes back under its path NOW: a folder renamed or moved since the promote folds back where it is, not where it was. The child's `remote_sources`, `remote_promoted_roots` and cursor rows go, and the parent lists the repo or folder again at its next poll (the next poll is a full list). Links are rewritten by the same write loop as any fix, in ONE entry of kind `unpromote`: `[[@alpha-src:docs/setup.md]]` becomes `[[@gh:danrfletcher/alpha/docs/setup.md]]`, a link inside the child that was spelled from its root keeps that spelling, and anchors, aliases, block IDs and the extension a link was spelled with stay. A promote followed by an unpromote changes nothing but link spans. A linking file that may not be written is skipped as in a promote and listed in `skipped: [{source, path, reason}]`; its row stays pending. ONE `graph:changed` carries `sources_changed: [{kind: "unpromoted", name}]` and the entry in `fixes`.
+
+The clone is the person's, so it is MOVED and nothing else: a rename of `remote/<child>/clone` to `remote/<parent>/kept-clones/<repo>`, with `-2`, `-3` and so on added to the name when it is taken, so nothing is overwritten. Tephra runs no git command in it, resets nothing, deletes nothing (a dirty clone, with edits that are not committed, commits that are not pushed, a stash or other branches, moves byte for byte and does not block the call), and from then on it does not manage it: no fetch, no watcher, no row. `kept_clone_path` is its absolute path, and `tephractl` prints it; it is `null` when the child had no clone (a Drive folder, a folder of a repo, or a repo that was never cloned), and then no `kept-clones` folder is made. `source.remove` of the parent, and the start-up sweep of directories no source owns, never delete `kept-clones` or any directory that holds a `.git`. A kill before the move changes nothing; a kill after the move and before the transaction is undone at the next start (the clone goes back); a kill after the transaction is finished at the next start; the clone is in exactly one place at every step, and a failure after the move moves it back.
+
+If the child followed another branch than the parent's default branch, the parent's wins, the repo goes back on its default branch, and `notices` says so. The reply is `{name, parent, folder, units_moved, files_changed, deferred, status, kept_clone_path, notices, skipped}`: the fields of the local call and the three new ones, and a local source's reply is unchanged.
+
+A refusal changes nothing, moves nothing, sends nothing and makes no request: it is a `SOURCE_ERROR` whose `data.reason` is one of, in the order they are checked: `not_promoted` (the parent is gone or was never one), `source_offline` (the parent is offline), `parent_indexing` (it is still reading its first index), `queued_uploads` (the child holds edits waiting to be uploaded; the message gives the count) and `has_promoted_children` (a source was promoted out of the child; the message names each, and it must be folded back first). `tephractl source unpromote <name>` calls it and prints the counts, the kept clone's path, each notice and one line for each skipped link; `--json` prints the reply. Not part of this call: adopting or covering a repo (a later change).
+
+`source.unpromote` of a folder of a repo:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-docs"
+    }
+  },
+  "response": {
+    "result": {
+      "deferred": 0,
+      "files_changed": 0,
+      "folder": "danrfletcher/atlas/docs",
+      "kept_clone_path": null,
+      "name": "atlas-docs",
+      "notices": [],
+      "parent": "account",
+      "skipped": [],
+      "status": "applied",
+      "units_moved": 1
+    }
+  },
+  "sample": "source.unpromote: a folder of a repo"
+}
+```
+
+A refusal, with edits waiting to be uploaded (the clone is not touched):
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "queued_uploads"
+      },
+      "message": "1 edit(s) in \"atlas-src\" are queued for upload: wait until they are sent"
+    }
+  },
+  "sample": "source.unpromote refused: queued_uploads"
+}
+```
+
+A refusal, with the parent offline:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "source_offline"
+      },
+      "message": "\"account\" is offline: fold \"atlas-src\" back when it is back"
+    }
+  },
+  "sample": "source.unpromote refused: source_offline"
+}
+```
+
+A refusal, with the parent still reading its first index:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "parent_indexing"
+      },
+      "message": "\"account\" is still reading its first index: fold \"atlas-src\" back when it is done"
+    }
+  },
+  "sample": "source.unpromote refused: parent_indexing"
+}
+```
+
+A refusal, with a source that was promoted out of the child:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "has_promoted_children"
+      },
+      "message": "\"atlas-src\" holds the promoted source(s) \"atlas-guide\": fold them back first"
+    }
+  },
+  "sample": "source.unpromote refused: has_promoted_children"
+}
+```
+
+A whole repo with a clone: the clone is where `kept_clone_path` says, and the repo is back in `account`:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "atlas-src"
+    }
+  },
+  "response": {
+    "result": {
+      "deferred": 0,
+      "files_changed": 0,
+      "folder": "danrfletcher/atlas",
+      "kept_clone_path": "/data/tephra/remote/account/kept-clones/atlas",
+      "name": "atlas-src",
+      "notices": [],
+      "parent": "account",
+      "skipped": [],
+      "status": "applied",
+      "units_moved": 4
+    }
+  },
+  "sample": "source.unpromote: a repo with a clone"
+}
+```
+
+A source that is not a child:
+
+```json
+{
+  "request": {
+    "method": "source.unpromote",
+    "params": {
+      "name": "account"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "not_promoted"
+      },
+      "message": "the source \"account\" was not promoted out of another"
+    }
+  },
+  "sample": "source.unpromote refused: not_promoted"
 }
 ```
 
