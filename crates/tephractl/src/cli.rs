@@ -81,8 +81,14 @@ GITHUB SOURCES:
                           leaves out forks. `source list` shows the scope: github (all repos),
                           github (all repos · forks off · orgs off). Every repo is listed on its
                           default branch; one that GitHub refuses (403 SAML, 404, 451, a tree
-                          too large) is skipped and named, and the add still succeeds. A second
-                          whole-account source for the same login is refused.
+                          too large) is skipped and named, and the add still succeeds.
+                          A second whole-account source for the same login is refused.
+                          A single-repo source this account already covers becomes a promoted
+                          child of the new source: its name, branch, clone, pins and links stay
+                          as they were, nothing moves and no link is rewritten. A repo the
+                          switches leave out stays a source of its own. With <owner/repo> that
+                          a whole-account source already covers, the add is `source promote` of
+                          that repo, under <name>.
                           --branch needs <owner/repo>, and --no-orgs and --no-forks need the
                           repo left out: any other mix is refused before anything is sent.
 
@@ -106,6 +112,12 @@ DRIVE SOURCES:
                           Drive · shared drives off · shared with me off). Every item is under
                           `My Drive/`, `Shared Drives/<drive>/` or `Shared with me/`.
                           --no-shared-drives and --no-shared-with-me need the folder left out.
+                          A single-folder source inside the Drive becomes a promoted child of
+                          the new source (nothing moves, no link is rewritten); one the
+                          switches leave out stays a source of its own. A second whole-Drive
+                          source for the same Google account is refused. With <folder> that a
+                          whole-Drive source already holds, the add is `source promote` of
+                          that folder, under <name>.
 
 LS:
     ls <source> [folder]  List one folder of a source: kind, size, modified time and name.

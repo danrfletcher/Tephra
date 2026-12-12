@@ -505,3 +505,150 @@ fn usage_documents_the_github_form_the_switches_and_local() {
     assert!(cli::USAGE.contains("--no-orgs"));
     assert!(cli::USAGE.contains("--no-forks"));
 }
+
+// ---- adoption and the covered add (tephra-3 PR-12) ---------------------------
+
+fn whole(name: &str) -> Command {
+    Command::SourceAddGithub {
+        name: name.to_string(),
+        repo: None,
+        branch: None,
+        include_orgs: true,
+        include_forks: true,
+    }
+}
+
+fn respond_with(result: serde_json::Value) -> MockServer {
+    MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}),
+    }])
+}
+
+fn whole_reply(extra: serde_json::Value) -> serde_json::Value {
+    let mut reply = serde_json::json!({
+        "name": "gh", "kind": "github", "repo": "@account", "branch": "", "commit": "",
+        "files": 12, "status": "indexing", "index_done": 0, "index_total": 209,
+        "repos": 209, "skipped": []
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        reply[k] = v.clone();
+    }
+    reply
+}
+
+#[test]
+fn a_whole_account_add_names_each_adopted_child() {
+    let server = respond_with(whole_reply(serde_json::json!({
+        "adopted": [
+            {"source": "tephra", "folder": "danrfletcher/Tephra", "branch": "dev"},
+            {"source": "atlas-one", "folder": "danrfletcher/atlas", "branch": "main"}
+        ]
+    })));
+    let outcome = execute(&server, &whole("gh"), false);
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(outcome.stderr, "");
+    assert!(
+        outcome
+            .stdout
+            .starts_with("Registered GitHub source \"gh\": 209 repos\n"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome.stdout.contains(
+            "  2 existing sources adopted as promoted children (nothing moved, no link rewritten):\n\
+             \x20   tephra: danrfletcher/Tephra @ dev\n\
+             \x20   atlas-one: danrfletcher/atlas @ main\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn one_adopted_child_is_worded_in_the_singular() {
+    let server = respond_with(whole_reply(serde_json::json!({
+        "adopted": [{"source": "tephra", "folder": "danrfletcher/Tephra", "branch": "dev"}]
+    })));
+    let outcome = execute(&server, &whole("gh"), false);
+    assert!(
+        outcome
+            .stdout
+            .contains("1 existing source adopted as promoted child"),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn a_source_left_standalone_is_named_with_its_reason() {
+    let server = respond_with(whole_reply(serde_json::json!({
+        "adopted": [{"source": "tephra", "folder": "danrfletcher/Tephra", "branch": "dev"}],
+        "not_adopted": [{"source": "tephra-next", "reason": "overlaps_adopted",
+                         "message": "the same repo as \"tephra\""}]
+    })));
+    let outcome = execute(&server, &whole("gh"), false);
+    assert!(
+        outcome.stdout.contains(
+            "  left standalone: tephra-next (overlaps_adopted: the same repo as \"tephra\")\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn a_whole_add_with_nothing_adopted_prints_no_adoption_line() {
+    let server = respond_with(whole_reply(serde_json::json!({})));
+    let outcome = execute(&server, &whole("gh"), false);
+    assert_eq!(outcome.exit_code, 0);
+    assert!(!outcome.stdout.contains("adopted"), "{}", outcome.stdout);
+    assert!(!outcome.stdout.contains("standalone"), "{}", outcome.stdout);
+}
+
+#[test]
+fn json_carries_the_adopted_list_as_the_daemon_sent_it() {
+    let adopted = serde_json::json!([
+        {"source": "tephra", "folder": "danrfletcher/Tephra", "branch": "dev"}
+    ]);
+    let server = respond_with(whole_reply(serde_json::json!({ "adopted": adopted })));
+    let outcome = execute(&server, &whole("gh"), true);
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    let printed: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(printed["adopted"], adopted, "{}", outcome.stdout);
+}
+
+#[test]
+fn a_covered_add_prints_the_promote() {
+    let server = respond_with(serde_json::json!({
+        "name": "atlas-one", "kind": "github", "repo": "danrfletcher/atlas",
+        "branch": "main", "commit": "", "files": 4, "status": "active",
+        "index_done": 3, "index_total": 3,
+        "promoted": {
+            "name": "atlas-one", "kind": "github", "target": "danrfletcher/atlas",
+            "parent": "gh", "folder": "danrfletcher/atlas", "units_moved": 4,
+            "files_changed": 2, "deferred": 0, "status": "applied", "skipped": []
+        }
+    }));
+    let outcome = execute(
+        &server,
+        &github("atlas-one", "danrfletcher/atlas", None),
+        false,
+    );
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert!(
+        outcome.stdout.starts_with(
+            "Promoted \"danrfletcher/atlas\" of \"gh\" to the github source \"atlas-one\"\n"
+        ),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("files moved: 4, files with links rewritten: 2"),
+        "{}",
+        outcome.stdout
+    );
+}

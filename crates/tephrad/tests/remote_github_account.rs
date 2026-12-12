@@ -659,11 +659,13 @@ fn gp8_removing_the_source_clears_every_row_and_the_account_can_be_added_again_n
 fn removal_of_a_whole_account_source_leaves_other_sources_alone() {
     let fake = account();
     let d = Daemon::start(&fake);
-    d.ok("source.add_github", json!({"name": "gh"}));
+    // The single source is added first: a repo a whole-account source
+    // already covers is promoted out of it (PR-12), not kept beside it.
     d.ok(
         "source.add_github",
         json!({"name": "one", "repo": "danrfletcher/repo-050"}),
     );
+    d.ok("source.add_github", json!({"name": "gh"}));
     d.ok("source.unregister", json!({"name": "gh"}));
     assert!(d.source_row("one").is_some());
     assert_eq!(count(&d, "remote_account_repos", "gh"), 0);

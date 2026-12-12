@@ -2,6 +2,7 @@
 //! the first index) is in `crate::remote_github`; this is what runs after it.
 
 pub mod account_index;
+pub mod adopt;
 pub mod block_id;
 pub mod clone_state;
 pub mod clone_sync;

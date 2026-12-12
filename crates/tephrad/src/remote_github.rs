@@ -427,6 +427,19 @@ pub struct RemoteAddWire {
     /// its reason (left out of the reply for one repo).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<Vec<crate::remote::github_account::SkippedRepo>>,
+    /// The single sources a whole-account add took in as promoted children
+    /// (PR-12; left out of the reply for one repo and for a covered add).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Vec<crate::remote::adopt::AdoptedWire>>,
+    /// The single sources in scope that stayed standalone, each with why
+    /// (left out whenever `adopted` is).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_adopted: Option<Vec<crate::remote::adopt::NotAdoptedWire>>,
+    /// What the promote did, when the add was a covered one (PR-12): the
+    /// repo or folder a whole-account source covers was promoted out of it
+    /// under this name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promoted: Option<crate::rpc::backend::RemotePromoteWire>,
 }
 
 /// The remote part of one `source.list` row.
@@ -721,6 +734,11 @@ impl SourceRegistry {
             }
         }
         self.ensure_name_free(name)?;
+        // PR-12: a repo a whole-account source covers is promoted out of it
+        // under this name. Decided from the cache, before any request.
+        if let Some(done) = self.covered_github_add(name, &repo, branch)? {
+            return Ok(done);
+        }
         let Some(hub) = self.remote.get().cloned() else {
             return Err(refused(
                 "auth_required",
@@ -745,11 +763,17 @@ impl SourceRegistry {
 
         // 2. The repository, the branch and the tree at one commit.
         let adapter = hub.adapter.clone();
-        let (branch_name, commit, etag, tree) = self.runtime.block_on(async {
+        let (branch_name, commit, etag, tree, account) = self.runtime.block_on(async {
             let info = adapter
                 .get_repo(&repo)
                 .await
                 .map_err(|e| refuse_remote(e, &repo, None))?;
+            // Who the token is, kept with the source so a whole-account
+            // source added later adopts it only for the same account (F9).
+            // Best effort: the repo was just read with this token, so a
+            // failure here changes nothing about the add, and the account
+            // stays unknown.
+            let account = adapter.whoami().await.ok().map(|u| u.login);
             let branch_name = branch.map_or(info.default_branch, str::to_string);
             let head = match adapter.poll_ref(&repo, &branch_name, None).await {
                 Ok(Conditional::Modified(head)) => head,
@@ -760,14 +784,14 @@ impl SourceRegistry {
                 }
                 // A repository with no commit: 0 files, nothing to index.
                 Err(RemoteError::Unexpected { status: 409 }) => {
-                    return Ok((branch_name, String::new(), None, Vec::new()))
+                    return Ok((branch_name, String::new(), None, Vec::new(), account))
                 }
                 Err(e) => return Err(refuse_remote(e, &repo, Some(&branch_name))),
             };
             let tree = full_tree(&*adapter, &repo, &head.sha)
                 .await
                 .map_err(|e| refuse_remote(e, &repo, Some(&branch_name)))?;
-            Ok::<_, RegistryError>((branch_name, head.sha, head.etag, tree.entries))
+            Ok::<_, RegistryError>((branch_name, head.sha, head.etag, tree.entries, account))
         })?;
 
         // 3. The listing, as rows: a symlink and a submodule by name only.
@@ -776,6 +800,10 @@ impl SourceRegistry {
         let files = items.len();
         {
             let cache = self.cache.lock().unwrap();
+            // PR-12: a whole-account source stored while this repo was
+            // listed may cover it now. The repo is then in exactly one
+            // source: this add is refused, and adding it again promotes it.
+            Self::ensure_not_covered_now(&cache, &repo, &branch_name)?;
             let new = NewRemoteSource {
                 name,
                 kind: GITHUB_KIND,
@@ -785,7 +813,7 @@ impl SourceRegistry {
                 now: now_secs(&*hub.clock),
             };
             retry_cache_on_busy(&self.gate, || {
-                cache.add_remote_source(&new, &items, MAX_INDEXED_BYTES)
+                cache.add_remote_source_for(&new, &items, MAX_INDEXED_BYTES, account.as_deref())
             })?;
         }
         tracing::info!(source = %name, repo = %repo.full_name(), branch = %branch_name, files, "remote source added");
@@ -810,6 +838,9 @@ impl SourceRegistry {
             index_total: progress.total,
             repos: None,
             skipped: None,
+            adopted: None,
+            not_adopted: None,
+            promoted: None,
         })
     }
 

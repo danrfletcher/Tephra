@@ -43,7 +43,7 @@ use tephra_cache::{
     STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_remote::credentials::{credential_state, CredentialState, Provider};
-use tephra_remote::drive::{DriveAdapter, DriveFile, DriveUser, SharedDrive, GOOGLE_DOC_MIME};
+use tephra_remote::drive::{DriveAdapter, DriveFile, SharedDrive, GOOGLE_DOC_MIME};
 use tephra_remote::{RemoteError, UnreachableCause};
 
 use crate::file_kind::{kind_from_name, MAX_INDEXED_BYTES};
@@ -564,6 +564,16 @@ pub struct DriveAddWire {
     pub status: String,
     pub index_done: usize,
     pub index_total: usize,
+    /// The single-folder sources a whole-Drive add took in as promoted
+    /// children (PR-12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopted: Option<Vec<crate::remote::adopt::AdoptedWire>>,
+    /// The single sources in scope that stayed standalone, each with why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_adopted: Option<Vec<crate::remote::adopt::NotAdoptedWire>>,
+    /// What the promote did, when the add was a covered one (PR-12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promoted: Option<crate::rpc::backend::RemotePromoteWire>,
 }
 
 /// The refusal for an adapter error met while checking the credential, the
@@ -789,6 +799,11 @@ impl SourceRegistry {
         };
         let spec = parse_folder(folder_text)?;
         self.ensure_name_free(name)?;
+        // PR-12: a folder a whole-Drive source holds is promoted out of it
+        // under this name; with none stored this is a no-op.
+        if let Some(done) = self.covered_drive_add(name, &spec)? {
+            return Ok(done);
+        }
         let Some(hub) = self.remote.get().cloned() else {
             return Err(refused(
                 "auth_required",
@@ -813,12 +828,8 @@ impl SourceRegistry {
 
         // 2. Who the token is, the folder, then the start token.
         let adapter = hub.drive.clone();
-        let (folder, token) = self.runtime.block_on(async {
-            adapter
-                .whoami()
-                .await
-                .map(|_: DriveUser| ())
-                .map_err(refuse_drive)?;
+        let (user, folder, token) = self.runtime.block_on(async {
+            let user = adapter.whoami().await.map_err(refuse_drive)?;
             let folder = resolve_folder(&*adapter, &spec).await?;
             // A folder of a Shared Drive is followed in the feed that
             // covers the Shared Drives; any other folder in the plain one.
@@ -828,8 +839,12 @@ impl SourceRegistry {
                 adapter.start_page_token().await
             }
             .map_err(refuse_drive)?;
-            Ok::<_, RegistryError>((folder, token))
+            Ok::<_, RegistryError>((user, folder, token))
         })?;
+        // Who the token is, kept with the source (as a whole-Drive source
+        // keeps it) so a whole-Drive source added later adopts it only for
+        // the same Google account (F9).
+        let account = user.permission_id.or(user.email_address);
 
         // 3. The start token is STORED before the first listing page is
         // asked for: what changes while the tree is listed and indexed is
@@ -850,7 +865,9 @@ impl SourceRegistry {
                 cursor: &cursor,
                 now,
             };
-            retry_cache_on_busy(&self.gate, || cache.begin_remote_source(&new))?;
+            retry_cache_on_busy(&self.gate, || {
+                cache.begin_remote_source_for(&new, account.as_deref())
+            })?;
         }
         let reach = match folder.drive_id.as_deref() {
             Some(drive) => Reach::Anywhere(Some(drive)),
@@ -909,6 +926,9 @@ impl SourceRegistry {
             status: STATUS_INDEXING.to_string(),
             index_done: progress.done,
             index_total: progress.total,
+            adopted: None,
+            not_adopted: None,
+            promoted: None,
         })
     }
 }
@@ -1568,13 +1588,32 @@ impl SourceRegistry {
         }
 
         let adapter = hub.drive.clone();
-        let (user, token) = self.runtime.block_on(async {
-            let user = adapter.whoami().await.map_err(refuse_drive)?;
-            let token = adapter
+        let user = self
+            .runtime
+            .block_on(async { adapter.whoami().await.map_err(refuse_drive) })?;
+        // E5 (PR-12), early: a second whole-Drive source for the account is
+        // refused before the start token is asked for (the check is made
+        // again under the cache lock below, for two adds racing).
+        if let Some(account) = user
+            .permission_id
+            .as_deref()
+            .or(user.email_address.as_deref())
+        {
+            let existing = {
+                let cache = self.cache.lock().unwrap();
+                cache.whole_account_source_for(DRIVE_KIND, WHOLE_DRIVE_TARGET, account)?
+            };
+            if let Some(existing) = existing {
+                return Err(crate::remote::adopt::drive_already_covered(
+                    account, &existing,
+                ));
+            }
+        }
+        let token = self.runtime.block_on(async {
+            adapter
                 .start_page_token_anywhere()
                 .await
-                .map_err(refuse_drive)?;
-            Ok::<_, RegistryError>((user, token))
+                .map_err(refuse_drive)
         })?;
 
         // The start token and the options are STORED before the first
@@ -1591,6 +1630,19 @@ impl SourceRegistry {
         };
         {
             let cache = self.cache.lock().unwrap();
+            // E5 (PR-12): a second whole-Drive source for one Google account
+            // is refused whatever its switches, before anything is stored
+            // or listed. Checked under the same lock the source is stored
+            // under, so of two adds racing exactly one stores.
+            if let Some(account) = options.account.as_deref() {
+                if let Some(existing) =
+                    cache.whole_account_source_for(DRIVE_KIND, WHOLE_DRIVE_TARGET, account)?
+                {
+                    return Err(crate::remote::adopt::drive_already_covered(
+                        account, &existing,
+                    ));
+                }
+            }
             let new = NewRemoteSource {
                 name,
                 kind: DRIVE_KIND,
@@ -1618,23 +1670,46 @@ impl SourceRegistry {
         let paths = assign_whole_paths(&listing);
         let listed = build_items(&listing.files, paths);
         let seed = WholeMemory::from_listing(&listing, scope, hub.clock.now());
-        drop(listing);
-        let items: Vec<NewRemoteItem<'_>> = listed.iter().map(DriveItem::as_new).collect();
-        let files = items.len();
-        {
+        // PR-12: the single-folder sources inside this listing become its
+        // promoted children, written by the same transaction that stores the
+        // listing. The plan is made under the cache lock, from the listing
+        // just taken and the cache (no request); what the roots hold is left
+        // out of the items so a file is in one source only.
+        let (adoption, files) = {
             let cache = self.cache.lock().unwrap();
+            let plan = match crate::remote::adopt::plan_drive(
+                &cache,
+                &listing,
+                options.account.as_deref(),
+            ) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    drop(cache);
+                    self.abandon_drive_source(name);
+                    return Err(e.into());
+                }
+            };
+            let listed = crate::remote::adopt::leave_out_items(
+                listed,
+                |i: &DriveItem| i.path.as_str(),
+                &plan.roots,
+            );
+            let items: Vec<NewRemoteItem<'_>> = listed.iter().map(DriveItem::as_new).collect();
             let filled = retry_cache_on_busy(&self.gate, || {
-                cache.fill_remote_source(name, &items, MAX_INDEXED_BYTES)
+                cache.fill_whole_drive_source(name, &items, &plan.roots, MAX_INDEXED_BYTES)
             });
             if let Err(e) = filled {
                 drop(cache);
                 self.abandon_drive_source(name);
                 return Err(e.into());
             }
-        }
+            (plan, items.len())
+        };
+        drop(listing);
         tracing::info!(
             source = %name,
             files,
+            adopted = adoption.adopted.len(),
             include_shared_drives = scope.include_shared_drives,
             include_shared_with_me = scope.include_shared_with_me,
             "whole-Drive source added"
@@ -1663,7 +1738,182 @@ impl SourceRegistry {
             status: STATUS_INDEXING.to_string(),
             index_done: progress.done,
             index_total: progress.total,
+            adopted: (!adoption.adopted.is_empty()).then_some(adoption.adopted),
+            not_adopted: (!adoption.left.is_empty()).then_some(adoption.left),
+            promoted: None,
         })
+    }
+}
+
+/// The prefix a path folder has in a whole-Drive source: below `My Drive/`.
+fn whole_drive_prefix(segments: &[String]) -> String {
+    format!("{MY_DRIVE_PREFIX}{}", segments.join("/"))
+}
+
+impl SourceRegistry {
+    /// The covered add for a Drive folder (PR-12): when a whole-Drive source
+    /// holds the folder, `source add drive <name> <folder>` is the promote of
+    /// that folder out of it, under `name`. `Ok(None)` when none holds it:
+    /// the caller adds a single-folder source as before (F5). With no
+    /// whole-Drive source stored, nothing here reads the cache for more than
+    /// the source list and no request is made.
+    ///
+    /// A folder named by path (or a bare name) is found in the cache alone.
+    /// A folder named by id needs one read of the folder and its listing to
+    /// learn where the parent holds it (a whole-Drive listing stores files,
+    /// not folders). The parent-state refusals (`parent_indexing`,
+    /// `source_offline`) are the promote's.
+    pub(crate) fn covered_drive_add(
+        &self,
+        name: &str,
+        spec: &FolderSpec,
+    ) -> Result<Option<DriveAddWire>, RegistryError> {
+        let parents: Vec<RemoteSourceRow> = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache
+                .remote_sources()?
+                .into_iter()
+                .filter(|s| s.kind == DRIVE_KIND && s.target == WHOLE_DRIVE_TARGET)
+                .collect()
+        };
+        if parents.is_empty() {
+            return Ok(None);
+        }
+
+        // By path, in the cache alone.
+        let by_path = |segments: &[String]| -> Result<Option<(String, String)>, RegistryError> {
+            let prefix = whole_drive_prefix(segments);
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            for parent in &parents {
+                // Held: it has files here, or it is a promoted root, or it
+                // lies inside one (E4: the promote then refuses it naming
+                // that child, and the folder is never a second source).
+                let lower = prefix.to_lowercase();
+                let held = cache.remote_prefix_in_use(&parent.name, &prefix)?
+                    || cache
+                        .remote_promoted_roots_of(&parent.name)?
+                        .iter()
+                        .any(|r| {
+                            let root = r.prefix.to_lowercase();
+                            root == lower || lower.starts_with(&format!("{root}/"))
+                        });
+                if held {
+                    return Ok(Some((parent.name.clone(), prefix)));
+                }
+            }
+            Ok(None)
+        };
+        let mut found = match spec {
+            FolderSpec::Path(segments) => by_path(segments)?,
+            FolderSpec::Bare(word) => by_path(std::slice::from_ref(word))?,
+            FolderSpec::Id(_) => None,
+        };
+
+        // By id: where does the folder's own listing sit in a parent?
+        if found.is_none() {
+            let id_spec = match spec {
+                FolderSpec::Id(id) => Some(FolderSpec::Id(id.clone())),
+                FolderSpec::Bare(word) if is_id_text(word) => Some(FolderSpec::Id(word.clone())),
+                _ => None,
+            };
+            if let (Some(id_spec), Some(hub)) = (id_spec, self.remote.get().cloned()) {
+                found = self.find_in_whole_drive(&hub, &parents, &id_spec)?;
+            }
+        }
+        let Some((parent, prefix)) = found else {
+            return Ok(None);
+        };
+
+        let Some(engine) = self.fix_engine() else {
+            return Err(RegistryError::Remote(
+                crate::remote_github::RemoteAddError::Failed(format!(
+                "\"{}\" is covered by \"{}\": this daemon has no fix engine, so the add cannot \
+                 promote it",
+                printable(&prefix),
+                printable(&parent)
+            )),
+            ));
+        };
+        let outcome = self.promote_remote(name, &parent, &prefix, &engine)?;
+        let progress = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.remote_index_progress(name, MAX_INDEXED_BYTES).ok()
+        };
+        let (index_done, index_total) = progress.map_or((0, 0), |p| (p.done, p.total));
+        let folder_name = prefix.rsplit('/').next().unwrap_or(&prefix).to_string();
+        Ok(Some(DriveAddWire {
+            name: name.to_string(),
+            kind: DRIVE_KIND,
+            folder: outcome.target.clone(),
+            folder_name,
+            files: outcome.items_moved,
+            status: outcome.status.clone(),
+            index_done,
+            index_total,
+            adopted: None,
+            not_adopted: None,
+            promoted: Some(crate::rpc::backend::RemotePromoteWire::from(outcome)),
+        }))
+    }
+
+    /// Where a whole-Drive source in `parents` holds the folder `spec` names
+    /// by id: the folder is read, its files listed, and the path one of them
+    /// has in a parent gives the folder's own path there.
+    fn find_in_whole_drive(
+        &self,
+        hub: &std::sync::Arc<crate::remote_github::RemoteHub>,
+        parents: &[RemoteSourceRow],
+        spec: &FolderSpec,
+    ) -> Result<Option<(String, String)>, RegistryError> {
+        let adapter = hub.drive.clone();
+        let tree = self.runtime.block_on(async {
+            // A folder that cannot be read here is the single add's to
+            // refuse, with its own reason.
+            let Ok(folder) = resolve_folder(&*adapter, spec).await else {
+                return Ok::<_, RegistryError>(None);
+            };
+            let reach = match folder.drive_id.as_deref() {
+                Some(drive) => Reach::Anywhere(Some(drive)),
+                None => Reach::Plain,
+            };
+            Ok(
+                walk_tree(&*adapter, reach, &folder.id, &mut Seen::default())
+                    .await
+                    .ok()
+                    .map(|t| (folder.id.clone(), t.files)),
+            )
+        })?;
+        let Some((folder_id, files)) = tree else {
+            return Ok(None);
+        };
+        let relative = assign_paths(&files, &HashMap::new(), &HashSet::new());
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        // The folder is a promoted root of a parent (E4): its files are the
+        // child's now, so no file of it is found in the parent below. The
+        // promote refuses it, naming the child.
+        for parent in parents {
+            if let Some(root) = cache
+                .remote_promoted_roots_of(&parent.name)?
+                .into_iter()
+                .find(|r| r.drive_folder_id.as_deref() == Some(folder_id.as_str()))
+            {
+                return Ok(Some((parent.name.clone(), root.prefix)));
+            }
+        }
+        for parent in parents {
+            for (listed, rel) in files.iter().zip(&relative) {
+                let Some(path) =
+                    cache.remote_item_path_by_file_id(&parent.name, &listed.file.id)?
+                else {
+                    continue;
+                };
+                let (path_l, rel_l) = (path.to_lowercase(), format!("/{}", rel.to_lowercase()));
+                if let Some(head) = path_l.strip_suffix(&rel_l) {
+                    return Ok(Some((parent.name.clone(), path[..head.len()].to_string())));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 

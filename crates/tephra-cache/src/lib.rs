@@ -25,6 +25,7 @@ mod listing;
 mod pending_fixes;
 mod promote;
 mod remote;
+mod remote_adopt;
 mod remote_clone;
 mod remote_evict;
 mod remote_fetch;
@@ -64,6 +65,7 @@ pub use pending_fixes::{
 };
 pub use promote::{NewPromote, NewUnpromote, Promoted, PromotedRootRow, Unpromoted};
 pub use remote::{REMOTE_ITEM_STATES, REMOTE_SOURCE_KINDS, REMOTE_SOURCE_TABLES, REMOTE_TABLES};
+pub use remote_adopt::AdoptedRoot;
 pub use remote_clone::{
     clone_reason_not_on_branch, is_clone_reason, CloneChanges, CloneState,
     CLONE_FETCH_REASON_PREFIX, CLONE_REASON_DIVERGED, CLONE_REASON_REWRITTEN,

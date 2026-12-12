@@ -549,11 +549,12 @@ fn a_folder_source_beside_a_whole_drive_source_still_follows_its_plain_feed() {
     rig.d.wait_for("the folder source has the new file", || {
         rig.paths("g").contains(&"new.md".to_string()).then_some(())
     });
-    rig.d.wait_for("the whole source has the new file", || {
-        rig.paths("gdrive")
-            .contains(&"My Drive/Notes/new.md".to_string())
-            .then_some(())
-    });
+    // The whole add took `g` in as a child (PR-12), so the new file is in it
+    // and not in the whole source.
+    rig.poll();
+    assert!(!rig
+        .paths("gdrive")
+        .contains(&"My Drive/Notes/new.md".to_string()));
     let feeds: Vec<String> = rig
         .drive
         .request_log()

@@ -924,6 +924,11 @@ pub struct SourceRegistry {
     /// fix engine, set once by the daemon. While unset, watchers index
     /// a rename as a delete and a create, as before.
     rename_fixer: Arc<RwLock<Option<Arc<dyn RenameFixer>>>>,
+    /// The engine a covered add (PR-12) promotes through: `source add` of a
+    /// repo or folder a whole-account source covers does what `source
+    /// promote` does. Set once by [`crate::rpc::backend::FixService::new`];
+    /// while unset, such an add is refused rather than stored twice.
+    fix_engine: std::sync::OnceLock<std::sync::Weak<crate::fixes::FixEngine>>,
     /// The pending-delete pool every source's watcher feeds: what
     /// vanished and appeared and is not paired yet, across ALL sources
     /// (G6), and where each source is. The hold a rename the OS did not
@@ -1102,6 +1107,7 @@ impl SourceRegistry {
             permission_denied: Mutex::new(HashSet::new()),
             write_pause: Mutex::new(WritePause::default()),
             rename_fixer,
+            fix_engine: std::sync::OnceLock::new(),
             renames,
             promote_lock: Mutex::new(()),
             _hold_task: AbortOnDrop(hold_task),
@@ -1900,6 +1906,19 @@ impl SourceRegistry {
     /// on, in every running source and every one started later (G1).
     pub fn set_rename_fixer(&self, fixer: Arc<dyn RenameFixer>) {
         *self.rename_fixer.write().unwrap_or_else(|p| p.into_inner()) = Some(fixer);
+    }
+
+    /// Gives the registry the engine a covered add promotes through (PR-12).
+    /// Set once; a second call is ignored.
+    pub fn set_fix_engine(&self, engine: Arc<crate::fixes::FixEngine>) {
+        // Weak: the engine reaches the registry, and a strong hold here
+        // would keep a stopped daemon's registry (and its pollers) alive.
+        let _ = self.fix_engine.set(Arc::downgrade(&engine));
+    }
+
+    /// The engine a covered add promotes through, once one is set.
+    pub(crate) fn fix_engine(&self) -> Option<Arc<crate::fixes::FixEngine>> {
+        self.fix_engine.get().and_then(std::sync::Weak::upgrade)
     }
 
     /// The fixer the rename detections go to, once one is set.

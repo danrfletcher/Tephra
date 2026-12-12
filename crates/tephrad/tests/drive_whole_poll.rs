@@ -536,10 +536,17 @@ fn a_folder_source_beside_a_whole_drive_source_keeps_its_own_feed_and_its_own_pa
     rig.drive
         .add_file("n1", "New.md", "text/markdown", Some("f-notes"), b"# New\n");
     rig.poll();
-    rig.d.wait_for("both sources have it", || {
-        (rig.paths("notes").contains(&"New.md".to_string()) && has(&rig, "My Drive/Notes/New.md"))
+    // The folder is covered by the whole source, so adding it was the promote
+    // (PR-12): `notes` is a child that keeps its own feed and paths, and the
+    // new file is in it and not in the whole source.
+    rig.d.wait_for("the child has it", || {
+        rig.paths("notes")
+            .contains(&"New.md".to_string())
             .then_some(())
     });
+    rig.poll();
+    assert!(!has(&rig, "My Drive/Notes/New.md"));
+    assert!(!has(&rig, "My Drive/Notes/Plan.md"));
     assert_ne!(cursor(&rig, "notes"), None);
     rig
 }

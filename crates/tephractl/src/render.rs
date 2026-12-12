@@ -854,9 +854,62 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
     out
 }
 
+/// What a whole-account or whole-Drive add did with the single sources it
+/// covers (PR-12): one line for each source it took in as a promoted child,
+/// and one for each that stayed standalone, with why.
+fn render_adoption(result: &Value) -> String {
+    let mut out = String::new();
+    if let Some(adopted) = result.get("adopted").and_then(Value::as_array) {
+        if !adopted.is_empty() {
+            out.push_str(&format!(
+                "  {} existing {} adopted as promoted {} (nothing moved, no link rewritten):\n",
+                adopted.len(),
+                if adopted.len() == 1 {
+                    "source"
+                } else {
+                    "sources"
+                },
+                if adopted.len() == 1 {
+                    "child"
+                } else {
+                    "children"
+                },
+            ));
+            for one in adopted {
+                let branch = one
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .map(|b| format!(" @ {}", printable(b)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "    {}: {}{}\n",
+                    printable(str_field(one, "source")),
+                    printable(str_field(one, "folder")),
+                    branch
+                ));
+            }
+        }
+    }
+    if let Some(left) = result.get("not_adopted").and_then(Value::as_array) {
+        for one in left {
+            out.push_str(&format!(
+                "  left standalone: {} ({}: {})\n",
+                printable(str_field(one, "source")),
+                printable(str_field(one, "reason")),
+                printable(str_field(one, "message"))
+            ));
+        }
+    }
+    out
+}
+
 /// `source add github` success: what was listed, at which commit, and that
-/// the text index carries on in the background.
+/// the text index carries on in the background. An add of a repo a whole
+/// source already covers is the promote of it, and says so.
 pub fn render_github_source_added(result: &Value) -> String {
+    if let Some(promoted) = result.get("promoted").filter(|p| p.is_object()) {
+        return render_source_promoted_remote(promoted);
+    }
     let name = printable(str_field(result, "name"));
     let repo = printable(str_field(result, "repo"));
     let branch = printable(str_field(result, "branch"));
@@ -899,6 +952,7 @@ pub fn render_github_source_added(result: &Value) -> String {
             }
         }
     }
+    out.push_str(&render_adoption(result));
     if total == 0 {
         out.push_str("  no text files to index\n");
     } else {
@@ -912,6 +966,9 @@ pub fn render_github_source_added(result: &Value) -> String {
 /// `source add drive` success: the folder, what was listed, and that the
 /// text index carries on in the background.
 pub fn render_drive_source_added(result: &Value) -> String {
+    if let Some(promoted) = result.get("promoted").filter(|p| p.is_object()) {
+        return render_source_promoted_remote(promoted);
+    }
     let name = printable(str_field(result, "name"));
     let folder = printable(str_field(result, "folder_name"));
     let files = result.get("files").and_then(Value::as_u64).unwrap_or(0);
@@ -923,6 +980,7 @@ pub fn render_drive_source_added(result: &Value) -> String {
     out.push_str(&format!(
         "  {files} files listed, all remote, 0 bytes cached; nothing is written to disk\n"
     ));
+    out.push_str(&render_adoption(result));
     if total == 0 {
         out.push_str("  no text files to index\n");
     } else {

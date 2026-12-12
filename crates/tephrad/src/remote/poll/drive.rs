@@ -997,6 +997,23 @@ impl PollJob {
         wanted: Wanted,
         after_commit: impl FnOnce(&PollJob),
     ) -> Step {
+        self.start_index_over_adopting(token, wanted, Vec::new(), after_commit)
+            .await
+    }
+
+    /// [`PollJob::start_index_over`] that also writes `adopt`, the
+    /// single-folder sources a whole-Drive source whose add was cut off now
+    /// takes in (PR-12), in the transaction that stores the listing: the
+    /// source ends with its listing and every adoption, never one without
+    /// the other. A single source removed since the plan was made fails the
+    /// pass whole (nothing is written; the next poll plans again).
+    pub(super) async fn start_index_over_adopting(
+        &self,
+        token: String,
+        wanted: Wanted,
+        adopt: Vec<tephra_cache::AdoptedRoot>,
+        after_commit: impl FnOnce(&PollJob),
+    ) -> Step {
         let wanted = Arc::new(wanted);
         let now = now_secs(&*self.hub.clock);
         let cache_dir = self.hub.cache_dir(&self.name);
@@ -1009,6 +1026,15 @@ impl PollJob {
                 let plan = diff(&rows, &wanted);
                 let tx = c.connection().unchecked_transaction()?;
                 super::drive_whole::promoted_unchanged(c, n, &seen)?;
+                for root in &adopt {
+                    if !c.remote_source_exists(&root.source)? {
+                        return Err(CacheError::Io(std::io::Error::other(
+                            "a single source was removed while the whole Drive was adopting it; \
+                             the pass is discarded",
+                        )));
+                    }
+                }
+                c.insert_adopted_roots(n, &adopt)?;
                 let Some(copies) = apply_plan(c, n, &plan, &HashMap::new(), now, &cache_dir, true)?
                 else {
                     return Ok(false);

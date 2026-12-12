@@ -178,7 +178,7 @@ Each block names itself in `sample`. A call has a `request` (`method` and `param
 }
 ```
 
-A call is refused, with nothing registered, with one of these `data.reason` values. `auth_required` means no token is stored, or the provider rejected it. `permission_denied` and `not_found` are told apart where the provider tells them apart (GitHub answers the same for a missing repo and one the token cannot see). `unknown_branch` and `repo_moved` are GitHub's; `not_a_folder`, `invalid_folder`, `ambiguous_folder` and `whole_drive` are Drive's. `rate_limited`, `invalid_name` and `name_taken` apply to both, and `pick_one_repo` is the refusal of a `repo` that is not exactly `owner/repo`. A whole-Drive call (no `folder`) is refused like any other add (`auth_required` for no sign-in and `name_taken` for a taken name, both before any listing request), a `folder` of `root`, `/` or the root of My Drive is `whole_drive`, and a bad mix of keys is invalid params (-32602), with the samples below. `read_only` (a write to a repo or file the account may only read) and `already_covered` (a whole-account source for this account already exists) are two more reasons, for the whole-account sources (tephra-3): a second whole-account GitHub add for one login returns `already_covered`, `block.ensure_id` and a link fix on a repo the account may not write to are refused with `read_only` (the whole-account paragraphs below), and `permission_denied` keeps the meaning above. When the provider cannot be reached the refusal has no `data.reason`: the message starts `could not reach`.
+A call is refused, with nothing registered, with one of these `data.reason` values. `auth_required` means no token is stored, or the provider rejected it. `permission_denied` and `not_found` are told apart where the provider tells them apart (GitHub answers the same for a missing repo and one the token cannot see). `unknown_branch` and `repo_moved` are GitHub's; `not_a_folder`, `invalid_folder`, `ambiguous_folder` and `whole_drive` are Drive's. `rate_limited`, `invalid_name` and `name_taken` apply to both, and `pick_one_repo` is the refusal of a `repo` that is not exactly `owner/repo`. A whole-Drive call (no `folder`) is refused like any other add (`auth_required` for no sign-in and `name_taken` for a taken name, both before any listing request), a `folder` of `root`, `/` or the root of My Drive is `whole_drive`, and a bad mix of keys is invalid params (-32602), with the samples below. `read_only` (a write to a repo or file the account may only read) and `already_covered` (a whole-account source for this account already exists, GitHub or Drive) are two more reasons, for the whole-account sources (tephra-3): a second whole-account GitHub add for one login returns `already_covered`, `block.ensure_id` and a link fix on a repo the account may not write to are refused with `read_only` (the whole-account paragraphs below), and `permission_denied` keeps the meaning above. When the provider cannot be reached the refusal has no `data.reason`: the message starts `could not reach`.
 
 ```json
 {
@@ -226,7 +226,11 @@ A call is refused, with nothing registered, with one of these `data.reason` valu
 
 A call with no `repo` (GitHub) or no `folder` (Drive) is a whole-account add. For GitHub it lists the account (below). For Drive it is still refused after the name checks, with a plain message and no `data.reason`: nothing is stored, Google is not called, and `source list` shows nothing new. `branch` without `repo`, and a scope switch with a `repo` or a `folder`, are invalid params (-32602) naming the key.
 
-A whole-account GitHub add checks the name, the token (`auth_required`, as for one repo) and who is signed in (`GET /user`), then pages `GET /user/repos` (100 a page; the one call that is not about one repo) and lists every repo it names on its default branch: owned, organisation, collaborator and forks. `include_orgs: false` keeps only the repos the signed-in login owns, so organisation and collaborator repos both drop; `include_forks: false` drops forks. Each repo's tree is read at the head sha taken for it, four repos at a time, and its files are listed under `<owner>/<repo>/<path>`; an empty repo is an empty folder, and an archived repo is listed with `archived` true and `can_push` false. The source is stored in ONE transaction: its `remote_sources` row (`target` `@account`, branch and head null), its items, its `remote_source_options` row (the login, both switches, no subpath) and one `remote_account_repos` row a repo (default branch, head sha, `pushed_at`, `can_push`, `archived`, `fork`). The call returns `{name, kind: "github", repo: "@account", branch, commit, files, status: "indexing", index_done, index_total, repos, skipped}` (`branch` and `commit` are empty). A repo that answers 403 (an organisation's SAML enforcement), 404 or 451, or whose tree GitHub cuts short and cannot be completed level by level, is skipped: it is in `skipped` as `{repo, status: "needs_attention", reason}` and in the log, it has no rows, and the add still succeeds with the others. A rate limit waits until GitHub's reset (at most a minute) and tries the call again; the third refusal fails the add with `rate_limited`, and a token GitHub rejects fails it with `auth_required`. A failed add stores nothing and sends no `sources_changed`. A second whole-account source for a login that already has one (compared without regard to case) is refused with `already_covered`, naming the covering source, before any repo is listed; after the signed-in login changes, a whole-account add is allowed again. `source.unregister` of the source deletes every row it owns, the options and repo rows included. The add itself reads no file's bytes. The daemon then reads the repos in the background, and a poller keeps the source current (both below).
+A whole-account GitHub add checks the name, the token (`auth_required`, as for one repo) and who is signed in (`GET /user`), then pages `GET /user/repos` (100 a page; the one call that is not about one repo) and lists every repo it names on its default branch: owned, organisation, collaborator and forks. `include_orgs: false` keeps only the repos the signed-in login owns, so organisation and collaborator repos both drop; `include_forks: false` drops forks. Each repo's tree is read at the head sha taken for it, four repos at a time, and its files are listed under `<owner>/<repo>/<path>`; an empty repo is an empty folder, and an archived repo is listed with `archived` true and `can_push` false. The source is stored in ONE transaction: its `remote_sources` row (`target` `@account`, branch and head null), its items, its `remote_source_options` row (the login, both switches, no subpath) and one `remote_account_repos` row a repo (default branch, head sha, `pushed_at`, `can_push`, `archived`, `fork`). The call returns `{name, kind: "github", repo: "@account", branch, commit, files, status: "indexing", index_done, index_total, repos, skipped}` (`branch` and `commit` are empty). A repo that answers 403 (an organisation's SAML enforcement), 404 or 451, or whose tree GitHub cuts short and cannot be completed level by level, is skipped: it is in `skipped` as `{repo, status: "needs_attention", reason}` and in the log, it has no rows, and the add still succeeds with the others. A rate limit waits until GitHub's reset (at most a minute) and tries the call again; the third refusal fails the add with `rate_limited`, and a token GitHub rejects fails it with `auth_required`. A failed add stores nothing and sends no `sources_changed`. A second whole-account source for a login that already has one (compared without regard to case) is refused with `already_covered`, naming the covering source, before any repo is listed; after the signed-in login changes, a whole-account add is allowed again. A second whole-Drive source for one Google account is refused the same way, whatever its switches, before the start token or any listing is asked for. `source.unregister` of the source deletes every row it owns, the options and repo rows included. The add itself reads no file's bytes. The daemon then reads the repos in the background, and a poller keeps the source current (both below).
+
+Adopting single sources (tephra-3 PR-12; `crates/tephrad/src/remote/adopt.rs`). A whole-account GitHub add and a whole-Drive add take in the single-repo and single-folder sources inside their scope instead of being blocked by them: each becomes a promoted child of the new source, written as a `remote_promoted_roots` row in the SAME transaction that stores the new source (a crash leaves both or neither). A whole-Drive source is registered before its listing, because the start token must be kept first; a daemon that dies in that gap finds the source cut off at the next start, lists it again, and writes the adoption in the transaction that stores that listing, so the source ends with every adoption and no file in two sources (the listing it stored is the one that leaves the roots out). Nothing else is touched: the child keeps its name, branch, clone, pins, items, units, cursor and links, no file is written, no link is rewritten and no fix-log entry or pending row is made, and no tarball or file is read. The new source stores none of the adopted repo's items or `remote_account_repos` row (a Drive folder's files are left out of the listing), and its later listings and polls leave that repo or folder out, so a file is in exactly one source. A source is adopted when the listing the add already took holds its root: a repo with a `remote_account_repos` row after `include_orgs` and `include_forks`, or on Drive a folder id the listing holds (a folder of My Drive or of a Shared Drive, a Shared Drive itself, a top item of Shared with me; found by id, so a folder renamed or moved is still found), after `include_shared_drives` and `include_shared_with_me`. A source whose repo or folder a switch leaves out is not adopted and stays a source of its own, still working. Two single sources on one repo (two branches) or one inside the other count as one root: the older by `created_at`, then by name, is adopted and the other stays standalone with the reason `overlaps_adopted`. The reply of the add gains `adopted: [{source, folder, branch?}]` (`folder` is the root's path in the new source, `branch` is GitHub's) and, when a source in scope stayed standalone, `not_adopted: [{source, reason, message}]`; both are left out when empty. A single source is adopted only by a whole source of its own account (F9): a single add records the signed-in GitHub login, or the Google permission id (else the email address), in the source's `remote_source_options` row (all switches on, no subpath), in the same transaction that stores the source, and a whole add adopts a single source only when that account is the same one (compared without regard to case). A single source with no recorded account (added before this was kept, or one whose GitHub login could not be read) is taken to be of the signed-in account, as the daemon holds one credential per provider. A single source of another account stays standalone and is not in `not_adopted`. A whole source removed with `source.unregister` drops its adopted rows and leaves the children as top-level sources, as for any promote.
+
+The other direction: `source.add_github` of an `owner/repo` (or `source.add_drive` with a `folder`) that a whole-account source already covers is `source.promote` of it under the name given. Whether it is covered is decided from the cache before any request (a Drive folder given by id costs one read of that folder), after `name_taken`, and the parent-state rule of the promote applies (`parent_indexing`, `source_offline`). The reply is the add's own shape with `promoted` set to the promote's reply; nothing is stored twice. A GitHub repo is promoted on the branch the whole source lists it on, its default: a covered add that names another branch is refused with `already_covered`, changing nothing, because the parent holds no other branch to hand over and a source of its own would hold the repo twice. A repo or folder no whole source holds registers as a single source as before.
 
 The first index of a whole-account GitHub source reads ONE tarball per repo, not one blob per file (a single-repo source keeps one blob read per file). For each repo in `remote_account_repos` that has a stored `head_sha` and at least one text file still to read, one at a time and in `owner/repo` order, the daemon sends `GET /repos/{owner}/{repo}/tarball/{head_sha}`: always the commit sha the listing stored (40 hex characters, checked before the request is made), never a branch name or `HEAD`, so one source never mixes commits. GitHub answers with a redirect to a signed URL on its download host. This is the only redirect the adapters follow: it is followed once, by hand, to an `https` URL on `codeload.github.com` with no user info and no port (when the adapter's base URL is a loopback address, a loopback `http` or `https` URL), and the second request carries no `Authorization` header and no cookie. Any other host, or a second redirect, fails that repo; the signed URL is never logged, never put in an error and never stored. The body is decoded as gzip and tar in memory, one entry at a time: at most one file is held (never more than `MAX_INDEXED_BYTES`, 20 MiB; a larger entry is skipped without being buffered), its text is parsed by the code a local file goes through (`write_remote_unit`, in one transaction per file) and the bytes are dropped. Nothing is written to disk. A path is read only if it is a listed item and its git blob sha (computed over the entry's bytes) equals the listed sha; a different sha leaves the item listed by name with the reason `changed_since_listing`. Symlinks, hard links, devices and other special entries are skipped (`not_a_regular_file`), binary extensions are never read, a Git LFS pointer is kept by name with `lfs_pointer`, an entry whose name is not UTF-8 or holds a NUL byte, a `..` part or a leading `/` is ignored and fails nothing, and a listed text file the archive does not hold gets `not_in_tarball`. When every repo has been read or has failed, the source is `active` and its first index is complete; `index_done` and `index_total` rise as repos finish. A repo with no commit is an empty folder and gets no request. A repo GitHub refuses (403, 404, 451), or whose archive is not a valid gzip and tar stream, fails alone: its unread files are `needs_attention` with the reason and the source still becomes `active`. A network that fails, a 5xx or an archive that ends early stops the pass with the source `offline` and the reason; a token GitHub rejects stops it with `auth_required`; a rate limit waits until GitHub's reset. A restart while the source is not complete reads again, from scratch and with a fresh request, every repo whose pass did not finish, and sends no request for a repo that did: a repo is finished when none of its text files is still to be read (each has parsed rows or a reason), and there is no column for it, so a content hash alone is never taken for "the repo is done".
 
@@ -280,6 +284,152 @@ Reading and writing the files of a whole-account GitHub source (tephra-3 PR-6; `
     }
   },
   "sample": "source.add_github refused: already_covered"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "account"
+    }
+  },
+  "response": {
+    "result": {
+      "adopted": [
+        {
+          "branch": "main",
+          "folder": "danrfletcher/atlas",
+          "source": "atlas-one"
+        }
+      ],
+      "branch": "",
+      "commit": "",
+      "files": 0,
+      "index_done": 0,
+      "index_total": 0,
+      "kind": "github",
+      "name": "account",
+      "repo": "@account",
+      "repos": 0,
+      "skipped": [],
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_github: whole account adopting a single source"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "include_orgs": false,
+      "name": "again"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "already_covered"
+      },
+      "message": "the GitHub account \"fake-user\" is already covered by the source \"account\": nothing was added and no repository was listed (remove \"account\" first to add the account again)"
+    }
+  },
+  "sample": "source.add_github refused: already_covered, a second whole account"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "name": "all-drive"
+    }
+  },
+  "response": {
+    "result": {
+      "adopted": [
+        {
+          "folder": "My Drive/Notes",
+          "source": "notes-one"
+        }
+      ],
+      "files": 0,
+      "folder": "@drive",
+      "folder_name": "the whole Drive (My Drive, Shared Drives, Shared with me)",
+      "index_done": 0,
+      "index_total": 0,
+      "kind": "drive",
+      "name": "all-drive",
+      "status": "indexing"
+    }
+  },
+  "sample": "source.add_drive: whole Drive adopting a single folder"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_drive",
+    "params": {
+      "include_shared_with_me": false,
+      "name": "again"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32011,
+      "data": {
+        "reason": "already_covered"
+      },
+      "message": "the Google Drive of \"perm-1\" is already covered by the source \"all-drive\": nothing was added and nothing was listed (remove \"all-drive\" first to add the Drive again)"
+    }
+  },
+  "sample": "source.add_drive refused: already_covered, a second whole Drive"
+}
+```
+
+```json
+{
+  "request": {
+    "method": "source.add_github",
+    "params": {
+      "name": "atlas-one",
+      "repo": "danrfletcher/atlas"
+    }
+  },
+  "response": {
+    "result": {
+      "branch": "main",
+      "commit": "",
+      "files": 4,
+      "index_done": 3,
+      "index_total": 3,
+      "kind": "github",
+      "name": "atlas-one",
+      "promoted": {
+        "deferred": 0,
+        "files_changed": 0,
+        "folder": "danrfletcher/atlas",
+        "kind": "github",
+        "name": "atlas-one",
+        "parent": "account",
+        "skipped": [],
+        "status": "applied",
+        "target": "danrfletcher/atlas",
+        "units_moved": 4
+      },
+      "repo": "danrfletcher/atlas",
+      "status": "active"
+    }
+  },
+  "sample": "source.add_github: a covered repo is promoted"
 }
 ```
 
@@ -1528,7 +1678,7 @@ A linking file that may not be written is skipped, not forced: a file in a repo 
 
 A promoted repo that is deleted or hidden from the token (GitHub answers 404 or 403 for the repo's ref), and a promoted Drive folder that is put in the bin or is gone from the account (deleted, or no longer shared: the changes feed says it was removed, or a re-list cannot find it), set the CHILD to `needs_attention` with a `status_reason` that names it and says nothing was removed. The child keeps its rows, units and cached files, and the Drive child applies none of that poll's changes (its feed position is not moved, so the folder coming back is read as one ordinary poll and the child returns to `active`); the parent is untouched: same status, same rows, and it goes on polling. A promoted Drive folder that is renamed, or moved under another folder, keeps working (it is followed by its id), is not listed again in the parent under either name and stays excluded after a restart.
 
-A refusal changes nothing, makes no request and sends nothing. It is a `SOURCE_ERROR` whose `data.reason` is one of: `bare_owner` (an owner and no repo), `my_drive_root`, `shared_drives_root` or `shared_with_me_root` (the whole of it is not one folder), `not_a_folder` (a file), `parent_indexing` (the whole-account source is still reading its first index), `source_offline` (it is offline), `queued_uploads` (the root holds edits waiting to be uploaded), `invalid_name`, `name_taken` (compared without regard to case, against local and remote sources), `already_promoted` (the root is a source already, or inside one), `covers_promoted` (the folder holds a promoted source), `not_whole_account` (`source` is no whole-account source), `invalid_folder` and `not_found` (the repo or folder is not there). `tephractl source promote <name> @<parent>:<folder>` calls it and prints the counts and one line for each skipped link; `--json` prints the reply. Not part of this call: adopting or covering a repo (a later change). Undoing a remote promote is `source.unpromote`, below.
+A refusal changes nothing, makes no request and sends nothing. It is a `SOURCE_ERROR` whose `data.reason` is one of: `bare_owner` (an owner and no repo), `my_drive_root`, `shared_drives_root` or `shared_with_me_root` (the whole of it is not one folder), `not_a_folder` (a file), `parent_indexing` (the whole-account source is still reading its first index), `source_offline` (it is offline), `queued_uploads` (the root holds edits waiting to be uploaded), `invalid_name`, `name_taken` (compared without regard to case, against local and remote sources), `already_promoted` (the root is a source already, or inside one), `covers_promoted` (the folder holds a promoted source), `not_whole_account` (`source` is no whole-account source), `invalid_folder` and `not_found` (the repo or folder is not there). `tephractl source promote <name> @<parent>:<folder>` calls it and prints the counts and one line for each skipped link; `--json` prints the reply. Adopting a repo or folder when a whole source is added, and adding one a whole source covers, are in the remote reference (tephra-3 PR-12). Undoing a remote promote is `source.unpromote`, below.
 
 `source.promote` of a folder of a repo, as the daemon answers it (the repo `danrfletcher/atlas` has `docs/`; the child is a GitHub source of the whole repo whose `subpath` is `docs`). The folder `doc` is only part of a name, and is refused:
 
@@ -1620,7 +1770,7 @@ The clone is the person's, so it is MOVED and nothing else: a rename of `remote/
 
 If the child followed another branch than the parent's default branch, the parent's wins, the repo goes back on its default branch, and `notices` says so. The reply is `{name, parent, folder, units_moved, files_changed, deferred, status, kept_clone_path, notices, skipped}`: the fields of the local call and the three new ones, and a local source's reply is unchanged.
 
-A refusal changes nothing, moves nothing, sends nothing and makes no request: it is a `SOURCE_ERROR` whose `data.reason` is one of, in the order they are checked: `not_promoted` (the parent is gone or was never one), `source_offline` (the parent is offline), `parent_indexing` (it is still reading its first index), `queued_uploads` (the child holds edits waiting to be uploaded; the message gives the count) and `has_promoted_children` (a source was promoted out of the child; the message names each, and it must be folded back first). `tephractl source unpromote <name>` calls it and prints the counts, the kept clone's path, each notice and one line for each skipped link; `--json` prints the reply. Not part of this call: adopting or covering a repo (a later change).
+A refusal changes nothing, moves nothing, sends nothing and makes no request: it is a `SOURCE_ERROR` whose `data.reason` is one of, in the order they are checked: `not_promoted` (the parent is gone or was never one), `source_offline` (the parent is offline), `parent_indexing` (it is still reading its first index), `queued_uploads` (the child holds edits waiting to be uploaded; the message gives the count) and `has_promoted_children` (a source was promoted out of the child; the message names each, and it must be folded back first). `tephractl source unpromote <name>` calls it and prints the counts, the kept clone's path, each notice and one line for each skipped link; `--json` prints the reply. Adopting a repo or folder when a whole source is added, and adding one a whole source covers, are in the remote reference (tephra-3 PR-12).
 
 `source.unpromote` of a folder of a repo:
 

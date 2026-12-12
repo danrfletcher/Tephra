@@ -518,15 +518,22 @@ fn the_my_drive_root_is_refused_by_its_id_and_a_shared_folder_with_no_parents_is
 
     // `sw-proj` has no parents and no driveId (see `world`) and is not the
     // root: somebody shared it from their own My Drive. It is added, with
-    // its paths relative to it, and so is the same folder in the whole
-    // listing.
+    // its paths relative to it. The whole listing holds the same folder, and
+    // the whole add takes the single source in as a child (PR-12), so the
+    // folder is in `proj` only and its rows are as they were.
     let reply = rig.add_active("proj", "sw-proj");
     assert_eq!(reply["status"], json!("active"), "{reply}");
     assert_eq!(rig.paths("proj"), vec!["a.md"]);
     add_all(&rig, "gdrive");
-    assert!(rig
+    assert_eq!(rig.paths("proj"), vec!["a.md"]);
+    assert!(!rig
         .paths("gdrive")
         .contains(&"Shared with me/Proj/a.md".to_string()));
+    let cache = tephra_cache::Cache::open_read_only(&rig.d.cache_path).unwrap();
+    let roots = cache.remote_promoted_roots().unwrap();
+    assert_eq!(roots.len(), 1, "{roots:?}");
+    assert_eq!(roots[0].source, "proj");
+    assert_eq!(roots[0].drive_folder_id.as_deref(), Some("sw-proj"));
 }
 
 #[test]

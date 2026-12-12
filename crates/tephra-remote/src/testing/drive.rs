@@ -288,6 +288,7 @@ struct State_ {
     seq: u64,
     page_size: Option<usize>,
     user_name: String,
+    permission_id: String,
     /// Change page tokens below this are answered 400 (Drive forgets old
     /// ones).
     reject_tokens_below: u64,
@@ -350,6 +351,7 @@ impl FakeDrive {
             seq: 100,
             page_size: None,
             user_name: "Fake User".to_string(),
+            permission_id: "perm-1".to_string(),
             reject_tokens_below: 0,
             fail_changes_page: None,
             created_counter: 0,
@@ -412,6 +414,12 @@ impl FakeDrive {
     /// The display name `GET /about` answers with.
     pub fn set_user_name(&self, name: &str) {
         self.state().user_name = name.to_string();
+    }
+
+    /// The permission id `GET /about` answers with: the signed-in Google
+    /// account, as a whole-Drive source names it (default `perm-1`).
+    pub fn set_permission_id(&self, id: &str) {
+        self.state().permission_id = id.to_string();
     }
 
     /// At most this many items per page, whatever the request asks for
@@ -947,9 +955,12 @@ fn lock(shared: &Shared) -> MutexGuard<'_, State_> {
 }
 
 async fn about(State(shared): State<Shared>, headers: HeaderMap) -> Response {
-    let name = lock(&shared).user_name.clone();
+    let (name, permission_id) = {
+        let state = lock(&shared);
+        (state.user_name.clone(), state.permission_id.clone())
+    };
     let body = json!({
-        "user": { "displayName": name, "emailAddress": "fake@example.test", "permissionId": "perm-1" }
+        "user": { "displayName": name, "emailAddress": "fake@example.test", "permissionId": permission_id }
     });
     etagged(&headers, "application/json", body.to_string().into_bytes())
 }

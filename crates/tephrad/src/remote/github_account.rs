@@ -157,8 +157,7 @@ impl SourceRegistry {
 
         // 6. One transaction. The checks are made again under the cache
         // lock, so of two adds racing for one login exactly one stores.
-        let new_items: Vec<NewRemoteItem<'_>> = items.iter().map(TreeItem::as_new).collect();
-        {
+        let (adoption, rows, files) = {
             let cache = self.cache.lock().unwrap();
             let lowered = name.to_lowercase();
             if cache
@@ -176,6 +175,15 @@ impl SourceRegistry {
             {
                 return Err(already_covered(&login, &existing));
             }
+            // PR-12: the single-repo sources this account covers become its
+            // promoted children. Decided from the listing just taken and the
+            // cache under this same lock (no request, and no single source
+            // can appear before the store): the repos they hold are left out
+            // of the parent's rows so a file is in one source only.
+            let adoption = super::adopt::plan_github(&cache, &rows, &login)?;
+            let (items, rows) =
+                super::adopt::leave_out_github(items, |i| i.path.as_str(), rows, &adoption.roots);
+            let new_items: Vec<NewRemoteItem<'_>> = items.iter().map(TreeItem::as_new).collect();
             let new = NewRemoteSource {
                 name,
                 kind: GITHUB_KIND,
@@ -193,14 +201,22 @@ impl SourceRegistry {
                 subpath: None,
             };
             retry_cache_on_busy(&self.gate, || {
-                cache.add_whole_github_source(&new, &options, &new_items, &rows, MAX_INDEXED_BYTES)
+                cache.add_whole_github_source_adopting(
+                    &new,
+                    &options,
+                    &new_items,
+                    &rows,
+                    &adoption.roots,
+                    MAX_INDEXED_BYTES,
+                )
             })?;
-        }
-        let files = new_items.len();
+            (adoption, rows, new_items.len())
+        };
         tracing::info!(
             source = %name,
             repos = rows.len(),
             skipped = skipped.len(),
+            adopted = adoption.adopted.len(),
             files,
             "whole-account GitHub source added"
         );
@@ -226,6 +242,9 @@ impl SourceRegistry {
             index_total: progress.total,
             repos: Some(rows.len()),
             skipped: Some(skipped),
+            adopted: (!adoption.adopted.is_empty()).then_some(adoption.adopted),
+            not_adopted: (!adoption.left.is_empty()).then_some(adoption.left),
+            promoted: None,
         })
     }
 

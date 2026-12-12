@@ -1270,6 +1270,8 @@ impl FixService {
         registry: std::sync::Arc<crate::registry::SourceRegistry>,
     ) -> Self {
         let events = crate::fixes::event::RenameEvents::new(registry.clone(), engine.clone());
+        // A covered add (PR-12) promotes through the same engine.
+        registry.set_fix_engine(engine.clone());
         FixService {
             engine,
             registry,

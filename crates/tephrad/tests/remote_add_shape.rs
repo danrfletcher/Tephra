@@ -182,6 +182,9 @@ fn a_valid_whole_drive_call_adds_one_source_with_its_switches_in_the_options_row
     ] {
         let mut params = params;
         params["name"] = json!(name);
+        // One Google account, one whole-Drive source (E5): each is added as
+        // another account.
+        w.drive.set_permission_id(&format!("perm-{name}"));
         let reply = w.d.rpc("source.add_drive", params.clone());
         assert!(reply.get("error").is_none(), "{params}: {reply}");
         assert_eq!(reply["result"]["kind"], json!("drive"), "{reply}");
@@ -265,7 +268,11 @@ fn names_and_text_are_taken_as_typed_and_a_name_of_the_longest_length_reaches_th
     // Drive's whole form lists My Drive of its own fake. Its names share the
     // namespace, so they differ from the GitHub ones above.
     let long = "m".repeat(64);
-    for name in [long.as_str(), "日本語-ドライブ", "Drivé", "d.b"] {
+    for (i, name) in [long.as_str(), "日本語-ドライブ", "Drivé", "d.b"]
+        .iter()
+        .enumerate()
+    {
+        w.drive.set_permission_id(&format!("perm-{i}"));
         let reply = w.d.rpc("source.add_drive", json!({ "name": name }));
         assert!(reply.get("error").is_none(), "{name}: {reply}");
         assert_eq!(reply["result"]["name"], json!(name), "{name}");

@@ -469,9 +469,8 @@ fn a_parent_that_is_gone_is_not_promoted() {
 
 /// E9 / G8: removing the parent leaves the child a standalone source with
 /// its items, units and links, and no row says it was ever promoted out of
-/// anything: a source added under the parent's name later lists the repo,
-/// and unpromoting the child is refused (`not_promoted`), not folded into
-/// that source.
+/// anything. A source added under the parent's name later is a new source:
+/// it adopts the child afresh (PR-12) and nothing moves.
 #[test]
 fn a_child_of_a_removed_parent_is_standalone_even_when_the_name_is_used_again() {
     let a = Acct::start();
@@ -512,35 +511,32 @@ fn a_child_of_a_removed_parent_is_standalone_even_when_the_name_is_used_again() 
     assert_eq!(unit_ids(&a.d.cache_path, CHILD), units);
     assert_eq!(a.file(BETA, "notes/setup-ref.md"), beta_promoted);
 
-    // A source added under the name `gh` again is a new source: it lists
-    // the repo the child holds, and the child is not folded into it.
-    a.d.ok("source.add_github", json!({"name": SRC}));
+    // A source added under the name `gh` again is a new source (PR-12): the
+    // child stands inside its scope, so it takes the child in as a promoted
+    // child of its own, nothing moved and no link rewritten. It does not list
+    // the repo, and no row of the old parent comes back.
+    let writes = a.fixes().len();
+    let reply = a.d.ok("source.add_github", json!({"name": SRC}));
+    assert_eq!(reply["adopted"][0]["source"], CHILD, "{reply}");
     a.d.wait_active(SRC);
     a.sync();
     a.sync();
     let listed = paths(&a.d.cache_path, SRC);
     assert!(
-        listed.contains(&format!("{ALPHA}/{OLD}")),
-        "the new `gh` lists the repo: {listed:?}"
+        listed.iter().all(|p| !p.starts_with(&format!("{ALPHA}/"))),
+        "the new `gh` does not list the child's repo: {listed:?}"
     );
-    let before_attempt = (
-        paths(&a.d.cache_path, CHILD),
-        unit_ids(&a.d.cache_path, CHILD),
-        listed,
-    );
-    let reply = unpromote(&a.d, CHILD);
-    assert_eq!(refusal_reason(&reply), "not_promoted", "{reply}");
-    assert!(a.d.source_row(CHILD).is_some());
     assert_eq!(
-        (
-            paths(&a.d.cache_path, CHILD),
-            unit_ids(&a.d.cache_path, CHILD),
-            paths(&a.d.cache_path, SRC)
-        ),
-        before_attempt,
-        "the refusal changed nothing"
+        roots(&format!(
+            "SELECT count(*) FROM remote_promoted_roots WHERE source = '{CHILD}' \
+             AND parent_source = '{SRC}' AND prefix = '{ALPHA}'"
+        )),
+        1
     );
+    assert_eq!(paths(&a.d.cache_path, CHILD), items);
+    assert_eq!(unit_ids(&a.d.cache_path, CHILD), units);
     assert_eq!(a.file(BETA, "notes/setup-ref.md"), beta_promoted);
+    assert_eq!(a.fixes().len(), writes, "the adoption wrote no entry");
     a.d.close();
 }
 

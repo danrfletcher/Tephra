@@ -530,11 +530,22 @@ impl PollJob {
     /// off while it was listed: a fresh start token FIRST, then every root
     /// listed again, the rows brought in line with it, and every text file
     /// read again from scratch.
+    ///
+    /// A source cut off while its ADD listed it (PR-12) is the one case
+    /// that has not taken in the single-folder sources inside it yet: they
+    /// are planned from this listing, left out of it, and written as
+    /// promoted children in the transaction that stores it, so a crash in
+    /// the add leaves the whole source with every adoption or nothing, and
+    /// no file in two sources.
     pub(super) async fn recover_whole_drive(&self, source: &RemoteSourceRow) -> Step {
         let scope = self.whole_scope().await;
-        let Some(excluded) = self.promoted_now().await else {
+        let Some(mut excluded) = self.promoted_now().await else {
             return Step::Next(None);
         };
+        let cut_off = self
+            .db(|c, n| c.remote_listing_pending(n))
+            .await
+            .unwrap_or(false);
         let token = match self.hub.drive.start_page_token_anywhere().await {
             Ok(token) => token,
             Err(e) => return self.fail_drive(source, e).await,
@@ -553,6 +564,26 @@ impl PollJob {
             Err(e) => return self.fail_drive(source, e).await,
         };
         let mut listing = listing;
+        let mut adopt: Vec<tephra_cache::AdoptedRoot> = Vec::new();
+        if cut_off {
+            let places = crate::remote::adopt::drive_places(&listing);
+            match self
+                .db(move |c, n| {
+                    let account = c.remote_source_options(n)?.and_then(|o| o.account);
+                    crate::remote::adopt::plan_drive_in(c, &places, account.as_deref())
+                })
+                .await
+            {
+                Ok(plan) => {
+                    excluded.extend(plan.roots.iter().filter_map(|r| r.drive_folder_id.clone()));
+                    adopt = plan.roots;
+                }
+                Err(e) => {
+                    tracing::warn!(source = %self.name, error = %e, "could not plan the adoption before a re-list");
+                    return Step::Next(None);
+                }
+            }
+        }
         strip_whole(&mut listing, &excluded);
         let mem = WholeMemory::from_listing(&listing, scope, self.hub.clock.now());
         let wanted = Wanted {
@@ -563,7 +594,7 @@ impl PollJob {
             fixed: listing.fixed,
             folders: None,
         };
-        self.start_index_over(token, wanted, move |job| {
+        self.start_index_over_adopting(token, wanted, adopt, move |job| {
             *job.whole.lock().unwrap_or_else(|p| p.into_inner()) = mem;
         })
         .await

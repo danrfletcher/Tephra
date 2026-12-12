@@ -281,10 +281,41 @@ impl Cache {
         items: &[NewRemoteItem<'_>],
         max_indexed_bytes: u64,
     ) -> Result<i64, CacheError> {
+        self.add_remote_source_for(new, items, max_indexed_bytes, None)
+    }
+
+    /// [`Cache::add_remote_source`] that also records `account`, the
+    /// signed-in GitHub login the single source was added under, in a
+    /// `remote_source_options` row (the switches all on, no subpath), in the
+    /// same transaction. A whole-account source added later adopts only the
+    /// single sources of its own account (ticket tephra-3, PR-12, F9).
+    /// `None` records nothing: the account is unknown.
+    pub fn add_remote_source_for(
+        &self,
+        new: &NewRemoteSource<'_>,
+        items: &[NewRemoteItem<'_>],
+        max_indexed_bytes: u64,
+        account: Option<&str>,
+    ) -> Result<i64, CacheError> {
         let tx = self.connection().unchecked_transaction()?;
         let source_id = self.write_remote_source(new, items, max_indexed_bytes)?;
+        self.insert_single_account(new.name, account)?;
         tx.commit()?;
         Ok(source_id)
+    }
+
+    /// The `remote_source_options` row of a single source: only its
+    /// `account`. Nothing when `account` is `None`.
+    fn insert_single_account(&self, name: &str, account: Option<&str>) -> Result<(), CacheError> {
+        if let Some(account) = account {
+            self.connection().execute(
+                "INSERT INTO remote_source_options \
+                 (source, account, include_orgs, include_forks, include_shared_drives, \
+                  include_shared_with_me, subpath) VALUES (?1, ?2, 1, 1, 1, 1, NULL)",
+                params![name, account],
+            )?;
+        }
+        Ok(())
     }
 
     /// The writes of [`Cache::add_remote_source`], inside the transaction
@@ -336,6 +367,25 @@ impl Cache {
         repos: &[AccountRepoRow],
         max_indexed_bytes: u64,
     ) -> Result<i64, CacheError> {
+        self.add_whole_github_source_adopting(new, options, items, repos, &[], max_indexed_bytes)
+    }
+
+    /// [`Cache::add_whole_github_source`] that also records `adopted`: the
+    /// single-repo sources that now are promoted children of the new source
+    /// (ticket tephra-3, PR-12). Their `remote_promoted_roots` rows are
+    /// written in the same transaction, so the source is stored with every
+    /// adoption or not at all. `items` and `repos` must already leave out
+    /// what the children hold (see [`crate::AdoptedRoot`]); nothing of a
+    /// child's own rows is touched.
+    pub fn add_whole_github_source_adopting(
+        &self,
+        new: &NewRemoteSource<'_>,
+        options: &RemoteSourceOptions,
+        items: &[NewRemoteItem<'_>],
+        repos: &[AccountRepoRow],
+        adopted: &[crate::AdoptedRoot],
+        max_indexed_bytes: u64,
+    ) -> Result<i64, CacheError> {
         let tx = self.connection().unchecked_transaction()?;
         let source_id = self.write_remote_source(new, items, max_indexed_bytes)?;
         self.connection().execute(
@@ -371,6 +421,7 @@ impl Cache {
             ])?;
         }
         drop(stmt);
+        self.insert_adopted_roots(new.name, adopted)?;
         tx.commit()?;
         Ok(source_id)
     }
@@ -488,8 +539,20 @@ impl Cache {
     /// [`Cache::abandon_remote_source`]. A name already in `sources` is
     /// [`CacheError::DuplicateSource`].
     pub fn begin_remote_source(&self, new: &NewRemoteSource<'_>) -> Result<i64, CacheError> {
+        self.begin_remote_source_for(new, None)
+    }
+
+    /// [`Cache::begin_remote_source`] that also records `account`, the
+    /// signed-in Google user the single folder was added under, as
+    /// [`Cache::add_remote_source_for`] does (F9).
+    pub fn begin_remote_source_for(
+        &self,
+        new: &NewRemoteSource<'_>,
+        account: Option<&str>,
+    ) -> Result<i64, CacheError> {
         let tx = self.connection().unchecked_transaction()?;
         let source_id = self.begin_remote_source_rows(new)?;
+        self.insert_single_account(new.name, account)?;
         tx.commit()?;
         Ok(source_id)
     }
@@ -578,6 +641,20 @@ impl Cache {
         items: &[NewRemoteItem<'_>],
         max_indexed_bytes: u64,
     ) -> Result<i64, CacheError> {
+        self.fill_whole_drive_source(name, items, &[], max_indexed_bytes)
+    }
+
+    /// [`Cache::fill_remote_source`] that also records `adopted`: the
+    /// single-folder sources that now are promoted children of this
+    /// whole-Drive source (PR-12), in the same transaction as the listing.
+    /// `items` must already leave out what the children hold.
+    pub fn fill_whole_drive_source(
+        &self,
+        name: &str,
+        items: &[NewRemoteItem<'_>],
+        adopted: &[crate::AdoptedRoot],
+        max_indexed_bytes: u64,
+    ) -> Result<i64, CacheError> {
         let state = self.remote_poll_state(name)?;
         let source = self.get_source(name)?;
         let (Some(state), Some(source)) = (state, source) else {
@@ -587,6 +664,7 @@ impl Cache {
             return Err(CacheError::SourceNotFound(name.to_string()));
         }
         let tx = self.connection().unchecked_transaction()?;
+        self.insert_adopted_roots(name, adopted)?;
         self.insert_remote_items(name, source.id, items, max_indexed_bytes)?;
         if let Some(commit) = &state.commit {
             self.connection().execute(
@@ -615,6 +693,12 @@ impl Cache {
         )?;
         self.connection()
             .execute("DELETE FROM remote_sources WHERE name = ?1", [name])?;
+        // A half-added whole source holds no adoption (they are written with
+        // its listing), but a root row naming it as parent never outlives it.
+        self.connection().execute(
+            "DELETE FROM remote_promoted_roots WHERE parent_source = ?1",
+            [name],
+        )?;
         self.delete_source(name)?;
         tx.commit()?;
         Ok(())

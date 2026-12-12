@@ -69,6 +69,18 @@ pub fn scenarios() -> Vec<Scenario> {
             run: whole_sources,
         },
         Scenario {
+            name: "adopted",
+            run: adopted,
+        },
+        Scenario {
+            name: "adopted drive",
+            run: adopted_drive,
+        },
+        Scenario {
+            name: "covered add",
+            run: covered_add,
+        },
+        Scenario {
             name: "promoted folder",
             run: promoted_folder,
         },
@@ -468,6 +480,92 @@ fn whole_sources() -> Run {
 /// A folder of a repo of the whole-account source becomes a source of its own
 /// (PR-10): the reply of `source.promote`, and the refusal of a folder that is
 /// not one.
+/// A whole-account add takes in the single source inside its scope (PR-12):
+/// the reply lists it under `adopted`, and nothing was moved or rewritten.
+fn adopted() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok(
+        "source.add_github",
+        json!({ "name": "atlas-one", "repo": "danrfletcher/atlas" }),
+    );
+    w.d.wait_active("atlas-one");
+    let mut out = Vec::new();
+    out.push(call_volatile(
+        "source.add_github: whole account adopting a single source",
+        w.call("source.add_github", json!({ "name": "account" })),
+        WHILE_INDEXING,
+    ));
+    out.push(call(
+        "source.add_github refused: already_covered, a second whole account",
+        w.call(
+            "source.add_github",
+            json!({ "name": "again", "include_orgs": false }),
+        ),
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A whole-Drive add takes in the single-folder source inside its scope
+/// (PR-12): the reply lists it under `adopted`, by folder id, and a second
+/// whole Drive for the same Google account is refused as `already_covered`.
+fn adopted_drive() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok(
+        "source.add_drive",
+        json!({ "name": "notes-one", "folder": DRIVE_FOLDER }),
+    );
+    w.d.wait_active("notes-one");
+    let mut out = Vec::new();
+    out.push(call_volatile(
+        "source.add_drive: whole Drive adopting a single folder",
+        w.call("source.add_drive", json!({ "name": "all-drive" })),
+        WHILE_INDEXING,
+    ));
+    out.push(call(
+        "source.add_drive refused: already_covered, a second whole Drive",
+        w.call(
+            "source.add_drive",
+            json!({ "name": "again", "include_shared_with_me": false }),
+        ),
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// A repo the whole-account source already covers is promoted out of it
+/// under the name given (PR-12): the reply of the add carries `promoted`.
+fn covered_add() -> Run {
+    let w = World::start_tuned(Tuning {
+        fixes: true,
+        ..Tuning::default()
+    });
+    w.d.ok("source.add_github", json!({ "name": "account" }));
+    w.d.wait_active("account");
+    let mut out = Vec::new();
+    out.push(call(
+        "source.add_github: a covered repo is promoted",
+        w.call(
+            "source.add_github",
+            json!({ "name": "atlas-one", "repo": "danrfletcher/atlas" }),
+        ),
+    ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
 fn promoted_folder() -> Run {
     let w = World::start_tuned(Tuning {
         fixes: true,
