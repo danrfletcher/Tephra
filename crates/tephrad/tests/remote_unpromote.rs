@@ -304,6 +304,9 @@ fn a_local_note_linking_into_the_child_is_spelled_the_parents_way_again() {
         json!({"name": "vault", "root": vault.root().to_string_lossy()}),
     );
     assert!(reply.get("error").is_none(), "{reply}");
+    // A local register answers before the folder is indexed: the promote
+    // can only rewrite a link the index already holds.
+    a.d.wait_indexed("vault");
     a.d.connect().drain_graph_changed(remote_support::QUIET);
     let note = vault.root().join("Outside.md");
 
