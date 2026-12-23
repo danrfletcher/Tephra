@@ -112,6 +112,8 @@ struct RepoPlan {
 /// How reading one repo ended.
 enum RepoEnd {
     Done,
+    /// The repo has a local clone: it was not asked for.
+    Skipped,
     /// This repo only failed, with a reason a person can act on.
     Failed(String),
     Stop(Stop),
@@ -148,6 +150,7 @@ impl IndexJob {
             let full = plan.full.clone();
             match self.read_repo(plan).await? {
                 RepoEnd::Done => {}
+                RepoEnd::Skipped => continue,
                 RepoEnd::Failed(why) => {
                     tracing::warn!(source = %self.name, repo = %full, reason = %why, "repo could not be read from its tarball");
                     let prefix = format!("{full}/");
@@ -250,7 +253,7 @@ impl IndexJob {
             self.db(move |c, n| {
                 let tx = c.connection().unchecked_transaction()?;
                 for path in &missing {
-                    c.set_remote_item_reason(n, path, Some(REASON_NOT_IN_TARBALL))?;
+                    set_read_reason(c, n, path, REASON_NOT_IN_TARBALL)?;
                 }
                 tx.commit()?;
                 Ok(())
@@ -264,6 +267,19 @@ impl IndexJob {
     /// for. `Err` says how this repo ends instead.
     async fn open_tarball(&self, target: &RepoRef, sha: &str) -> Result<BodyStream, RepoEnd> {
         loop {
+            // Asked before every request: the repo may have got a clone
+            // while an earlier one downloaded, or during a rate-limit wait.
+            if let Some((owner, repo)) = target.full_name().split_once('/') {
+                let (owner, repo) = (owner.to_string(), repo.to_string());
+                match self.db(move |c, _| c.is_skipped(&owner, &repo)).await {
+                    Ok(false) => {}
+                    Ok(true) => return Err(RepoEnd::Skipped),
+                    Err(e) => {
+                        tracing::warn!(source = %self.name, error = %e, "could not look for a repo's local clone; the pass stops");
+                        return Err(RepoEnd::Stop(Stop::Shutdown));
+                    }
+                }
+            }
             match self.hub.adapter.stream_tarball(target, sha).await {
                 Ok(body) => {
                     if self
@@ -333,11 +349,28 @@ fn handle_event(
         TarEvent::Skipped { path, why } => {
             let full = format!("{prefix}{path}");
             let reason = reason_of(why);
-            handle.run(|c, n| c.set_remote_item_reason(n, &full, Some(reason)))?;
+            handle.run(|c, n| set_read_reason(c, n, &full, reason))?;
             seen.insert(path);
         }
     }
     Ok(())
+}
+
+/// Notes why a listed file was not read. A kept edited copy (its repo was
+/// skipped during the download) keeps its own reason.
+fn set_read_reason(
+    cache: &tephra_cache::Cache,
+    name: &str,
+    path: &str,
+    reason: &str,
+) -> Result<(), tephra_cache::CacheError> {
+    let kept = cache
+        .remote_item_reason(name, path)?
+        .is_some_and(|r| r.as_deref() == Some(tephra_cache::REASON_DELETED_ON_REMOTE));
+    if kept {
+        return Ok(());
+    }
+    cache.set_remote_item_reason(name, path, Some(reason))
 }
 
 fn reason_of(why: SkipReason) -> &'static str {

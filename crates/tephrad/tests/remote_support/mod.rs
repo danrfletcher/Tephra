@@ -294,6 +294,9 @@ pub struct Tuning {
     /// How often the clone checker runs a pass. The default is longer than
     /// any test, so none has a timed pass unless it asks.
     pub clone_tick: Duration,
+    /// Run `start_all` before `resume_remote_sources`, as `main.rs` does: it
+    /// makes the start-up clone check.
+    pub start_all: bool,
 }
 
 impl Default for Tuning {
@@ -308,6 +311,7 @@ impl Default for Tuning {
             fix_clock: None,
             stop_after_remote_commit: false,
             clone_tick: Duration::from_secs(3600),
+            start_all: false,
         }
     }
 }
@@ -537,6 +541,9 @@ impl Daemon {
         )));
         // Start-up, as `main.rs` does it: remote sources answer from the
         // cache; a first index that was cut short is read again from scratch.
+        if tuning.start_all {
+            registry.start_all(|| false);
+        }
         registry.resume_remote_sources();
         Daemon {
             registry,
@@ -688,18 +695,31 @@ impl Daemon {
         self.shutdown();
     }
 
+    /// [`Daemon::close_keeping_data`] with the local sources left
+    /// registered, as a killed or stopped daemon leaves them.
+    /// Hands back the data dir if the daemon made its own.
+    pub fn close_keeping_sources(mut self) -> Option<tempfile::TempDir> {
+        let dir = self._own_dir.take();
+        self.stop_serving();
+        dir
+    }
+
     fn shutdown(&mut self) {
+        self.stop_serving();
+        for row in self.registry.list().unwrap_or_default() {
+            if !row.is_remote() {
+                let _ = self.registry.unregister(&row.name);
+            }
+        }
+    }
+
+    fn stop_serving(&mut self) {
         let _ = self.stop.send(true);
         if let Some(handle) = self.forwarder.take() {
             let _ = self.rt.block_on(handle);
         }
         self.server.abort();
         let _ = self.rt.block_on(&mut self.server);
-        for row in self.registry.list().unwrap_or_default() {
-            if !row.is_remote() {
-                let _ = self.registry.unregister(&row.name);
-            }
-        }
     }
 }
 

@@ -156,6 +156,20 @@ impl Cache {
         Ok(n > 0)
     }
 
+    /// The `reason` of the item `path` of `source`; `None` when there is no
+    /// such item.
+    pub fn remote_item_reason(
+        &self,
+        source: &str,
+        path: &str,
+    ) -> Result<Option<Option<String>>, CacheError> {
+        let mut stmt = self
+            .connection()
+            .prepare_cached("SELECT reason FROM remote_items WHERE source = ?1 AND path = ?2")?;
+        let mut rows = stmt.query_map(params![source, path], |r| r.get(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// Adds the item, or brings the row of that path to this listing (kind,
     /// sha, size). A reason from an earlier read (an LFS pointer, a blob
     /// that was gone) is cleared: the file is read again. An item whose

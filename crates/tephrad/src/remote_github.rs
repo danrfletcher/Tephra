@@ -1527,25 +1527,35 @@ pub(crate) enum ReadStop {
 }
 
 /// Writes the rows of one file from its bytes, or notes it is an LFS
-/// pointer and keeps it by name. The file's rows go in ONE transaction: a
-/// reader sees the file as it was or whole, and a kill leaves no unit with
-/// a content hash and part of its rows. Shared by the one-repo indexer and
-/// the account indexer.
+/// pointer and keeps it by name. Nothing is written unless the file still
+/// has its `remote_items` row (a skipped repo's are gone) and that row is not
+/// a kept edited copy. The file's rows go in ONE transaction: a reader sees
+/// the file as it was or whole, and a kill leaves no unit with a content
+/// hash and part of its rows. Shared by the one-repo indexer and the account
+/// indexer.
 pub(crate) fn write_file(
     cache: &Cache,
     name: &str,
     path: &str,
     bytes: &[u8],
 ) -> Result<(), tephra_cache::CacheError> {
-    if is_lfs_pointer(bytes) {
-        return cache.set_remote_item_reason(name, path, Some(REASON_LFS_POINTER));
-    }
     let Some(row) = cache.get_source(name)? else {
         return Ok(());
     };
     let tx = cache.connection().unchecked_transaction()?;
-    crate::scan::write_remote_unit(cache, row.id, path, bytes)
-        .map_err(crate::scan::cache_error_of)?;
+    match cache.remote_item_reason(name, path)? {
+        None => return Ok(()),
+        Some(reason) if reason.as_deref() == Some(tephra_cache::REASON_DELETED_ON_REMOTE) => {
+            return Ok(())
+        }
+        Some(_) => {}
+    }
+    if is_lfs_pointer(bytes) {
+        cache.set_remote_item_reason(name, path, Some(REASON_LFS_POINTER))?;
+    } else {
+        crate::scan::write_remote_unit(cache, row.id, path, bytes)
+            .map_err(crate::scan::cache_error_of)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1610,5 +1620,71 @@ mod tests {
     fn hhmm_is_utc_wall_time() {
         assert_eq!(hhmm_utc(0), "00:00 UTC");
         assert_eq!(hhmm_utc(13 * 3600 + 7 * 60 + 59), "13:07 UTC");
+    }
+
+    #[test]
+    fn a_file_is_written_only_while_its_item_row_stands_and_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+        let item = |path: &'static str| tephra_cache::NewRemoteItem {
+            revision: None,
+            path,
+            kind: "prose",
+            sha: "abc",
+            size: Some(5),
+            file_id: None,
+        };
+        let id = cache
+            .add_remote_source(
+                &tephra_cache::NewRemoteSource {
+                    name: "one",
+                    kind: "github",
+                    target: "dan/repo",
+                    branch: Some("main"),
+                    cursor: "c",
+                    now: 1,
+                },
+                &[item("a.md"), item("kept.md")],
+                MAX_INDEXED_BYTES,
+            )
+            .unwrap();
+        cache
+            .set_remote_item_reason(
+                "one",
+                "kept.md",
+                Some(tephra_cache::REASON_DELETED_ON_REMOTE),
+            )
+            .unwrap();
+        let pointer: &[u8] =
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 12\n";
+        let hashed = |path: &str| {
+            cache
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM units \
+                     WHERE source_id = ?1 AND rel_path = ?2 AND hash IS NOT NULL",
+                    rusqlite::params![id, path],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let reason = |path: &str| cache.remote_item_reason("one", path).unwrap();
+
+        // The item row is gone (the repo was skipped).
+        write_file(&cache, "one", "gone.md", b"# x\n").unwrap();
+        assert_eq!((hashed("gone.md"), reason("gone.md")), (0, None));
+        // A kept edited copy keeps its reason, LFS pointer or not.
+        for bytes in [b"# x\n".as_slice(), pointer] {
+            write_file(&cache, "one", "kept.md", bytes).unwrap();
+            assert_eq!(hashed("kept.md"), 0);
+            assert_eq!(
+                reason("kept.md"),
+                Some(Some(tephra_cache::REASON_DELETED_ON_REMOTE.to_string()))
+            );
+        }
+        write_file(&cache, "one", "a.md", b"# x\n").unwrap();
+        assert_eq!(hashed("a.md"), 1);
+        write_file(&cache, "one", "a.md", pointer).unwrap();
+        assert_eq!(reason("a.md"), Some(Some(REASON_LFS_POINTER.to_string())));
     }
 }

@@ -978,7 +978,8 @@ impl Cache {
             |r| r.get(0),
         )?;
         let items = self.remote_items(name)?;
-        if have > 0 || items.is_empty() {
+        // Kept copies alone get no unit, so there is nothing to make again.
+        if have > 0 || items.iter().all(crate::remote_sync::is_kept_deleted) {
             return Ok(false);
         }
         // A file the remote deleted while its cached copy had edits is not

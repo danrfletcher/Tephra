@@ -52,7 +52,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use tephra_cache::{
-    encode_cursor, AccountRepoRow, NewRemoteItem, NewRemoteSource, RemoteSourceOptions,
+    encode_cursor, AccountRepoRow, CacheError, NewRemoteItem, NewRemoteSource, RemoteSourceOptions,
 };
 use tephra_remote::credentials::{credential_state, CredentialState, Provider};
 use tephra_remote::github::{complete_tree, AccountRepo, GithubAdapter, RepoRef, TREE_TOO_LARGE};
@@ -61,6 +61,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use super::reasons;
+use crate::clones::unread_row;
 use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::registry::{
     retry_cache_on_busy, RegistryError, SourceChange, SourceChangeKind, SourceRegistry,
@@ -140,11 +141,22 @@ impl SourceRegistry {
             .map_err(refuse_account)?
             .login;
         self.ensure_account_free(&login)?;
+        // So a clone the timer has not seen yet is left out of the listing.
+        self.run_clone_check_for_add();
 
-        // 3 and 4. The repos, then each one's tree.
-        let (rows, items, skipped) =
-            self.runtime
-                .block_on(list_account(hub.adapter.clone(), waiter, &login, scope))?;
+        // 3 and 4. The repos, then each one's tree. A repo with a local
+        // clone is listed with no request for it.
+        let has_clone = |owner: &str, repo: &str| {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.is_skipped(owner, repo)
+        };
+        let (mut rows, mut items, skipped) = self.runtime.block_on(list_account(
+            hub.adapter.clone(),
+            waiter,
+            &login,
+            scope,
+            &has_clone,
+        ))?;
         for s in &skipped {
             tracing::warn!(
                 source = %name,
@@ -175,6 +187,24 @@ impl SourceRegistry {
             {
                 return Err(already_covered(&login, &existing));
             }
+            // A repo that got a local clone while it was being listed is
+            // stored unread.
+            let mut with_clone: HashSet<String> = HashSet::new();
+            for row in &mut rows {
+                if cache.is_skipped(&row.owner, &row.repo)? {
+                    row.head_sha = None;
+                    row.pushed_at = None;
+                    with_clone.insert(format!("{}/{}", row.owner, row.repo));
+                }
+            }
+            items.retain(|i| {
+                let repo = i
+                    .path
+                    .match_indices('/')
+                    .nth(1)
+                    .map(|(at, _)| &i.path[..at]);
+                repo.is_none_or(|repo| !with_clone.contains(repo))
+            });
             // PR-12: the single-repo sources this account covers become its
             // promoted children. Decided from the listing just taken and the
             // cache under this same lock (no request, and no single source
@@ -361,6 +391,7 @@ async fn list_account(
     waiter: Waiter,
     login: &str,
     scope: GithubScope,
+    has_clone: &dyn Fn(&str, &str) -> Result<bool, CacheError>,
 ) -> Result<Listed, RegistryError> {
     let mut chosen: Vec<AccountRepo> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -396,7 +427,14 @@ async fn list_account(
 
     let gate = Arc::new(Semaphore::new(LISTING_CONCURRENCY));
     let mut jobs: JoinSet<Result<RepoOutcome, RemoteError>> = JoinSet::new();
+    let mut rows = Vec::new();
     for repo in chosen {
+        if let Some((owner, name)) = repo.full_name.split_once('/') {
+            if has_clone(owner, name)? {
+                rows.push(unread_row(owner, name, &repo));
+                continue;
+            }
+        }
         let adapter = adapter.clone();
         let waiter = waiter.clone();
         let gate = gate.clone();
@@ -409,7 +447,6 @@ async fn list_account(
         });
     }
 
-    let mut rows = Vec::new();
     let mut items = Vec::new();
     let mut skipped = Vec::new();
     let mut fatal: Option<RemoteError> = None;

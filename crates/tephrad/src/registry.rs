@@ -1663,6 +1663,7 @@ impl SourceRegistry {
         let clones = Arc::new(crate::clones::CloneChecker::new(
             Arc::clone(&cache),
             Arc::clone(&gate),
+            events_tx.clone(),
         ));
         Ok(SourceRegistry {
             clones,

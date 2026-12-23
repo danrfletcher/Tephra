@@ -1,10 +1,9 @@
 //! The clone checker: the one task that keeps the `local_clones` table
 //! right. It finds clones inside local sources, follows a change of origin
-//! and drops a clone that is really gone. It sends no event and makes no
-//! request.
+//! and drops a clone that is really gone. It makes no request.
 //!
-//! A pass checks the stored clones first and then discovers new ones. It
-//! runs every [`DEFAULT_CLONE_TICK`] once a remote hub is set, once during
+//! A pass checks the stored clones first, then discovers new ones, then
+//! acts on what is stored ([`apply_skips`]). It runs every [`DEFAULT_CLONE_TICK`] once a remote hub is set, once during
 //! start-up, and on [`SourceRegistry::check_clones_now`]. Only a counting
 //! pass (the timer's) counts misses; a clone is dropped at its second miss
 //! in a row.
@@ -24,8 +23,9 @@ use std::time::Duration;
 
 use tephra_cache::{Cache, CacheError, LocalCloneRow, SourceRow};
 
+use super::skip::apply_skips;
 use super::{read_origin, GithubOrigin};
-use crate::registry::{retry_cache_on_busy, SourceRegistry};
+use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
 use crate::remote_github::RemoteHub;
 use crate::writer_gate::WriterGate;
 
@@ -118,6 +118,7 @@ fn ancestors(files: &[String]) -> BTreeSet<&str> {
 pub(crate) struct CloneChecker {
     cache: Arc<Mutex<Cache>>,
     gate: Arc<WriterGate>,
+    events_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
     state: Mutex<State>,
     stop: AtomicBool,
     hook: Mutex<Option<CloneLookHook>>,
@@ -129,14 +130,21 @@ struct Pass<'a> {
     /// Tephra's own data folder, resolved: no clone at or below it counts.
     data_dir: PathBuf,
     count_misses: bool,
+    /// Discovery searches every source, changed or not.
+    search_all: bool,
     should_stop: &'a dyn Fn() -> bool,
 }
 
 impl CloneChecker {
-    pub(crate) fn new(cache: Arc<Mutex<Cache>>, gate: Arc<WriterGate>) -> Self {
+    pub(crate) fn new(
+        cache: Arc<Mutex<Cache>>,
+        gate: Arc<WriterGate>,
+        events_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
+    ) -> Self {
         CloneChecker {
             cache,
             gate,
+            events_tx,
             state: Mutex::new(State::default()),
             stop: AtomicBool::new(false),
             hook: Mutex::new(None),
@@ -153,12 +161,19 @@ impl CloneChecker {
     }
 
     /// One pass. `should_stop` is asked before each folder.
-    fn pass(&self, data_dir: &Path, count_misses: bool, should_stop: &dyn Fn() -> bool) {
+    fn pass(
+        &self,
+        data_dir: &Path,
+        count_misses: bool,
+        search_all: bool,
+        should_stop: &dyn Fn() -> bool,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let pass = Pass {
             checker: self,
             data_dir: fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()),
             count_misses,
+            search_all,
             should_stop,
         };
         if let Err(e) = pass.run(&mut state) {
@@ -200,8 +215,13 @@ impl Pass<'_> {
 
         self.check_stored(state, &sources, &stored)?;
         self.discover(state, &sources)?;
-        // The apply step (acting on the clones just stored) goes here.
-        Ok(())
+        apply_skips(
+            &self.checker.cache,
+            &self.checker.gate,
+            &self.checker.events_tx,
+            &self.data_dir,
+            &|| self.stopped(),
+        )
     }
 
     fn write(
@@ -315,8 +335,8 @@ impl Pass<'_> {
         state
             .searched
             .retain(|id, _| sources.iter().any(|s| s.id == *id));
-        let search_all =
-            self.count_misses && state.counting_passes.is_multiple_of(SEARCH_ALL_EVERY);
+        let search_all = self.search_all
+            || (self.count_misses && state.counting_passes.is_multiple_of(SEARCH_ALL_EVERY));
 
         for source in sources {
             if self.stopped() {
@@ -399,7 +419,16 @@ impl SourceRegistry {
 
     pub(crate) fn run_clone_check(&self, count_misses: bool, should_stop: &dyn Fn() -> bool) {
         let data_dir = self.clone_data_dir(self.remote.get().map(Arc::as_ref));
-        self.clones.pass(&data_dir, count_misses, should_stop);
+        self.clones
+            .pass(&data_dir, count_misses, false, should_stop);
+    }
+
+    /// The pass `source.add_github` runs before it lists: it counts no
+    /// misses and searches every source, so a `git remote add` that changed
+    /// no indexed file is seen too. Blocking.
+    pub(crate) fn run_clone_check_for_add(&self) {
+        let data_dir = self.clone_data_dir(self.remote.get().map(Arc::as_ref));
+        self.clones.pass(&data_dir, false, true, &|| false);
     }
 
     /// Tephra's own data folder: the hub's, or the cache file's folder.
@@ -424,7 +453,7 @@ impl SourceRegistry {
                 let checker = Arc::clone(&checker);
                 let data_dir = data_dir.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    checker.pass(&data_dir, true, &|| false);
+                    checker.pass(&data_dir, true, false, &|| false);
                 })
                 .await;
             }
