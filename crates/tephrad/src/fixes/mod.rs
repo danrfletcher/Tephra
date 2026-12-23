@@ -2082,6 +2082,48 @@ impl FixEngine {
             );
         }
 
+        // A file of a repo with a local clone gets no commit (tephra-6).
+        // Asked before the re-checks: once the repo has left the index they
+        // would say the file has no link left.
+        if let Some(port) = self.github_port() {
+            match port.skipped(&row.source, &row.file_path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    // A row left committing by a stop goes on to the port,
+                    // which looks for its commit before it closes the row.
+                    if remote::is_in_flight(row.reason.as_deref())
+                        && self.is_remote_rename_row(cache, &row)?
+                    {
+                        staged.push(Staged {
+                            file_id: format!("@{}:{}", row.source, row.file_path),
+                            old_path: row.old_path.clone().unwrap_or_default(),
+                            new_path: row.new_path.clone().unwrap_or_default(),
+                            edges: Vec::new(),
+                            mode: RewriteMode::Fix {
+                                bare_resolves: false,
+                            },
+                            chain: Vec::new(),
+                            row,
+                            prior_rounds,
+                        });
+                    } else {
+                        self.finish(
+                            cache,
+                            &row,
+                            Outcome::done(FILE_NOTHING_TO_FIX, remote::SKIPPED_REASON),
+                            summary,
+                        )?;
+                    }
+                    return Ok(None);
+                }
+                Err(e) => {
+                    tracing::warn!(source = %row.source, error = %e, "a fix waits: the local clones could not be read");
+                    summary.deferred += 1;
+                    return Ok(None);
+                }
+            }
+        }
+
         let (target_source, target_path, chain) = match pending::recheck(cache, graph, &row)? {
             Verdict::Finish { status, reason } => {
                 let outcome = if status == FILE_NEEDS_MANUAL_FIX {

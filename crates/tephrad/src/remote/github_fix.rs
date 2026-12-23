@@ -14,13 +14,15 @@
 //!   through [`tephra_remote::github_commit`]: never forced, never any other
 //!   branch, never a file but the linking ones (F2). It never touches the
 //!   clone but to look at it (E25: a linking file Dan has changed makes the
-//!   whole commit wait), so Dan's working tree and commits are his (F3).
+//!   whole commit wait), so Dan's working tree and commits are his (F3). A
+//!   repo with a local clone gets no commit at all (tephra-6): its rows
+//!   close as nothing to fix.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use tephra_cache::{Cache, STATUS_AUTH_REQUIRED, STATUS_OFFLINE, STATUS_SYNCING};
+use tephra_cache::{Cache, CacheError, STATUS_AUTH_REQUIRED, STATUS_OFFLINE, STATUS_SYNCING};
 use tephra_remote::github::{full_tree, RepoRef, TreeEntryKind};
 use tephra_remote::github_commit::{CommitError, CommitRequest, FileEdit, GithubCommitter};
 use tephra_remote::health::{health_for_error, SourceHealth};
@@ -29,6 +31,7 @@ use tephra_remote::{Conditional, RemoteError};
 use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::fixes::remote::{
     all_wait, by_file, commit_message, GithubFixPort, GithubJob, GithubRow, PinTip, RowResult,
+    SKIPPED_REASON,
 };
 use crate::refactor::apply_changes_to_content;
 use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
@@ -400,6 +403,16 @@ impl GithubFixer {
             .map(|r| r.unwrap_or_else(|| RowResult::NothingToFix("no change".to_string())))
             .collect();
 
+        // A clone may have been stored while the files were read.
+        let Some(reg) = self.registry() else {
+            return Ok(all_wait(job, "the daemon is stopping", false));
+        };
+        let skipped = Cache::open(&reg.cache_path)
+            .and_then(|cache| cache.is_skipped(repo.owner(), repo.name()));
+        if let Some(closed) = skip_answer(skipped, job) {
+            return Ok(closed);
+        }
+
         // No partial commit: one file that has to wait holds all of them.
         let held = results.iter().find_map(|r| match r {
             RowResult::Wait { reason, burn } => Some((reason.clone(), *burn)),
@@ -537,6 +550,25 @@ impl GithubFixer {
 
     pub(crate) fn registry(&self) -> Option<Arc<SourceRegistry>> {
         self.hub.registry.get().and_then(|w| w.upgrade())
+    }
+}
+
+/// The results of a job whose repo gets no commit because it has a local
+/// clone, or because the cache cannot say. `None`: go on.
+fn skip_results(cache: &Cache, repo: &RepoRef, job: &GithubJob) -> Option<Vec<RowResult>> {
+    skip_answer(cache.is_skipped(repo.owner(), repo.name()), job)
+}
+
+fn skip_answer(skipped: Result<bool, CacheError>, job: &GithubJob) -> Option<Vec<RowResult>> {
+    match skipped {
+        Ok(false) => None,
+        Ok(true) => Some(
+            job.rows
+                .iter()
+                .map(|_| RowResult::NothingToFix(SKIPPED_REASON.to_string()))
+                .collect(),
+        ),
+        Err(_) => Some(all_wait(job, "the cache could not be read", false)),
     }
 }
 
@@ -681,6 +713,10 @@ impl GithubFixer {
             Ok(false) => {}
             Err(Failed::Commit(e)) => return self.failure(job, &repo, &branch, &e),
         }
+        // Before any request of the write and before the clone is looked at.
+        if let Some(closed) = skip_results(cache, &repo, job) {
+            return closed;
+        }
         // May the account write here NOW? One live read, before any
         // request of the write itself (F6).
         match reg
@@ -727,6 +763,18 @@ impl GithubFixPort for GithubFixer {
             .is_some_and(|row| row.kind == crate::remote_github::DRIVE_KIND)
     }
 
+    fn skipped(&self, source: &str, path: &str) -> Result<bool, String> {
+        let reg = self.registry().ok_or("the daemon is stopping")?;
+        let skipped = || -> Result<bool, CacheError> {
+            let cache = Cache::open(&reg.cache_path)?;
+            Ok(match cache.remote_source(source)? {
+                Some(row) => crate::clones::refusal(&cache, &row, path)?.is_some(),
+                None => false,
+            })
+        };
+        skipped().map_err(|e| e.to_string())
+    }
+
     fn commit(&self, job: &GithubJob) -> Vec<RowResult> {
         if self.is_drive(&job.source) {
             return self.drive_commit(job);
@@ -761,10 +809,12 @@ impl GithubFixPort for GithubFixer {
         // A repo promoted out of a whole-account source is written to under
         // the rule it had there (PR-9): ONE live read says whether the
         // account may push to it, before anything is read or sent. A repo
-        // it may not write to leaves the rows waiting as `read_only`.
-        if let (Ok(Some(_)), Some((owner, name))) = (
+        // it may not write to leaves the rows waiting as `read_only`. A repo
+        // with a local clone is not asked about: its rows close further on.
+        if let (Ok(Some(_)), Some((owner, name)), Ok(false)) = (
             cache.remote_promoted_root(&job.source),
             row.target.split_once('/'),
+            cache.is_skipped(repo.owner(), repo.name()),
         ) {
             let file = AccountFile {
                 repo: tephra_cache::AccountRepoRow {
@@ -898,6 +948,11 @@ impl GithubFixer {
             }
             Ok(false) => {}
             Err(Failed::Commit(e)) => return self.failure(job, repo, branch, &e),
+        }
+
+        // A repo with a local clone: nothing is read or sent.
+        if let Some(closed) = skip_results(cache, repo, job) {
+            return closed;
         }
 
         // Dan's own changes first (E25): nothing is sent while a

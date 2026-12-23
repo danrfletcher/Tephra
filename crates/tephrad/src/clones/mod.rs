@@ -10,4 +10,4 @@ mod skip;
 pub(crate) use checker::CloneChecker;
 pub use checker::{CloneLookHook, DEFAULT_CLONE_TICK};
 pub use origin::{read_origin, GithubOrigin, OriginUnreadable};
-pub(crate) use skip::unread_row;
+pub(crate) use skip::{refusal, unread_row};

@@ -56,6 +56,24 @@ pub const ALL: [&str; 15] = [
 ];
 
 // ---------------------------------------------------------------------------
+// A repo with a local clone (ticket tephra-6, PR-5)
+// ---------------------------------------------------------------------------
+
+/// `block.ensure_id`, `unit.fetch` and `unit.pin` on a repo that has a local
+/// clone: the clone is the copy to use.
+pub const SKIPPED_LOCAL_PRIMARY: &str = "skipped_local_primary";
+
+/// The message of a [`SKIPPED_LOCAL_PRIMARY`] refusal: it starts with the
+/// reason and names the primary's local file or folder, as
+/// `@<source>:<rel>` and as the absolute path.
+pub fn skipped_local_primary(repo: &str, source: &str, rel: &str, absolute: &str) -> String {
+    format!(
+        "{SKIPPED_LOCAL_PRIMARY}: {repo} has a local clone, which is the primary copy: \
+         use @{source}:{rel} ({absolute})"
+    )
+}
+
+// ---------------------------------------------------------------------------
 // `source.promote` of a repo or a Drive folder (ticket tephra-3, PR-9)
 // ---------------------------------------------------------------------------
 

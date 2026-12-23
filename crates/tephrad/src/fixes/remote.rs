@@ -22,6 +22,9 @@ use crate::refactor::fix_write::RewriteMode;
 /// recognises the fix commits it has not got yet by it.
 pub const MESSAGE_PREFIX: &str = "Tephra: update links after rename";
 
+/// The reason a fix for a file of a repo with a local clone closes with.
+pub const SKIPPED_REASON: &str = "skipped: the local copy is the primary";
+
 /// What a row says while its commit is being made. A row that still says it
 /// at the next start belongs to a commit that may have been made before the
 /// daemon stopped, so the branch is looked at before a second one is made.
@@ -138,6 +141,13 @@ pub trait GithubFixPort: Send + Sync {
     /// written on disk.
     fn is_remote(&self, source: &str) -> bool {
         self.is_github(source) || self.is_drive(source)
+    }
+
+    /// Whether the file `path` of `source` is in a repo with a local clone,
+    /// which gets no commit. `Err` is a cache that could not say: the row
+    /// waits.
+    fn skipped(&self, _source: &str, _path: &str) -> Result<bool, String> {
+        Ok(false)
     }
 
     /// Makes the commit for `job` (blocking). One result per row, in the

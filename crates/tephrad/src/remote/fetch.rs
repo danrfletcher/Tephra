@@ -594,6 +594,18 @@ impl SourceRegistry {
             ));
         };
 
+        // A repo with a local clone is not fetched (tephra-6). Asked before
+        // the item row, which a skipped repo no longer has.
+        if let Some(message) = self
+            .fetch_db(|c| crate::clones::refusal(c, &remote_source, rel))
+            .map_err(cache_err)?
+        {
+            return Err(FetchRpcError::new(
+                crate::remote::reasons::SKIPPED_LOCAL_PRIMARY,
+                message,
+            ));
+        }
+
         // A lost race (the row changed between reading and acting) reads
         // the row again; three goes are more than a race needs.
         for _ in 0..3 {

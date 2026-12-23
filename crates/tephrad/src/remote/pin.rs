@@ -26,8 +26,13 @@
 //! that could not download, the files that failed, and the files added to a
 //! pinned folder all arrive without another `unit.pin`.
 //!
+//! A repo with a local clone cannot be pinned (`skipped_local_primary`,
+//! tephra-6), a folder above it covers only the other repos, and a pin stored
+//! before the clone downloads nothing of it (the fetch refuses).
+//!
 //! Pin and unpin write nothing on the remote and run no git command.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +41,7 @@ use tephra_cache::{is_kept_deleted, pin_covers, PinWrite, RemoteItemRow, REASON_
 
 use crate::registry::SourceRegistry;
 use crate::remote::fetch::{not_fetchable_item, FetchRpcError};
+use crate::remote::reasons::SKIPPED_LOCAL_PRIMARY;
 use crate::remote_github::{printable, RemoteHub};
 
 /// A pin whose total is more than this fraction of the cache limit (one
@@ -316,8 +322,36 @@ impl SourceRegistry {
     /// starts the download; it does not wait for the files.
     pub fn pin_unit(&self, unit: &str, confirm: bool) -> Result<PinWire, FetchRpcError> {
         let (source, path, folder_only, hub) = self.pin_target(unit)?;
+        // Asked before the items: a skipped repo has none in the index.
+        let remote = self
+            .fetch_db(|c| c.remote_source(source))
+            .map_err(|f| refusal(f.code, f.message))?
+            .ok_or_else(|| refusal("unknown_unit", format!("no such unit: {}", printable(unit))))?;
+        if let Some(message) = self
+            .fetch_db(|c| crate::clones::refusal(c, &remote, &path))
+            .map_err(|f| refusal(f.code, f.message))?
+        {
+            return Err(refusal(SKIPPED_LOCAL_PRIMARY, message));
+        }
+        // A folder above the repos covers only those with no local clone.
         let items = self
-            .fetch_db(|c| c.remote_items(source))
+            .fetch_db(|c| {
+                let mut asked: HashMap<String, bool> = HashMap::new();
+                let mut kept = Vec::new();
+                for item in c.remote_items(source)? {
+                    let repo: Vec<&str> = item.path.splitn(3, '/').take(2).collect();
+                    let skipped = match asked.entry(repo.join("/")) {
+                        Entry::Occupied(known) => *known.get(),
+                        Entry::Vacant(new) => {
+                            *new.insert(crate::clones::refusal(c, &remote, &item.path)?.is_some())
+                        }
+                    };
+                    if !skipped {
+                        kept.push(item);
+                    }
+                }
+                Ok(kept)
+            })
             .map_err(|f| refusal(f.code, f.message))?;
         let plan = plan_pin(&items, &path, folder_only).map_err(|e| match e {
             PlanError::NotFetchable(refusal) => refusal,

@@ -129,6 +129,15 @@ pub(crate) struct CloneChecker {
     hook: Mutex<Option<CloneLookHook>>,
 }
 
+/// What a pass leaves to do.
+#[derive(Default)]
+struct Passed {
+    /// The whole-account sources that hold a repo this pass saw released.
+    released: Vec<String>,
+    /// The sources this pass cleared a skipped repo from.
+    cleared: Vec<String>,
+}
+
 /// One pass under way.
 struct Pass<'a> {
     checker: &'a CloneChecker,
@@ -165,8 +174,8 @@ impl CloneChecker {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// One pass. `should_stop` is asked before each folder. Returns the
-    /// whole-account sources that hold a repo this pass saw released.
+    /// One pass. `should_stop` is asked before each folder. Returns what is
+    /// left to do, outside the checker's locks.
     #[must_use]
     fn pass(
         &self,
@@ -174,7 +183,7 @@ impl CloneChecker {
         count_misses: bool,
         search_all: bool,
         should_stop: &dyn Fn() -> bool,
-    ) -> Vec<String> {
+    ) -> Passed {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let pass = Pass {
             checker: self,
@@ -183,11 +192,11 @@ impl CloneChecker {
             search_all,
             should_stop,
         };
-        let mut released = Vec::new();
-        if let Err(e) = pass.run(&mut state, &mut released) {
+        let mut passed = Passed::default();
+        if let Err(e) = pass.run(&mut state, &mut passed) {
             tracing::warn!(error = %e, "the clone check could not finish");
         }
-        released
+        passed
     }
 }
 
@@ -208,7 +217,7 @@ impl Pass<'_> {
         }
     }
 
-    fn run(&self, state: &mut State, released: &mut Vec<String>) -> Result<(), CacheError> {
+    fn run(&self, state: &mut State, passed: &mut Passed) -> Result<(), CacheError> {
         if self.stopped() {
             return Ok(());
         }
@@ -224,13 +233,14 @@ impl Pass<'_> {
 
         self.check_stored(state, &sources, &stored)?;
         self.discover(state, &sources)?;
-        *released = self.released(state)?;
+        passed.released = self.released(state)?;
         apply_skips(
             &self.checker.cache,
             &self.checker.gate,
             &self.checker.events_tx,
             &self.data_dir,
             &|| self.stopped(),
+            &mut passed.cleared,
         )
     }
 
@@ -463,10 +473,10 @@ impl SourceRegistry {
 
     pub(crate) fn run_clone_check(&self, count_misses: bool, should_stop: &dyn Fn() -> bool) {
         let data_dir = self.clone_data_dir(self.remote.get().map(Arc::as_ref));
-        let released = self
+        let passed = self
             .clones
             .pass(&data_dir, count_misses, false, should_stop);
-        self.list_released(&released);
+        self.after_pass(&passed);
     }
 
     /// The pass `source.add_github` runs before it lists: it counts no
@@ -474,15 +484,22 @@ impl SourceRegistry {
     /// no indexed file is seen too. Blocking.
     pub(crate) fn run_clone_check_for_add(&self) {
         let data_dir = self.clone_data_dir(self.remote.get().map(Arc::as_ref));
-        let released = self.clones.pass(&data_dir, false, true, &|| false);
-        self.list_released(&released);
+        let passed = self.clones.pass(&data_dir, false, true, &|| false);
+        self.after_pass(&passed);
     }
 
-    /// Asks each account for the full list that brings a released repo back.
-    fn list_released(&self, accounts: &[String]) {
+    /// Asks each account for the full list that brings a released repo back,
+    /// and retries once the waiting fixes of each source a repo was cleared
+    /// from. Blocking: a retry may make requests.
+    fn after_pass(&self, passed: &Passed) {
         if let Some(hub) = self.remote.get() {
-            for account in accounts {
+            for account in &passed.released {
                 self.list_parent_again(hub, account);
+            }
+        }
+        if let Some(fixer) = self.rename_fixer() {
+            for source in &passed.cleared {
+                fixer.remote_synced(source, None);
             }
         }
     }
@@ -511,9 +528,9 @@ impl SourceRegistry {
                 let data_dir = data_dir.clone();
                 let registry = registry.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    let released = checker.pass(&data_dir, true, false, &|| false);
+                    let passed = checker.pass(&data_dir, true, false, &|| false);
                     if let Some(registry) = registry.and_then(|r| r.upgrade()) {
-                        registry.list_released(&released);
+                        registry.after_pass(&passed);
                     }
                 })
                 .await;
