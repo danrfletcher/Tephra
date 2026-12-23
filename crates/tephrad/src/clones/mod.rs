@@ -10,4 +10,5 @@ mod skip;
 pub(crate) use checker::CloneChecker;
 pub use checker::{CloneLookHook, DEFAULT_CLONE_TICK};
 pub use origin::{read_origin, GithubOrigin, OriginUnreadable};
-pub(crate) use skip::{refusal, unread_row};
+pub use skip::SkippedRepoWire;
+pub(crate) use skip::{is_suspended, mark_offline, refusal, skipped_repo, unread_row};

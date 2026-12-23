@@ -46,6 +46,7 @@ use tephra_remote::github::{
 };
 use tephra_remote::{AdapterOptions, Clock, Conditional, RemoteError};
 
+use crate::clones::{is_suspended, mark_offline, skipped_repo, SkippedRepoWire};
 use crate::file_kind::{kind_from_name, MAX_INDEXED_BYTES};
 use crate::registry::{
     check_source_name, retry_cache_on_busy, DaemonEvent, RegistryError, SourceChange,
@@ -448,6 +449,10 @@ pub struct RemoteAddWire {
     /// under this name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promoted: Option<crate::rpc::backend::RemotePromoteWire>,
+    /// The repo this add left out because it has a local clone, with where
+    /// the clone is: the source is then suspended. Left out when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_repos: Vec<SkippedRepoWire>,
 }
 
 /// The remote part of one `source.list` row.
@@ -743,6 +748,9 @@ impl SourceRegistry {
             }
         }
         self.ensure_name_free(name)?;
+        // tephra-6: a clone made since the last check is found before
+        // anything is decided. No lock is held here.
+        self.run_clone_check_for_add();
         // PR-12: a repo a whole-account source covers is promoted out of it
         // under this name. Decided from the cache, before any request.
         if let Some(done) = self.covered_github_add(name, &repo, branch)? {
@@ -770,9 +778,15 @@ impl SourceRegistry {
             }
         }
 
-        // 2. The repository, the branch and the tree at one commit.
+        // 2. The repository, the branch and the tree at one commit. A repo
+        // with a local clone (tephra-6) is not listed: the source is stored
+        // suspended.
         let adapter = hub.adapter.clone();
-        let (branch_name, commit, etag, tree, account) = self.runtime.block_on(async {
+        let skipped = {
+            let cache = self.cache.lock().unwrap();
+            cache.is_skipped(repo.owner(), repo.name())?
+        };
+        let (branch_name, commit, etag, tree, account, spelled) = self.runtime.block_on(async {
             let info = adapter
                 .get_repo(&repo)
                 .await
@@ -783,6 +797,7 @@ impl SourceRegistry {
             // failure here changes nothing about the add, and the account
             // stays unknown.
             let account = adapter.whoami().await.ok().map(|u| u.login);
+            let spelled = info.full_name.clone();
             let branch_name = branch.map_or(info.default_branch, str::to_string);
             let head = match adapter.poll_ref(&repo, &branch_name, None).await {
                 Ok(Conditional::Modified(head)) => head,
@@ -793,47 +808,103 @@ impl SourceRegistry {
                 }
                 // A repository with no commit: 0 files, nothing to index.
                 Err(RemoteError::Unexpected { status: 409 }) => {
-                    return Ok((branch_name, String::new(), None, Vec::new(), account))
+                    return Ok((
+                        branch_name,
+                        String::new(),
+                        None,
+                        Vec::new(),
+                        account,
+                        spelled,
+                    ))
                 }
                 Err(e) => return Err(refuse_remote(e, &repo, Some(&branch_name))),
             };
+            if skipped {
+                return Ok((
+                    branch_name,
+                    String::new(),
+                    None,
+                    Vec::new(),
+                    account,
+                    spelled,
+                ));
+            }
             let tree = full_tree(&*adapter, &repo, &head.sha)
                 .await
                 .map_err(|e| refuse_remote(e, &repo, Some(&branch_name)))?;
-            Ok::<_, RegistryError>((branch_name, head.sha, head.etag, tree.entries, account))
+            Ok::<_, RegistryError>((
+                branch_name,
+                head.sha,
+                head.etag,
+                tree.entries,
+                account,
+                spelled,
+            ))
         })?;
 
         // 3. The listing, as rows: a symlink and a submodule by name only.
         let listed = tree_items(&tree);
-        let items: Vec<NewRemoteItem<'_>> = listed.iter().map(TreeItem::as_new).collect();
-        let files = items.len();
-        {
+        let mut items: Vec<NewRemoteItem<'_>> = listed.iter().map(TreeItem::as_new).collect();
+        let (files, commit, mut primary) = {
             let cache = self.cache.lock().unwrap();
             // PR-12: a whole-account source stored while this repo was
             // listed may cover it now. The repo is then in exactly one
             // source: this add is refused, and adding it again promotes it.
             Self::ensure_not_covered_now(&cache, &repo, &branch_name)?;
+            // A clone may have come or gone while GitHub answered.
+            let primary = skipped_repo(&cache, repo.owner(), repo.name())?;
+            let empty = skipped || primary.is_some();
+            let (commit, etag) = if empty {
+                items.clear();
+                (String::new(), None)
+            } else {
+                (commit, etag)
+            };
+            let now = now_secs(&*hub.clock);
             let new = NewRemoteSource {
                 name,
                 kind: GITHUB_KIND,
                 target: &repo.full_name(),
                 branch: Some(&branch_name),
                 cursor: &encode_cursor(&commit, etag.as_deref()),
-                now: now_secs(&*hub.clock),
+                now,
             };
             retry_cache_on_busy(&self.gate, || {
-                cache.add_remote_source_for(&new, &items, MAX_INDEXED_BYTES, account.as_deref())
+                cache.add_remote_source_for(&new, &items, MAX_INDEXED_BYTES, account.as_deref())?;
+                // Stored suspended: nothing to index, and the poller reads
+                // the tree once no clone is left.
+                if empty {
+                    cache.set_remote_index_complete(name, true, now)?;
+                    cache.set_remote_status(name, STATUS_ACTIVE, None, None)?;
+                }
+                Ok(())
             })?;
-        }
+            (items.len(), commit, primary)
+        };
         tracing::info!(source = %name, repo = %repo.full_name(), branch = %branch_name, files, "remote source added");
 
         // 4. Tell the clients, then read the text in the background.
         self.announce_sources_changed(vec![SourceChange::new(SourceChangeKind::Added, name)]);
-        self.spawn_remote_index(name);
+        if let Some(primary) = &mut primary {
+            primary.repo = spelled;
+            mark_offline(primary);
+        } else if !skipped {
+            self.spawn_remote_index(name);
+        }
         self.spawn_remote_poll(name);
-        let progress = {
+        let (status, progress) = {
             let cache = self.cache.lock().unwrap();
-            cache.remote_index_progress(name, MAX_INDEXED_BYTES)?
+            (
+                cache
+                    .remote_source(name)?
+                    .map_or_else(|| STATUS_ACTIVE.to_string(), |r| r.status),
+                cache.remote_index_progress(name, MAX_INDEXED_BYTES)?,
+            )
+        };
+        let status = if skipped || primary.is_some() {
+            status
+        } else {
+            STATUS_INDEXING.to_string()
         };
         Ok(RemoteAddWire {
             name: name.to_string(),
@@ -842,7 +913,7 @@ impl SourceRegistry {
             branch: branch_name,
             commit,
             files,
-            status: STATUS_INDEXING.to_string(),
+            status,
             index_done: progress.done,
             index_total: progress.total,
             repos: None,
@@ -850,6 +921,7 @@ impl SourceRegistry {
             adopted: None,
             not_adopted: None,
             promoted: None,
+            skipped_repos: primary.into_iter().collect(),
         })
     }
 
@@ -1350,6 +1422,10 @@ impl IndexJob {
             return self.index_account(&source).await;
         }
         let repo = RepoRef::parse(&source.target).map_err(|e| e.to_string())?;
+        // A suspended source reads nothing (tephra-6).
+        if self.is_suspended().await? {
+            return Ok(PassEnd::Stopped);
+        }
         // A run after a stop starts on a source that says `offline` or
         // `auth_required`: its first good read puts `indexing` back.
         if source.status == STATUS_OFFLINE || source.status == STATUS_AUTH_REQUIRED {
@@ -1364,7 +1440,13 @@ impl IndexJob {
             let Some(sha) = item.sha.clone() else {
                 continue;
             };
-            let bytes = match self.read_blob(&repo, &sha).await {
+            let read = self.read_blob(&repo, &sha).await;
+            // A clone found while the read waited: nothing of it is stored,
+            // no error either, and nothing more is asked for.
+            if self.is_suspended().await? {
+                return Ok(PassEnd::Stopped);
+            }
+            let bytes = match read {
                 Ok(bytes) => bytes,
                 Err(ReadStop::Gone) => {
                     let path = item.path.clone();
@@ -1412,6 +1494,15 @@ impl IndexJob {
         .await?;
         self.announce();
         Ok(PassEnd::Done)
+    }
+
+    /// The source's repo has a local clone.
+    async fn is_suspended(&self) -> Result<bool, String> {
+        self.db(|c, n| match c.remote_source(n)? {
+            Some(source) => is_suspended(c, &source),
+            None => Ok(false),
+        })
+        .await
     }
 
     /// Records why the pass stops (the status and its reason) and tells the

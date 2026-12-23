@@ -275,6 +275,7 @@ impl SourceRegistry {
             adopted: (!adoption.adopted.is_empty()).then_some(adoption.adopted),
             not_adopted: (!adoption.left.is_empty()).then_some(adoption.left),
             promoted: None,
+            skipped_repos: Vec::new(),
         })
     }
 

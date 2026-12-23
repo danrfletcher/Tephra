@@ -3,7 +3,7 @@
 //!
 //! Part one is table-driven over `reasons::ALL`: the exact strings, no
 //! duplicates, `read_only` and `already_covered` present, and the dropped
-//! word for a taken name absent. Part two takes each of the fifteen reasons the add calls answer today through the real code path (a real daemon in front of the fake
+//! word for a taken name absent. Part two takes each of the sixteen reasons the add calls answer today through the real code path (a real daemon in front of the fake
 //! GitHub and Drive, a real refusal) and checks that the word on the wire is
 //! the constant's string, so a constant cannot drift from the literal the
 //! code returns; `already_covered` is one of them since the whole-account
@@ -29,8 +29,8 @@ fn reason_of(reply: &Value) -> String {
 
 // ---- part one: the list itself ----------------------------------------------
 
-/// The fifteen words, spelled out here so that a changed constant fails.
-const EXPECTED: [(&str, &str); 15] = [
+/// The sixteen words, spelled out here so that a changed constant fails.
+const EXPECTED: [(&str, &str); 16] = [
     ("AUTH_REQUIRED", "auth_required"),
     ("PERMISSION_DENIED", "permission_denied"),
     ("NOT_FOUND", "not_found"),
@@ -46,10 +46,11 @@ const EXPECTED: [(&str, &str); 15] = [
     ("PICK_ONE_REPO", "pick_one_repo"),
     ("READ_ONLY", "read_only"),
     ("ALREADY_COVERED", "already_covered"),
+    ("SKIPPED_LOCAL_PRIMARY", "skipped_local_primary"),
 ];
 
 #[test]
-fn all_is_exactly_the_fifteen_words_in_order() {
+fn all_is_exactly_the_sixteen_words_in_order() {
     let got: Vec<&str> = reasons::ALL.to_vec();
     let want: Vec<&str> = EXPECTED.iter().map(|(_, word)| *word).collect();
     assert_eq!(got, want);
@@ -73,6 +74,7 @@ fn each_constant_is_the_word_it_is_named_for() {
         reasons::PICK_ONE_REPO,
         reasons::READ_ONLY,
         reasons::ALREADY_COVERED,
+        reasons::SKIPPED_LOCAL_PRIMARY,
     ];
     for ((name, word), constant) in EXPECTED.iter().zip(named) {
         assert_eq!(constant, *word, "{name}");
@@ -179,6 +181,30 @@ fn github_already_covered() -> (&'static str, String) {
     (reasons::ALREADY_COVERED, reason)
 }
 
+/// A repo a whole-account source covers, with a clone in a local source.
+fn github_skipped() -> (&'static str, String) {
+    let fake = Fake::start();
+    fake.atlas();
+    let d = Daemon::start(&fake);
+    d.ok("source.add_github", serde_json::json!({"name": "all"}));
+    d.wait_active("all");
+    let home = tempfile::tempdir().expect("home");
+    let git = home.path().join("tool/.git");
+    std::fs::create_dir_all(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        format!("[remote \"origin\"]\n\turl = https://github.com/{REPO}.git\n"),
+    )
+    .unwrap();
+    std::fs::write(home.path().join("tool/local.md"), "# local\n").unwrap();
+    d.registry
+        .register_and_wait("dev", home.path())
+        .expect("register dev");
+    let reason = reason_of(&d.add_github("g", REPO));
+    d.close();
+    (reasons::SKIPPED_LOCAL_PRIMARY, reason)
+}
+
 fn github_forbidden() -> (&'static str, String) {
     let fake = Fake::start();
     fake.atlas();
@@ -265,6 +291,7 @@ fn every_existing_reason_is_the_word_its_real_code_path_answers() {
     seen.push(github_rate_limited());
     seen.push(github_forbidden());
     seen.push(github_already_covered());
+    seen.push(github_skipped());
     seen.extend(drive_refusals());
     seen.push(drive_signed_out());
     seen.push(drive_name_taken());

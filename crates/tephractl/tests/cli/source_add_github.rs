@@ -767,3 +767,35 @@ fn github_watch_ends_with_a_completion_line_once_the_row_stops_indexing() {
     );
     assert_eq!(server.call_count(), 3);
 }
+
+// ---- a repo with a local clone (tephra-6) ----------------------------------
+
+/// The path in the fixture holds an escape and a bidi override.
+const SKIPPED_LINE: &str =
+    "Added \"github-atlas\": skipped, local copy at /Users/dan/dev/atlas?[31m?\n";
+
+#[test]
+fn a_skipped_repo_prints_one_line_with_a_hostile_path_made_safe() {
+    let server = respond("source_add_github_skipped");
+    let outcome = execute(
+        &server,
+        &github("github-atlas", "danrfletcher/atlas", None),
+        false,
+    );
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(outcome.stdout, SKIPPED_LINE);
+    assert_eq!(outcome.stderr, "");
+}
+
+#[test]
+fn a_skipped_repo_with_json_is_the_daemons_answer() {
+    let server = respond("source_add_github_skipped");
+    let outcome = execute(
+        &server,
+        &github("github-atlas", "danrfletcher/atlas", None),
+        true,
+    );
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    let printed: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(printed, load_fixture("source_add_github_skipped")["result"]);
+}

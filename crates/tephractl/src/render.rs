@@ -964,6 +964,9 @@ pub fn render_github_source_added(result: &Value) -> String {
     if let Some(promoted) = result.get("promoted").filter(|p| p.is_object()) {
         return render_source_promoted_remote(promoted);
     }
+    if let Some(line) = render_github_source_skipped(result) {
+        return line;
+    }
     let name = printable(str_field(result, "name"));
     let repo = printable(str_field(result, "repo"));
     let branch = printable(str_field(result, "branch"));
@@ -1015,6 +1018,21 @@ pub fn render_github_source_added(result: &Value) -> String {
         ));
     }
     out
+}
+
+/// `source add github` of one repo that has a local clone: the source is
+/// registered and left empty, so the one line says where the copy is.
+/// `None` for every other answer (a whole-account one has `repos`).
+pub fn render_github_source_skipped(result: &Value) -> Option<String> {
+    if result.get("repos").is_some() {
+        return None;
+    }
+    let primary = result.get("skipped_repos")?.as_array()?.first()?;
+    Some(format!(
+        "Added \"{}\": skipped, local copy at {}\n",
+        printable(str_field(result, "name")),
+        printable(str_field(primary, "path")),
+    ))
 }
 
 /// `source add drive` success: the folder, what was listed, and that the

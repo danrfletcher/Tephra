@@ -217,6 +217,8 @@ struct State_ {
     org_owners: BTreeSet<String>,
     /// How long a tree read takes before it answers.
     tree_delay: std::time::Duration,
+    /// How long a commit read takes before it answers.
+    commit_delay: std::time::Duration,
     /// Tree reads being answered now, and the most there ever were.
     trees_in_flight: usize,
     max_trees_in_flight: usize,
@@ -411,6 +413,7 @@ impl FakeGithub {
             created: Created::default(),
             org_owners: BTreeSet::new(),
             tree_delay: std::time::Duration::ZERO,
+            commit_delay: std::time::Duration::ZERO,
             trees_in_flight: 0,
             max_trees_in_flight: 0,
             codeload_base: String::new(),
@@ -575,6 +578,11 @@ impl FakeGithub {
     /// in flight at once).
     pub fn set_tree_delay(&self, delay: std::time::Duration) {
         self.state().tree_delay = delay;
+    }
+
+    /// How long every read of a commit (a branch poll) takes to answer.
+    pub fn set_commit_delay(&self, delay: std::time::Duration) {
+        self.state().commit_delay = delay;
     }
 
     /// The most tree reads that were being answered at one moment.
@@ -1356,6 +1364,14 @@ async fn commit(
     Path((owner, repo, git_ref)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
+    let delay = shared
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .commit_delay;
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     unwrap(with_repo(&shared, &owner, &repo, |r| {
         if r.empty {
             return Err(Box::new(json_response(

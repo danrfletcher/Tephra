@@ -8,6 +8,10 @@
 //!   row that needs a person (`needs_manual_fix`) goes only when the
 //!   batch changed that very file.
 //!
+//! - [`Trigger::Suspended`]: a one-repo or repo-folder GitHub source was
+//!   just suspended (its repo has a local clone). Its waiting rows go once,
+//!   whatever their backoff: it has no syncs to retry them.
+//!
 //! - [`Trigger::RemoteSync`]: a GitHub source was just synced. Its waiting
 //!   rows go when their backoff has passed; a row that needs a person goes
 //!   only on startup or a rescan. A sync is the only thing that retries a
@@ -43,6 +47,10 @@ pub enum Trigger {
     RemoteSync {
         source: String,
         newer_than: Option<i64>,
+    },
+    /// The GitHub source `source` was just suspended.
+    Suspended {
+        source: String,
     },
     /// `changed` are the files the batch changed, relative to the
     /// source's root.
@@ -95,6 +103,9 @@ pub fn select(rows: Vec<PendingFixRow>, trigger: &Trigger, now: i64) -> Vec<Pick
                     && is_due(&row, now)
                     && !newer_than.is_some_and(|n| row.fix_id.is_some_and(|id| id > n)))
                 .then(|| fresh(row)),
+                Trigger::Suspended { source } => {
+                    (row.source == *source && waiting).then(|| fresh(row))
+                }
                 Trigger::Batch { source, changed } => {
                     if row.source != *source {
                         return None;

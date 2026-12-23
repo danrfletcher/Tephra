@@ -136,6 +136,8 @@ struct Passed {
     released: Vec<String>,
     /// The sources this pass cleared a skipped repo from.
     cleared: Vec<String>,
+    /// The one-repo and repo-folder sources this pass suspended.
+    suspended: Vec<String>,
 }
 
 /// One pass under way.
@@ -241,6 +243,7 @@ impl Pass<'_> {
             &self.data_dir,
             &|| self.stopped(),
             &mut passed.cleared,
+            &mut passed.suspended,
         )
     }
 
@@ -490,7 +493,8 @@ impl SourceRegistry {
 
     /// Asks each account for the full list that brings a released repo back,
     /// and retries once the waiting fixes of each source a repo was cleared
-    /// from. Blocking: a retry may make requests.
+    /// from, and of each source just suspended (whatever their backoff: it
+    /// has no syncs to try them again). Blocking: a retry may make requests.
     fn after_pass(&self, passed: &Passed) {
         if let Some(hub) = self.remote.get() {
             for account in &passed.released {
@@ -500,6 +504,9 @@ impl SourceRegistry {
         if let Some(fixer) = self.rename_fixer() {
             for source in &passed.cleared {
                 fixer.remote_synced(source, None);
+            }
+            for source in &passed.suspended {
+                fixer.remote_suspended(source);
             }
         }
     }

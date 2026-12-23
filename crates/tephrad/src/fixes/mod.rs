@@ -3377,6 +3377,17 @@ impl crate::rename_detect::RenameFixer for FixEngine {
         }
     }
 
+    fn remote_suspended(&self, source: &str) {
+        match self.retry(&Trigger::Suspended {
+            source: source.to_string(),
+        }) {
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(source, error = %e, "the fixes of a suspended source were not tried")
+            }
+        }
+    }
+
     fn record_uncertain(&self, source: &str, path: &str) -> Result<(), String> {
         // An exact event moved this file already: its links were fixed
         // (or reported), so the vanishing is no news (G4).

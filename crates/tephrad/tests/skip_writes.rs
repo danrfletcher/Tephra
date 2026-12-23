@@ -216,6 +216,18 @@ impl World {
         });
     }
 
+    /// What follows a stored skip: a whole-account source takes its next
+    /// poll; a suspended one has none, so the clone pass retries its fixes.
+    fn after_skip(&self) {
+        match self.kind {
+            Kind::Whole => self.sync(),
+            Kind::Repo | Kind::Folder => {
+                self.advance();
+                self.d.registry.check_clones_now(false);
+            }
+        }
+    }
+
     fn cache(&self) -> Cache {
         Cache::open(&self.d.cache_path).expect("cache")
     }
@@ -387,7 +399,7 @@ fn a_skip_before_the_run_closes_the_waiting_row_and_sends_nothing() {
         w.protect(ALPHA, false);
         let writes = w.writes();
         let commits = w.tephra_commits(ALPHA);
-        w.sync();
+        w.after_skip();
         w.wait_closed();
         w.assert_skip_closed();
         assert_eq!(w.writes(), writes, "{kind:?}");
@@ -442,7 +454,7 @@ fn a_resumed_commit_that_was_never_sent_closes_with_the_skip() {
         let w = w.restart();
         w.register_dev();
         w.skip("alpha", ALPHA);
-        w.sync();
+        w.after_skip();
         w.wait_closed();
         w.assert_skip_closed();
         assert_eq!(w.writes(), writes, "{kind:?}");
@@ -468,9 +480,8 @@ fn a_resumed_commit_that_is_on_the_branch_is_recorded_as_written() {
         let w = w.restart();
         w.register_dev();
         w.skip("alpha", ALPHA);
-        w.sync();
-        // What a daemon does at its start: a one-repo source's polls are
-        // thrown away once its repo is skipped, so none of them retries.
+        w.after_skip();
+        // What a daemon does at its start.
         w.d.engine.resume().expect("retry");
         w.wait_closed();
         assert_eq!(w.file_entry().0, "written", "{kind:?}");
@@ -516,7 +527,8 @@ fn a_read_only_repo_or_an_unpushed_edit_does_not_keep_a_skipped_row() {
         .expect("register dev");
     store_clone(&rig.d.cache_path, "atlas", github_fix_rig::REPO);
     let writes = rig.fake.non_get_requests();
-    rig.sync();
+    // The clone pass suspends the source and retries its fixes.
+    rig.d.registry.check_clones_now(false);
     rig.d
         .wait_for("no pending row", || rig.pending().is_empty().then_some(()));
     let entry = rig.fixes().remove(0);
@@ -528,6 +540,24 @@ fn a_read_only_repo_or_an_unpushed_edit_does_not_keep_a_skipped_row() {
         "{files:?}"
     );
     assert_eq!(rig.fake.non_get_requests(), writes);
+}
+
+#[test]
+fn suspending_a_source_tries_its_waiting_fixes_once_with_no_poll() {
+    for kind in [Kind::Repo, Kind::Folder] {
+        let w = World::new(kind);
+        w.queue_fix();
+        let writes = w.writes();
+
+        // Neither clock moves: no poll, and no backoff runs out.
+        w.git_config("alpha", ALPHA);
+        store_clone(&w.d.cache_path, "alpha", ALPHA);
+        w.d.registry.check_clones_now(false);
+
+        w.wait_closed();
+        w.assert_skip_closed();
+        assert_eq!(w.writes(), writes, "{kind:?}");
+    }
 }
 
 #[test]

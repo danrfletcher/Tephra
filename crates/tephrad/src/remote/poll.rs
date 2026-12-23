@@ -50,6 +50,7 @@ use tephra_cache::{PollState, REASON_LFS_POINTER};
 use tephra_remote::github::{full_tree, GitBlobHasher, RefHead, RepoRef};
 use tephra_remote::{Conditional, RemoteError, UnreachableCause};
 
+use crate::clones::is_suspended;
 use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
 use crate::remote::clone_sync::{self, CloneCtx, Pass};
@@ -385,8 +386,11 @@ impl PollJob {
 
     /// Runs one pass over the source's git clone on the blocking pool, and
     /// makes sure a save in it is watched. Nothing happens for a source
-    /// whose `clone/` has no `.git`.
+    /// whose `clone/` has no `.git`, or for a suspended one.
     async fn look_after_clone(&self, pass: Pass) {
+        if !matches!(self.is_suspended().await, Ok(false)) {
+            return;
+        }
         let ctx = CloneCtx {
             name: self.name.clone(),
             cache_path: self.cache_path.clone(),
@@ -396,6 +400,15 @@ impl PollJob {
         };
         clone_sync::ensure_watch(&ctx, &tokio::runtime::Handle::current());
         let _ = tokio::task::spawn_blocking(move || ctx.run(pass)).await;
+    }
+
+    /// The source's repo has a local clone (see [`is_suspended`]).
+    async fn is_suspended(&self) -> Result<bool, String> {
+        self.db(|c, n| match c.remote_source(n)? {
+            Some(source) => is_suspended(c, &source),
+            None => Ok(false),
+        })
+        .await
     }
 
     /// The source was removed since this poller started.
@@ -467,6 +480,20 @@ impl PollJob {
                 return Step::Next(None);
             }
         };
+        // A source whose repo has a local clone is suspended (tephra-6): no
+        // request, no write, no watch on a clone of its own. The loop stays,
+        // so the source fills again when the last clone goes.
+        match self.is_suspended().await {
+            Ok(false) => {}
+            Ok(true) => {
+                clone_sync::stop_watch(&self.hub, &self.name);
+                return Step::Again(POLL_INTERVAL);
+            }
+            Err(e) => {
+                tracing::warn!(source = %self.name, error = %e, "could not read the local clones before a poll");
+                return Step::Next(None);
+            }
+        }
         // A Drive source cut off while its folder was being listed has the
         // feed position but no listing (E8): it is listed again from
         // scratch, with a fresh start token, before anything is read.
@@ -1007,6 +1034,48 @@ pub(crate) fn clear_account_repo(
             ..row
         },
     )?;
+    tx.commit()?;
+    Ok(Some(Cleared {
+        plan,
+        clone_root: clone_root.to_path_buf(),
+    }))
+}
+
+/// Suspends the one-repo or repo-folder source `name` if its repo is skipped
+/// and it is not suspended already: no items (an edited cached copy keeps
+/// its item, marked) and no units, an empty cursor, a complete index,
+/// `active` with no reason, `last_sync_at` as it was, in ONE transaction.
+/// `None` when there was nothing to do. The caller holds the writer gate.
+pub(crate) fn suspend_repo_source(
+    cache: &Cache,
+    name: &str,
+    clone_root: &Path,
+    now: i64,
+) -> Result<Option<Cleared>, CacheError> {
+    let (Some(source), Some(remote)) = (cache.get_source(name)?, cache.remote_source(name)?) else {
+        return Ok(None);
+    };
+    if !is_suspended(cache, &remote)? {
+        return Ok(None);
+    }
+    let plan = build_plan(cache, name, "", &[], clone_root)?;
+    let cursor_set = cache
+        .remote_cursor(name)?
+        .is_none_or(|c| c.index_complete && c.cursor.as_deref() == Some(""));
+    if plan.removed.is_empty()
+        && cursor_set
+        && remote.status == STATUS_ACTIVE
+        && remote.status_reason.is_none()
+        && cache.unit_paths(source.id)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let tx = cache.connection().unchecked_transaction()?;
+    apply_plan(cache, name, source.id, &[], &plan, &[], REASON_SKIPPED_KEPT)?;
+    cache.delete_units_for_source(source.id)?;
+    cache.set_remote_poll_state(name, "", None, now)?;
+    cache.set_remote_index_complete(name, true, now)?;
+    cache.set_remote_status(name, STATUS_ACTIVE, None, None)?;
     tx.commit()?;
     Ok(Some(Cleared {
         plan,

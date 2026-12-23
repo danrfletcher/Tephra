@@ -37,7 +37,7 @@ pub const READ_ONLY: &str = "read_only";
 pub const ALREADY_COVERED: &str = "already_covered";
 
 /// Every reason, in the order the "Adding a source" paragraph lists them.
-pub const ALL: [&str; 15] = [
+pub const ALL: [&str; 16] = [
     AUTH_REQUIRED,
     PERMISSION_DENIED,
     NOT_FOUND,
@@ -53,6 +53,7 @@ pub const ALL: [&str; 15] = [
     PICK_ONE_REPO,
     READ_ONLY,
     ALREADY_COVERED,
+    SKIPPED_LOCAL_PRIMARY,
 ];
 
 // ---------------------------------------------------------------------------
@@ -60,7 +61,8 @@ pub const ALL: [&str; 15] = [
 // ---------------------------------------------------------------------------
 
 /// `block.ensure_id`, `unit.fetch` and `unit.pin` on a repo that has a local
-/// clone: the clone is the copy to use.
+/// clone, and a `source.add_github` of one that a whole-account source
+/// covers: the clone is the copy to use.
 pub const SKIPPED_LOCAL_PRIMARY: &str = "skipped_local_primary";
 
 /// The message of a [`SKIPPED_LOCAL_PRIMARY`] refusal: it starts with the

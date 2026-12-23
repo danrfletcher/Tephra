@@ -341,6 +341,14 @@ pub fn run_source_add(
         return 0;
     }
 
+    // A repo with a local clone: nothing is indexed, so nothing to watch.
+    if matches!(form, Form::Github { .. }) {
+        if let Some(line) = render::render_github_source_skipped(&result) {
+            let _ = write!(out, "{line}");
+            return 0;
+        }
+    }
+
     let watch = env.allow_watch && env.stdout_is_terminal && !no_wait;
     if !watch {
         let text = match (&form, env.unwatched) {
