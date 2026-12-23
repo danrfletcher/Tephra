@@ -120,7 +120,7 @@ pub struct RemoteHub {
     pub(crate) store: Arc<dyn CredentialStore>,
     options: AdapterOptions,
     pub(crate) clock: Arc<dyn Clock>,
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     /// How often a waiting poller looks at the clock. Real time, whatever
     /// the clock is: a poll is due when the CLOCK says so (a test moves a
     /// fake clock), and this only bounds how late it notices.
@@ -150,6 +150,7 @@ pub struct RemoteHub {
     /// How often the eviction pass looks at the clock. Real time, whatever
     /// the clock is (see `poll_tick`).
     pub(crate) evict_tick: Duration,
+    pub(crate) clone_tick: Duration,
     /// The git program the clone's pass runs (PR-9): `git` on the path, or a
     /// test's recording wrapper.
     pub(crate) git_program: PathBuf,
@@ -260,6 +261,7 @@ impl RemoteHub {
             limit_saver: None,
             idle_secs: tephra_cache::DEFAULT_IDLE_SECS,
             evict_tick: crate::remote::evict::DEFAULT_EVICT_TICK,
+            clone_tick: crate::clones::DEFAULT_CLONE_TICK,
             git_program: PathBuf::from("git"),
             clone_locks: Mutex::new(HashMap::new()),
             clone_watchers: Mutex::new(HashMap::new()),
@@ -343,6 +345,12 @@ impl RemoteHub {
     /// ten minutes; a test makes it short). Whole seconds, at least 1.
     pub fn with_cache_idle_secs(mut self, secs: u64) -> Self {
         self.idle_secs = i64::try_from(secs.max(1)).unwrap_or(i64::MAX);
+        self
+    }
+
+    /// How often the clone checker runs a pass (default 60 s).
+    pub fn with_clone_tick(mut self, tick: Duration) -> Self {
+        self.clone_tick = tick;
         self
     }
 
@@ -645,6 +653,7 @@ impl SourceRegistry {
     pub fn set_remote_hub(self: &Arc<Self>, hub: Arc<RemoteHub>) {
         let _ = hub.registry.set(Arc::downgrade(self));
         if self.remote.set(hub.clone()).is_ok() {
+            self.start_clone_checker(&hub);
             // The cache cap is enforced from here on (PR-8).
             self.start_eviction(hub);
         }

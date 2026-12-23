@@ -291,6 +291,9 @@ pub struct Tuning {
     /// Test hook: the engine stops after a GitHub commit and before it is
     /// recorded (a kill at that moment).
     pub stop_after_remote_commit: bool,
+    /// How often the clone checker runs a pass. The default is longer than
+    /// any test, so none has a timed pass unless it asks.
+    pub clone_tick: Duration,
 }
 
 impl Default for Tuning {
@@ -304,6 +307,7 @@ impl Default for Tuning {
             fixes: false,
             fix_clock: None,
             stop_after_remote_commit: false,
+            clone_tick: Duration::from_secs(3600),
         }
     }
 }
@@ -463,7 +467,8 @@ impl Daemon {
                 std::fs::write(&limit_file, text).map_err(|e| e.to_string())
             }))
             .with_cache_idle_secs(tuning.idle_secs)
-            .with_evict_tick(Duration::from_millis(20));
+            .with_evict_tick(Duration::from_millis(20))
+            .with_clone_tick(tuning.clone_tick);
         let hub = Arc::new(hub);
         registry.set_remote_hub(hub.clone());
 

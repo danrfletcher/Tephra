@@ -1379,6 +1379,8 @@ pub struct SourceRegistry {
     pub(crate) remote: std::sync::OnceLock<Arc<crate::remote_github::RemoteHub>>,
     /// Runs the cache's eviction passes (PR-8). Set with the hub.
     pub(crate) evict: std::sync::OnceLock<Arc<crate::remote::evict::EvictRunner>>,
+    /// The clone checker. Its timer starts with the hub.
+    pub(crate) clones: Arc<crate::clones::CloneChecker>,
     /// Sources whose root exists but the OS won't list (E13: macOS
     /// Full Disk Access not granted). A runtime status only: it is
     /// never written to the `sources` table (whose `status` CHECK
@@ -1658,7 +1660,12 @@ impl SourceRegistry {
                 purge::purge_tombstone(&cache, &gate, source_id, limits, stop, hook.as_ref())
             }))
         };
+        let clones = Arc::new(crate::clones::CloneChecker::new(
+            Arc::clone(&cache),
+            Arc::clone(&gate),
+        ));
         Ok(SourceRegistry {
+            clones,
             cache,
             cache_path,
             gate,
@@ -2843,6 +2850,7 @@ impl SourceRegistry {
             job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.purge.request_stop();
+        self.clones.stop();
     }
 
     /// [`SourceRegistry::begin_shutdown`], then joins the scan workers and
@@ -3061,7 +3069,8 @@ impl SourceRegistry {
     /// and appeared is handed to the source's rename detector, which
     /// applies a unique hash pair after the hold
     /// ([`SourceRegistry::set_rename_hold`]) and logs the vanished that
-    /// got no pair as `uncertain`. `rescan_source` is never used: it
+    /// got no pair as `uncertain`. Before that hand-over one clone check
+    /// pass runs, counting no misses. `rescan_source` is never used: it
     /// deletes the rows first, which would leave nothing to compare.
     ///
     /// Skipped, with nothing written and no watcher: a source whose root
@@ -3422,6 +3431,12 @@ impl SourceRegistry {
             } else {
                 outcomes.push((row.name, BootOutcome::Watching));
             }
+        }
+        // The clones are stored before any rename is handed on. Nothing
+        // counts as missed: a clone gone while the daemon was down is left
+        // to the timer's passes.
+        if !stopped {
+            self.run_clone_check(false, &should_stop);
         }
         // 5. Every source's facts are in: now the holds start, together,
         // under one hold of the detector's lock (no hold can end between

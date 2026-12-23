@@ -4,7 +4,8 @@
 mod common;
 
 use tephra_cache::{
-    Cache, FaultInjector, LocalCloneRow, SourceStatus, CURRENT_SCHEMA_VERSION, REMOTE_SOURCE_TABLES,
+    Cache, CacheError, FaultInjector, LocalCloneRow, NewFixLog, NewSourceRename, SourceRenamed,
+    SourceStatus, CURRENT_SCHEMA_VERSION, REMOTE_SOURCE_TABLES,
 };
 
 fn row(source: &str, rel_path: &str, owner: &str, repo: &str, is_worktree: bool) -> LocalCloneRow {
@@ -297,7 +298,7 @@ fn lookups_take_any_case_and_ignore_a_row_of_no_registered_source() {
 
     cache.tombstone_source("dev").unwrap().unwrap();
     assert!(!cache.is_skipped("me", "tool").unwrap(), "removed");
-    assert_eq!(cache.local_clones().unwrap().len(), 1);
+    assert_eq!(cache.local_clones().unwrap(), []);
 }
 
 #[test]
@@ -323,4 +324,131 @@ fn lookups_see_the_callers_open_transaction_and_a_rollback_restores_them() {
     tx.rollback().unwrap();
     assert!(cache.is_skipped("o", "r").unwrap());
     assert_eq!(primary(&cache), at("dev", "tool"));
+}
+
+/// `dev` and `notes`, registered, each with one clone at `tool`.
+fn two_cloned_sources(cache: &Cache) -> [LocalCloneRow; 2] {
+    register(cache, "dev", "/dev");
+    register(cache, "notes", "/vault");
+    let rows = [
+        row("dev", "tool", "o", "r", false),
+        row("notes", "tool", "o", "r", false),
+    ];
+    for clone in &rows {
+        cache.insert_local_clone(clone).unwrap();
+    }
+    rows
+}
+
+#[test]
+fn tombstone_source_and_delete_source_drop_the_sources_rows_only() {
+    type Remove = fn(&Cache);
+    let removals: [Remove; 2] = [
+        |c| {
+            c.tombstone_source("dev").unwrap().unwrap();
+        },
+        |c| c.delete_source("dev").unwrap(),
+    ];
+    for remove in removals {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = common::open_temp_cache(&dir);
+        let [_, notes] = two_cloned_sources(&cache);
+        remove(&cache);
+        assert_eq!(cache.local_clones().unwrap(), [notes]);
+    }
+}
+
+fn rename(cache: &Cache, old: &str, new: &str) -> Result<SourceRenamed, CacheError> {
+    let log = NewFixLog {
+        created_at: 10,
+        kind: "source_rename".into(),
+        status: "partial".into(),
+        old_source: Some(old.into()),
+        old_path: None,
+        new_source: Some(new.into()),
+        new_path: None,
+        files_changed: 0,
+        detail_json: None,
+    };
+    cache.begin_source_rename(&NewSourceRename {
+        old_name: old,
+        new_name: new,
+        created_at: 10,
+        log: &log,
+        pending: &[],
+    })
+}
+
+#[test]
+fn begin_source_rename_renames_the_rows_and_a_refusal_changes_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    let rows = two_cloned_sources(&cache);
+
+    assert!(matches!(
+        rename(&cache, "dev", "NOTES"),
+        Err(CacheError::DuplicateSource(_))
+    ));
+    assert!(rename(&cache, "gone", "other").is_err());
+    assert_eq!(cache.local_clones().unwrap(), rows);
+
+    // A row left under the new name by a source that is gone gives way.
+    cache
+        .insert_local_clone(&row("code", "tool", "old", "one", false))
+        .unwrap();
+    rename(&cache, "dev", "code").unwrap();
+    assert_eq!(
+        cache.local_clones().unwrap(),
+        [row("code", "tool", "o", "r", false), rows[1].clone()]
+    );
+    // A change of letter case only keeps the row too.
+    rename(&cache, "code", "Code").unwrap();
+    assert_eq!(cache.local_clones().unwrap()[0].source, "Code");
+}
+
+/// A rename or a removal whose transaction does not commit: a trigger
+/// refuses its last write, after the clone rows were changed.
+#[test]
+fn a_rename_or_tombstone_that_is_rolled_back_leaves_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    let rows = two_cloned_sources(&cache);
+
+    let tx = cache.connection().unchecked_transaction().unwrap();
+    cache.tombstone_source("dev").unwrap().unwrap();
+    assert_eq!(cache.local_clones().unwrap().len(), 1);
+    tx.rollback().unwrap();
+    assert_eq!(cache.local_clones().unwrap(), rows);
+
+    cache
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER no_log BEFORE INSERT ON fix_log \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    assert!(rename(&cache, "dev", "code").is_err());
+    assert_eq!(cache.local_clones().unwrap(), rows);
+}
+
+#[test]
+fn write_for_local_source_checks_the_source_by_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    register(&cache, "dev", "/dev");
+    let id = cache.get_source("dev").unwrap().unwrap().id;
+    let clone = row("dev", "tool", "o", "r", false);
+    let insert = |c: &Cache| c.insert_local_clone(&clone);
+
+    for wrong in [Some(id + 1), None] {
+        assert!(!cache.write_for_local_source("dev", wrong, insert).unwrap());
+    }
+    assert!(!cache
+        .write_for_local_source("gone", Some(id), insert)
+        .unwrap());
+    assert_eq!(cache.local_clones().unwrap(), []);
+    assert!(cache
+        .write_for_local_source("dev", Some(id), insert)
+        .unwrap());
+    assert_eq!(cache.local_clones().unwrap(), [clone]);
 }

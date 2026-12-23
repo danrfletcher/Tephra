@@ -6,9 +6,12 @@
 //! sensitive), so the lookups take any letter case. No remote URL is ever
 //! stored.
 //!
-//! Every call is a single statement and starts no transaction, so it works
-//! inside one the caller has open on the same [`Cache`] and sees that
-//! transaction's uncommitted rows.
+//! Every call but [`Cache::write_for_local_source`] is a single statement
+//! and starts no transaction, so it works inside one the caller has open on
+//! the same [`Cache`] and sees that transaction's uncommitted rows.
+//!
+//! Removing a source drops its rows and renaming it renames them, each in
+//! the source's own transaction.
 
 use std::path::Path;
 
@@ -84,6 +87,66 @@ impl Cache {
             [source, rel_path],
         )?;
         Ok(gone > 0)
+    }
+
+    /// Runs `write` in one write transaction if the source named `source`
+    /// is still the one the caller saw: registered under `source_id`, or,
+    /// for `None`, no local source of that name at all. Otherwise writes
+    /// nothing and returns `false`.
+    pub fn write_for_local_source(
+        &self,
+        source: &str,
+        source_id: Option<i64>,
+        write: impl FnOnce(&Cache) -> Result<bool, CacheError>,
+    ) -> Result<bool, CacheError> {
+        self.in_write_tx(|| {
+            let now = self.get_source(source)?.filter(|s| !s.is_remote());
+            if now.map(|s| s.id) != source_id {
+                return Ok(false);
+            }
+            write(self)
+        })
+    }
+
+    /// Whether the source's scan has finished, and whether it has a unit at
+    /// or below the folder `rel_dir` (`""`: any unit). One statement, so a
+    /// rescan cannot fall between the two answers.
+    pub fn indexed_below(&self, source_id: i64, rel_dir: &str) -> Result<(bool, bool), CacheError> {
+        // `0` is the character after `/`: the range is what is below.
+        let (lower, upper) = if rel_dir.is_empty() {
+            (String::new(), None)
+        } else {
+            (format!("{rel_dir}/"), Some(format!("{rel_dir}0")))
+        };
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM scan_state \
+                 WHERE source_id = ?1 AND finished_at IS NOT NULL), \
+             EXISTS (SELECT 1 FROM units \
+                 WHERE source_id = ?1 AND rel_path >= ?2 AND (?3 IS NULL OR rel_path < ?3))",
+            params![source_id, lower, upper],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Whether the source's scan has finished, and its unit count and
+    /// highest unit id (0 with none), in one statement.
+    pub fn index_signature(&self, source_id: i64) -> Result<(bool, (i64, i64)), CacheError> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM scan_state \
+                 WHERE source_id = ?1 AND finished_at IS NOT NULL), \
+             COUNT(*), COALESCE(MAX(id), 0) FROM units WHERE source_id = ?1",
+            [source_id],
+            |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))),
+        )?)
+    }
+
+    /// The path of every unit of the source.
+    pub fn unit_paths(&self, source_id: i64) -> Result<Vec<String>, CacheError> {
+        let mut stmt = self
+            .connection()
+            .prepare("SELECT rel_path FROM units WHERE source_id = ?1")?;
+        let paths = stmt.query_map([source_id], |r| r.get(0))?;
+        Ok(paths.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// The primary clone of `owner/repo`: of the clones in registered
