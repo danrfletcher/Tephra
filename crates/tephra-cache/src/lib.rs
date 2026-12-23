@@ -92,9 +92,10 @@ pub use remote_promote::{
     RemotePromotedRoot,
 };
 pub use remote_sync::{
-    decode_cursor, encode_cursor, is_kept_deleted, PollState, ITEM_STATE_NEEDS_ATTENTION,
-    REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE, STATUS_AUTH_REQUIRED,
-    STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
+    decode_cursor, encode_cursor, is_kept_deleted, is_kept_reason, PollState,
+    ITEM_STATE_NEEDS_ATTENTION, REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE,
+    REASON_RELISTED_KEPT, REASON_SKIPPED_KEPT, STATUS_AUTH_REQUIRED, STATUS_NEEDS_ATTENTION,
+    STATUS_OFFLINE, STATUS_SYNCING,
 };
 pub use remote_unpromote::{
     NewRemoteUnpromote, RemoteUnpromoteError, RemoteUnpromoteStep, RemoteUnpromoted, RepoListing,

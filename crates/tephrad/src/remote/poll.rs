@@ -43,8 +43,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tephra_cache::{
     is_clone_reason, is_kept_deleted, AccountRepoRow, Cache, CacheError, RemoteItemRow,
-    RemoteSourceRow, STATUS_ACTIVE, STATUS_AUTH_REQUIRED, STATUS_NEEDS_ATTENTION, STATUS_OFFLINE,
-    STATUS_SYNCING,
+    RemoteSourceRow, REASON_DELETED_ON_REMOTE, REASON_SKIPPED_KEPT, STATUS_ACTIVE,
+    STATUS_AUTH_REQUIRED, STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_cache::{PollState, REASON_LFS_POINTER};
 use tephra_remote::github::{full_tree, GitBlobHasher, RefHead, RepoRef};
@@ -624,10 +624,11 @@ impl PollJob {
 
         // Read the text of every added or changed file. Nothing is written
         // yet: a failure here (or a shutdown) leaves the index as it was.
-        let (staged, left_unread) = match self.stage_blobs(repo, &items, &plan).await {
-            Ok(done) => done,
-            Err(e) => return self.fail(source, repo, &branch, e, Phase::Later).await,
-        };
+        let (staged, left_unread) =
+            match self.stage_blobs(repo, &items, &plan, &HashSet::new()).await {
+                Ok(done) => done,
+                Err(e) => return self.fail(source, repo, &branch, e, Phase::Later).await,
+            };
 
         // The one transaction.
         let now = now_secs(&*self.hub.clock);
@@ -694,12 +695,15 @@ impl PollJob {
 
     /// Reads the text of every added or changed file of a plan, up to the
     /// poll's byte budget. The flag is `true` when some were left unread for
-    /// the first index's reader. Nothing is written.
+    /// the first index's reader. That reader skips an item with a reason, so
+    /// the files in `marked` (an edited copy was kept) are read here even
+    /// past the budget. Nothing is written.
     async fn stage_blobs(
         &self,
         repo: &RepoRef,
         items: &[TreeItem],
         plan: &Plan,
+        marked: &HashSet<String>,
     ) -> Result<(Vec<(usize, Vec<u8>)>, bool), RemoteError> {
         let mut staged: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut staged_bytes = 0u64;
@@ -712,7 +716,7 @@ impl PollJob {
                 continue;
             }
             let size = item.size.unwrap_or(0) as u64;
-            if staged_bytes + size > STAGE_CAP_BYTES {
+            if staged_bytes + size > STAGE_CAP_BYTES && !marked.contains(&item.path) {
                 left_unread = true;
                 continue;
             }
@@ -994,7 +998,7 @@ pub(crate) fn clear_account_repo(
     };
     let plan = build_plan(cache, name, &format!("{owner}/{repo}/"), &[], clone_root)?;
     let tx = cache.connection().unchecked_transaction()?;
-    apply_plan(cache, name, source.id, &[], &plan, &[])?;
+    apply_plan(cache, name, source.id, &[], &plan, &[], REASON_SKIPPED_KEPT)?;
     cache.upsert_account_repo(
         name,
         &AccountRepoRow {
@@ -1093,7 +1097,15 @@ fn commit_poll(
             return Ok(Committed::Discarded);
         }
     }
-    apply_plan(cache, name, source.id, items, plan, staged)?;
+    apply_plan(
+        cache,
+        name,
+        source.id,
+        items,
+        plan,
+        staged,
+        REASON_DELETED_ON_REMOTE,
+    )?;
     cache.set_remote_poll_state(name, &head.sha, head.etag.as_deref(), now)?;
     // A status the clone's pass wrote stays (see `settle`).
     match cache
@@ -1109,8 +1121,8 @@ fn commit_poll(
     Ok(Committed::Stored)
 }
 
-/// The rows of a plan and its staged files: removed items (kept ones marked,
-/// the others deleted with their units), then added and changed ones. Opens
+/// The rows of a plan and its staged files: removed items (kept ones marked
+/// with `kept_reason`, the others deleted with their units), then added and changed ones. Opens
 /// no transaction: the caller's is the one. Shared by a one-repo poll and
 /// each repo of a whole-account poll.
 fn apply_plan(
@@ -1120,13 +1132,14 @@ fn apply_plan(
     items: &[TreeItem],
     plan: &Plan,
     staged: &[(usize, Vec<u8>)],
+    kept_reason: &str,
 ) -> Result<(), CacheError> {
     for r in &plan.removed {
         if let Some(unit) = cache.get_unit_by_rel_path(source_id, &r.path)? {
             cache.delete_unit(unit.id)?;
         }
         if r.keep {
-            cache.keep_deleted_remote_item(name, &r.path)?;
+            cache.keep_deleted_remote_item(name, &r.path, kept_reason)?;
         } else {
             cache.delete_remote_item(name, &r.path)?;
         }

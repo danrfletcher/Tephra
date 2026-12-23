@@ -34,6 +34,11 @@
 //! before it leaves the repo as it was, so the next poll reads it again from
 //! the stored head sha.
 //!
+//! A repo released after a skip (its row has no head sha and no push time,
+//! so it compares as changed) with nothing stored under it is read like a
+//! new one, by tarball. With a kept copy it is read file by file: the
+//! tarball reader leaves an item with a reason alone.
+//!
 //! A repo the table does not have is listed the same way (its items and
 //! their empty unit rows, in one transaction), and then read by the first
 //! index's tarball reader ([`crate::remote_github::IndexJob`], run silent:
@@ -78,7 +83,8 @@ use tephra_cache::{
     is_clone_reason, AccountRepoRow, Cache, CacheError, PollState, RemoteSourceRow, STATUS_ACTIVE,
     STATUS_AUTH_REQUIRED, STATUS_OFFLINE, STATUS_SYNCING,
 };
-use tephra_cache::{ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_REMOTE};
+use tephra_cache::{is_kept_deleted, ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_REMOTE};
+use tephra_cache::{REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE, REASON_RELISTED_KEPT};
 use tephra_remote::github::{complete_tree, AccountRepo, RepoRef};
 use tephra_remote::{Conditional, RemoteError};
 
@@ -668,20 +674,36 @@ impl PollJob {
         let items = Arc::new(items);
 
         let clone_root = self.hub.cache_dir(&self.name).join("clone");
-        let plan = {
+        let (plan, stored) = {
             let (items, prefix, root) = (items.clone(), prefix.clone(), clone_root.clone());
-            self.db(move |c, n| build_plan(c, n, &prefix, &items, &root))
-                .await
-                .map_err(Halt::Quiet)?
+            self.db(move |c, n| {
+                let plan = build_plan(c, n, &prefix, &items, &root)?;
+                Ok((plan, stored_under(c, n, &prefix)?))
+            })
+            .await
+            .map_err(Halt::Quiet)?
         };
-        // A repo read for the first time is read by tarball afterwards. One
-        // that is read again gets the text of what changed from its blobs.
-        let staged = match known {
-            Some(_) => match self.stage_blobs(&target, &items, &plan).await {
+        // A repo with nothing read and nothing stored (new, or released after
+        // a skip with no copy kept) is read by tarball afterwards. Any other
+        // gets the text of what changed from its blobs.
+        let by_tarball = match known {
+            None => true,
+            Some(k) => k.head_sha.is_none() && k.pushed_at.is_none() && !stored.any,
+        };
+        let staged = if by_tarball {
+            Vec::new()
+        } else {
+            match self
+                .stage_blobs(&target, &items, &plan, &stored.marked)
+                .await
+            {
                 Ok((staged, _left_unread)) => staged,
-                Err(e) => return self.repo_failed(&owner, &name, true, e, run).await,
-            },
-            None => Vec::new(),
+                Err(e) => {
+                    return self
+                        .repo_failed(&owner, &name, known.is_some(), e, run)
+                        .await
+                }
+            }
         };
 
         let plan = Arc::new(plan);
@@ -916,6 +938,35 @@ fn under_any(folders: &[String], path: &str) -> bool {
     })
 }
 
+/// What a repo already has in `remote_items`.
+struct Stored {
+    any: bool,
+    /// The paths whose edited copy was kept, now or once.
+    marked: HashSet<String>,
+}
+
+fn stored_under(cache: &Cache, name: &str, prefix: &str) -> Result<Stored, CacheError> {
+    let mut stored = Stored {
+        any: false,
+        marked: HashSet::new(),
+    };
+    for item in cache.remote_items(name)? {
+        if !item.path.starts_with(prefix) {
+            continue;
+        }
+        stored.any = true;
+        if is_kept_deleted(&item)
+            || matches!(
+                item.reason.as_deref(),
+                Some(REASON_READDED_AFTER_DELETE | REASON_RELISTED_KEPT)
+            )
+        {
+            stored.marked.insert(item.path);
+        }
+    }
+    Ok(stored)
+}
+
 /// The names among `names` (`owner/repo`, lower case) that are skipped.
 fn skipped_among(cache: &Cache, names: &[String]) -> Result<HashSet<String>, CacheError> {
     let mut skipped = HashSet::new();
@@ -1012,7 +1063,15 @@ fn commit_repo(
     }
     // A repo that reads again is no longer one that could not be read.
     clear_unreadable(cache, name, &format!("{}/{}/", row.owner, row.repo))?;
-    apply_plan(cache, name, source.id, items, plan, staged)?;
+    apply_plan(
+        cache,
+        name,
+        source.id,
+        items,
+        plan,
+        staged,
+        REASON_DELETED_ON_REMOTE,
+    )?;
     cache.upsert_account_repo(name, row)?;
     tx.commit()?;
     Ok(Committed::Stored)
@@ -1034,7 +1093,15 @@ fn remove_commit(
     };
     let plan = build_plan(cache, name, prefix, &[], clone_root)?;
     let tx = cache.connection().unchecked_transaction()?;
-    apply_plan(cache, name, source.id, &[], &plan, &[])?;
+    apply_plan(
+        cache,
+        name,
+        source.id,
+        &[],
+        &plan,
+        &[],
+        REASON_DELETED_ON_REMOTE,
+    )?;
     cache.delete_account_repo(name, owner, repo)?;
     tx.commit()?;
     Ok(Some(plan))

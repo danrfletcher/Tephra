@@ -3,7 +3,9 @@
 //! and drops a clone that is really gone. It makes no request.
 //!
 //! A pass checks the stored clones first, then discovers new ones, then
-//! acts on what is stored ([`apply_skips`]). It runs every [`DEFAULT_CLONE_TICK`] once a remote hub is set, once during
+//! acts on what is stored ([`apply_skips`]). A repo that was skipped at the
+//! previous pass and is not now is released: each whole-account source that
+//! lists it takes a full list at its next poll. A pass runs every [`DEFAULT_CLONE_TICK`] once a remote hub is set, once during
 //! start-up, and on [`SourceRegistry::check_clones_now`]. Only a counting
 //! pass (the timer's) counts misses; a clone is dropped at its second miss
 //! in a row.
@@ -26,7 +28,7 @@ use tephra_cache::{Cache, CacheError, LocalCloneRow, SourceRow};
 use super::skip::apply_skips;
 use super::{read_origin, GithubOrigin};
 use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
-use crate::remote_github::RemoteHub;
+use crate::remote_github::{RemoteHub, GITHUB_KIND, WHOLE_ACCOUNT_TARGET};
 use crate::writer_gate::WriterGate;
 
 /// How often the timer runs a pass.
@@ -51,6 +53,9 @@ struct State {
     /// Each searched source's unit count and highest unit id at its last
     /// search, by source id.
     searched: HashMap<i64, (i64, i64)>,
+    /// The repos skipped at the last pass, as `(owner, repo)` in lower case.
+    /// Empty after a start, whose first poll is a full list anyway.
+    skipped: HashSet<(String, String)>,
 }
 
 /// What a look at a stored clone says.
@@ -160,14 +165,16 @@ impl CloneChecker {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// One pass. `should_stop` is asked before each folder.
+    /// One pass. `should_stop` is asked before each folder. Returns the
+    /// whole-account sources that hold a repo this pass saw released.
+    #[must_use]
     fn pass(
         &self,
         data_dir: &Path,
         count_misses: bool,
         search_all: bool,
         should_stop: &dyn Fn() -> bool,
-    ) {
+    ) -> Vec<String> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let pass = Pass {
             checker: self,
@@ -176,9 +183,11 @@ impl CloneChecker {
             search_all,
             should_stop,
         };
-        if let Err(e) = pass.run(&mut state) {
+        let mut released = Vec::new();
+        if let Err(e) = pass.run(&mut state, &mut released) {
             tracing::warn!(error = %e, "the clone check could not finish");
         }
+        released
     }
 }
 
@@ -199,7 +208,7 @@ impl Pass<'_> {
         }
     }
 
-    fn run(&self, state: &mut State) -> Result<(), CacheError> {
+    fn run(&self, state: &mut State, released: &mut Vec<String>) -> Result<(), CacheError> {
         if self.stopped() {
             return Ok(());
         }
@@ -215,6 +224,7 @@ impl Pass<'_> {
 
         self.check_stored(state, &sources, &stored)?;
         self.discover(state, &sources)?;
+        *released = self.released(state)?;
         apply_skips(
             &self.checker.cache,
             &self.checker.gate,
@@ -222,6 +232,40 @@ impl Pass<'_> {
             &self.data_dir,
             &|| self.stopped(),
         )
+    }
+
+    /// Compares the skipped repos with those of the previous pass. A repo
+    /// never pushed to has a row like a released one, so the rows alone
+    /// cannot tell.
+    fn released(&self, state: &mut State) -> Result<Vec<String>, CacheError> {
+        let cache = self.checker.cache();
+        let mut skipped = HashSet::new();
+        for clone in cache.local_clones()? {
+            if cache.is_skipped(&clone.owner, &clone.repo)? {
+                skipped.insert((clone.owner, clone.repo));
+            }
+        }
+        let gone: HashSet<&(String, String)> = state.skipped.difference(&skipped).collect();
+        let mut accounts = Vec::new();
+        if !gone.is_empty() {
+            for (owner, repo) in &gone {
+                tracing::info!(%owner, %repo, "repo released: it has no local clone any more");
+            }
+            for source in cache.remote_sources()? {
+                if source.kind != GITHUB_KIND || source.target != WHOLE_ACCOUNT_TARGET {
+                    continue;
+                }
+                let listed = cache.remote_account_repos(&source.name)?.iter().any(|r| {
+                    gone.contains(&(r.owner.to_ascii_lowercase(), r.repo.to_ascii_lowercase()))
+                });
+                if listed {
+                    accounts.push(source.name);
+                }
+            }
+        }
+        // Stored only now, so a failed look is made again.
+        state.skipped = skipped;
+        Ok(accounts)
     }
 
     fn write(
@@ -419,8 +463,10 @@ impl SourceRegistry {
 
     pub(crate) fn run_clone_check(&self, count_misses: bool, should_stop: &dyn Fn() -> bool) {
         let data_dir = self.clone_data_dir(self.remote.get().map(Arc::as_ref));
-        self.clones
+        let released = self
+            .clones
             .pass(&data_dir, count_misses, false, should_stop);
+        self.list_released(&released);
     }
 
     /// The pass `source.add_github` runs before it lists: it counts no
@@ -428,7 +474,17 @@ impl SourceRegistry {
     /// no indexed file is seen too. Blocking.
     pub(crate) fn run_clone_check_for_add(&self) {
         let data_dir = self.clone_data_dir(self.remote.get().map(Arc::as_ref));
-        self.clones.pass(&data_dir, false, true, &|| false);
+        let released = self.clones.pass(&data_dir, false, true, &|| false);
+        self.list_released(&released);
+    }
+
+    /// Asks each account for the full list that brings a released repo back.
+    fn list_released(&self, accounts: &[String]) {
+        if let Some(hub) = self.remote.get() {
+            for account in accounts {
+                self.list_parent_again(hub, account);
+            }
+        }
     }
 
     /// Tephra's own data folder: the hub's, or the cache file's folder.
@@ -447,13 +503,18 @@ impl SourceRegistry {
         let tick = hub.clone_tick;
         let data_dir = self.clone_data_dir(Some(hub));
         let checker = Arc::clone(&self.clones);
+        let registry = hub.registry.get().cloned();
         self.runtime.spawn(async move {
             loop {
                 tokio::time::sleep(tick).await;
                 let checker = Arc::clone(&checker);
                 let data_dir = data_dir.clone();
+                let registry = registry.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    checker.pass(&data_dir, true, false, &|| false);
+                    let released = checker.pass(&data_dir, true, false, &|| false);
+                    if let Some(registry) = registry.and_then(|r| r.upgrade()) {
+                        registry.list_released(&released);
+                    }
                 })
                 .await;
             }

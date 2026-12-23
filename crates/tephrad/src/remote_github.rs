@@ -1545,9 +1545,7 @@ pub(crate) fn write_file(
     let tx = cache.connection().unchecked_transaction()?;
     match cache.remote_item_reason(name, path)? {
         None => return Ok(()),
-        Some(reason) if reason.as_deref() == Some(tephra_cache::REASON_DELETED_ON_REMOTE) => {
-            return Ok(())
-        }
+        Some(reason) if tephra_cache::is_kept_reason(reason.as_deref()) => return Ok(()),
         Some(_) => {}
     }
     if is_lfs_pointer(bytes) {

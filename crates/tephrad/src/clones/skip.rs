@@ -1,6 +1,9 @@
 //! What a stored clone does to GitHub's copy: a repo with one is skipped.
 //! A whole-account source keeps its `remote_account_repos` row, with no
-//! head commit and no push time, and holds nothing of the repo.
+//! head commit and no push time, and holds nothing of the repo in its index.
+//! A cached copy with edits stays on disk, its item marked
+//! [`tephra_cache::REASON_SKIPPED_KEPT`]. When the repo's last clone goes,
+//! the checker asks for a full list and the account poll reads it again.
 //!
 //! [`apply_skips`] acts on what is stored, not on what changed, so a pass
 //! that failed or was cut short is finished by the next one.

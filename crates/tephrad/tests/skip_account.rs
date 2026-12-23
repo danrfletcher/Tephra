@@ -359,7 +359,7 @@ fn one_pass_removes_githubs_copies_and_a_second_does_nothing() {
     w.pass();
 
     w.assert_cleared(BETA);
-    // The edited copy stays, marked as today, and nothing else of the repo.
+    // The edited copy stays, marked as skipped, and nothing else of the repo.
     let row = w.row(ALPHA);
     assert_eq!((row.head_sha, row.pushed_at), (None, None));
     let left: Vec<_> = item_rows(&w.d.cache_path, SRC)
@@ -371,7 +371,7 @@ fn one_pass_removes_githubs_copies_and_a_second_does_nothing() {
         left,
         [(
             format!("{ALPHA}/docs/guide.md"),
-            Some("deleted on GitHub".to_string())
+            Some(tephra_cache::REASON_SKIPPED_KEPT.to_string())
         )]
     );
     for kept in ["danrfletcher/alpha-two", "danrfletcher/Alpha_x", COURSE] {

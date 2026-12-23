@@ -366,7 +366,7 @@ fn set_read_reason(
 ) -> Result<(), tephra_cache::CacheError> {
     let kept = cache
         .remote_item_reason(name, path)?
-        .is_some_and(|r| r.as_deref() == Some(tephra_cache::REASON_DELETED_ON_REMOTE));
+        .is_some_and(|r| tephra_cache::is_kept_reason(r.as_deref()));
     if kept {
         return Ok(());
     }

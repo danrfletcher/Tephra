@@ -668,7 +668,7 @@ impl SourceRegistry {
 
     /// The parent's next poll is a full list, so it reads the repo (or the
     /// folder) that came back; a poller is started when none runs.
-    fn list_parent_again(&self, hub: &RemoteHub, parent: &str) {
+    pub(crate) fn list_parent_again(&self, hub: &RemoteHub, parent: &str) {
         hub.full_requests
             .lock()
             .unwrap_or_else(|p| p.into_inner())
