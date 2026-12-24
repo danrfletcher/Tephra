@@ -608,6 +608,36 @@ pub(crate) fn resolve_edge_target(
     }
 }
 
+/// [`resolve_in_scope`]'s rule for a bare name, asked about a unit that
+/// may not be indexed yet: would the bare name of `name` (the path of unit
+/// `id` in `scope`) reach `id`, with `moved_from` gone? It does when every
+/// other unit of that bare name has a longer stem.
+pub(crate) fn bare_name_reaches(
+    index: &GraphIndex<'_>,
+    scope: &str,
+    name: &str,
+    id: &str,
+    moved_from: &str,
+) -> bool {
+    let stem = normalize_key(strip_markdown_extension(name));
+    let len = stem.chars().count();
+    index
+        .basename_index
+        .get(scope)
+        .and_then(|m| m.get(basename_of(&stem)))
+        .into_iter()
+        .flatten()
+        .filter(|other| *other != id && *other != moved_from)
+        .filter_map(|other| {
+            let facts = index.nodes.get(other)?;
+            index.names.in_source(scope, &facts.source, &facts.rel_path)
+        })
+        .all(|other| {
+            let other = normalize_key(strip_markdown_extension(&other));
+            duplicate_base(&other).unwrap_or(&other).chars().count() > len
+        })
+}
+
 /// The shortest wikilink target that resolves to the unit `id`, written
 /// the way a user would type it (no extension for a Markdown file, the
 /// file's own case): the bare name when [`resolve_in_scope`] maps it to

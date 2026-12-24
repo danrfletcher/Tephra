@@ -14,6 +14,7 @@
 //! derive `Serialize` themselves (and this PR does not touch those
 //! other crates' structs to add it).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -57,6 +58,18 @@ pub trait GraphBackend: Send + Sync {
     }
     fn get_forward_links(&self, id: &str) -> Vec<Edge>;
     fn get_edges(&self) -> Vec<Edge>;
+    /// The new text of each wikilink of `edges` whose scope is a GitHub
+    /// source, for the file moving from `old_id` to `new_id`
+    /// ([`crate::fix::github_forms`]). Empty for a backend with no
+    /// GitHub names.
+    fn github_forms(
+        &self,
+        _edges: &[Edge],
+        _old_id: &str,
+        _new_id: &str,
+    ) -> BTreeMap<(String, String), String> {
+        BTreeMap::new()
+    }
 }
 
 impl GraphBackend for UnitGraph {
@@ -78,6 +91,14 @@ impl GraphBackend for UnitGraph {
     }
     fn get_edges(&self) -> Vec<Edge> {
         UnitGraph::get_edges(self)
+    }
+    fn github_forms(
+        &self,
+        edges: &[Edge],
+        old_id: &str,
+        new_id: &str,
+    ) -> BTreeMap<(String, String), String> {
+        crate::fix::github_forms(self, edges, old_id, new_id)
     }
 }
 
@@ -138,6 +159,14 @@ impl GraphBackend for SharedGraph {
     }
     fn get_edges(&self) -> Vec<Edge> {
         self.inner.read().unwrap().get_edges()
+    }
+    fn github_forms(
+        &self,
+        edges: &[Edge],
+        old_id: &str,
+        new_id: &str,
+    ) -> BTreeMap<(String, String), String> {
+        crate::fix::github_forms(&self.inner.read().unwrap(), edges, old_id, new_id)
     }
 }
 

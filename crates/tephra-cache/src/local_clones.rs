@@ -6,8 +6,9 @@
 //! sensitive), so the lookups take any letter case. No remote URL is ever
 //! stored.
 //!
-//! Every call but [`Cache::write_for_local_source`] is a single statement
-//! and starts no transaction, so it works inside one the caller has open on
+//! Every call but [`Cache::write_for_local_source`] and
+//! [`Cache::move_local_clone`] is a single statement and starts no
+//! transaction, so it works inside one the caller has open on
 //! the same [`Cache`] and sees that transaction's uncommitted rows.
 //!
 //! Removing a source drops its rows and renaming it renames them, each in
@@ -87,6 +88,25 @@ impl Cache {
             [source, rel_path],
         )?;
         Ok(gone > 0)
+    }
+
+    /// Moves the row at `(from_source, from_rel)` to `to`'s place, with
+    /// `to`'s repo and worktree flag, in one transaction. A row already
+    /// there (discovery found the folder first) is replaced. Says whether
+    /// there was a row to move; with none, writes nothing.
+    pub fn move_local_clone(
+        &self,
+        from_source: &str,
+        from_rel: &str,
+        to: &LocalCloneRow,
+    ) -> Result<bool, CacheError> {
+        self.in_write_tx(|| {
+            if !self.delete_local_clone(from_source, from_rel)? {
+                return Ok(false);
+            }
+            self.delete_local_clone(&to.source, &to.rel_path)?;
+            self.insert_local_clone(to)
+        })
     }
 
     /// Runs `write` in one write transaction if the source named `source`

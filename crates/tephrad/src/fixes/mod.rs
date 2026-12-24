@@ -44,7 +44,8 @@ use tephra_cache::{
 };
 use tephra_graph::{Edge, UnitGraph};
 
-use crate::fix::FixSpelling;
+use crate::clones::{follow_moved_clone, path_before_clone_moved, Checked};
+use crate::fix::{github_forms, FixSpelling};
 use crate::refactor::fix_write::{
     FileFixRequest, FileWriteResult, FixWriter, IntentSink, RewriteMode, WriteIntent, WriteStatus,
     MAX_ITEM_ROUNDS,
@@ -199,11 +200,18 @@ pub struct FixAnnouncement {
     /// They are named in the push but not indexed a second time, unless
     /// the fix also wrote them (then they are in `written`).
     pub indexed: Vec<WrittenFile>,
+    /// The sources a local clone's row moved from or to: their GitHub
+    /// names are those of a graph built anew, also when no file is
+    /// written.
+    pub clones_moved: Vec<String>,
 }
 
 impl FixAnnouncement {
     pub fn is_empty(&self) -> bool {
-        self.notices.is_empty() && self.written.is_empty() && self.indexed.is_empty()
+        self.notices.is_empty()
+            && self.written.is_empty()
+            && self.indexed.is_empty()
+            && self.clones_moved.is_empty()
     }
 
     /// Adds `other`: its entries after this one's, its files the ones
@@ -218,6 +226,11 @@ impl FixAnnouncement {
         for file in other.indexed {
             if !self.indexed.contains(&file) {
                 self.indexed.push(file);
+            }
+        }
+        for source in other.clones_moved {
+            if !self.clones_moved.contains(&source) {
+                self.clones_moved.push(source);
             }
         }
     }
@@ -737,6 +750,7 @@ impl Report {
             notices,
             written: self.written.clone(),
             indexed: Vec::new(),
+            clones_moved: Vec::new(),
         })
     }
 }
@@ -1035,6 +1049,17 @@ impl FixEngine {
         old_path: &str,
         new_path: &str,
     ) -> Result<(FixEntryWire, FixAnnouncement), FixError> {
+        let clones = self.follow_clones([(source, old_path, source, new_path)]);
+        let fix = self.begin_rename_announced_following(source, old_path, new_path);
+        self.with_clones(clones, fix)
+    }
+
+    fn begin_rename_announced_following(
+        &self,
+        source: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(FixEntryWire, FixAnnouncement), FixError> {
         let files = {
             let cache = self.open()?;
             let graph = UnitGraph::build_from_cache(&cache)?;
@@ -1072,6 +1097,22 @@ impl FixEngine {
     /// [`FixEngine::begin_folder_rename`], and what the fix has to
     /// announce.
     pub fn begin_folder_rename_announced(
+        &self,
+        source: &str,
+        old_dir: &str,
+        new_dir: &str,
+        moves: &[(String, String)],
+    ) -> Result<(FixEntryWire, FixAnnouncement), FixError> {
+        let clones = self.follow_clones(
+            moves
+                .iter()
+                .map(|(old, new)| (source, old.as_str(), source, new.as_str())),
+        );
+        let fix = self.begin_folder_rename_announced_following(source, old_dir, new_dir, moves);
+        self.with_clones(clones, fix)
+    }
+
+    fn begin_folder_rename_announced_following(
         &self,
         source: &str,
         old_dir: &str,
@@ -1123,6 +1164,18 @@ impl FixEngine {
         new_source: &str,
         new_path: &str,
     ) -> Result<(FixEntryWire, FixAnnouncement), FixError> {
+        let clones = self.follow_clones([(old_source, old_path, new_source, new_path)]);
+        let fix = self.begin_move_announced_following(old_source, old_path, new_source, new_path);
+        self.with_clones(clones, fix)
+    }
+
+    fn begin_move_announced_following(
+        &self,
+        old_source: &str,
+        old_path: &str,
+        new_source: &str,
+        new_path: &str,
+    ) -> Result<(FixEntryWire, FixAnnouncement), FixError> {
         let rows = {
             let cache = self.open()?;
             let graph = UnitGraph::build_from_cache(&cache)?;
@@ -1156,6 +1209,71 @@ impl FixEngine {
             entry_new: new_path.to_string(),
             rows,
         })
+    }
+
+    /// A clone folder that was renamed or moved takes its row with it
+    /// ([`follow_moved_clone`]), before the graph is built: each of
+    /// `moves` is `(old source, old path, new source, new path)` of a file
+    /// that moved. A row that cannot be moved is left, and the fix still
+    /// runs.
+    fn follow_clones<'a>(
+        &self,
+        moves: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+    ) -> FixAnnouncement {
+        let cache = match self.open() {
+            Ok(cache) => cache,
+            Err(e) => {
+                tracing::warn!(error = %e, "clone rows not moved: the cache could not be opened");
+                return FixAnnouncement::default();
+            }
+        };
+        let mut checked = Checked::new();
+        let mut moved = FixAnnouncement::default();
+        for (old_source, old_path, new_source, new_path) in moves {
+            let done = follow_moved_clone(
+                &cache,
+                old_source,
+                old_path,
+                new_source,
+                new_path,
+                &mut checked,
+                |m| self.write_cache(|| cache.move_local_clone(&m.from_source, &m.from_rel, &m.to)),
+            );
+            match done {
+                Ok(true) => {
+                    for source in [old_source, new_source] {
+                        moved.merge(FixAnnouncement {
+                            clones_moved: vec![source.to_string()],
+                            ..FixAnnouncement::default()
+                        });
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(source = %old_source, error = %e, "a clone row could not be moved");
+                }
+            }
+        }
+        moved
+    }
+
+    /// `fix` with `clones`, what [`FixEngine::follow_clones`] has to tell,
+    /// added to its announcement, or announced here when it failed.
+    fn with_clones(
+        &self,
+        clones: FixAnnouncement,
+        fix: Result<(FixEntryWire, FixAnnouncement), FixError>,
+    ) -> Result<(FixEntryWire, FixAnnouncement), FixError> {
+        match fix {
+            Ok((entry, mut announcement)) => {
+                announcement.merge(clones);
+                Ok((entry, announcement))
+            }
+            Err(e) => {
+                self.announce_or_collect(clones);
+                Err(e)
+            }
+        }
     }
 
     /// Whether the log has this exact move already, and it still stands
@@ -2236,6 +2354,23 @@ impl FixEngine {
                 }),
             )
         };
+        // A link whose scope is a GitHub source keeps that form, whichever
+        // rewrite the other links of this file get (tephra-6). If the clone
+        // folder has moved since the old path was logged, those links are
+        // found by where that path is now.
+        let hops = pending::hops(cache, &row, (&target_source, &target_path))?;
+        let moved_old_id = path_before_clone_moved(cache, &hops)?
+            .map(|(source, path)| format!("@{source}:{path}"))
+            .filter(|id| graph.unit(id).is_none());
+        let (edges, mode) = with_github_forms(
+            graph,
+            &old_id,
+            moved_old_id.as_deref(),
+            &new_id,
+            &file_id,
+            edges,
+            mode,
+        );
         // A row left committing to GitHub by a stop has no link left to
         // rewrite when its commit was made and has been synced in since: the
         // port finds the commit and closes the row as written, so it is
@@ -2821,6 +2956,39 @@ fn file_edges(graph: &UnitGraph, old_id: &str, new_id: &str, file_id: &str) -> V
         })
         .filter(|e| e.from == file_id)
         .collect()
+}
+
+/// `edges` and `mode` with the links of `file_id` whose scope is a GitHub
+/// source added, written as [`github_forms`] says. They are looked for
+/// apart from `edges`: the moved file's own GitHub-form links are not in
+/// the list of [`own_links`]. `moved_old_id` is the old path in the folder
+/// its clone has since moved to ([`path_before_clone_moved`]): a GitHub
+/// name of the old file is one of that path now.
+fn with_github_forms(
+    graph: &UnitGraph,
+    old_id: &str,
+    moved_old_id: Option<&str>,
+    new_id: &str,
+    file_id: &str,
+    mut edges: Vec<Edge>,
+    mode: RewriteMode,
+) -> (Vec<Edge>, RewriteMode) {
+    let mut linking = file_edges(graph, old_id, new_id, file_id);
+    if let Some(moved) = moved_old_id {
+        linking.extend(file_edges(graph, moved, new_id, file_id));
+    }
+    let forms = github_forms(graph, &linking, old_id, new_id);
+    for edge in linking {
+        let key = (edge.from.clone(), edge.to_raw.clone());
+        if forms.contains_key(&key)
+            && !edges
+                .iter()
+                .any(|e| (&e.from, &e.to_raw) == (&key.0, &key.1))
+        {
+            edges.push(edge);
+        }
+    }
+    (edges, mode.with_github_forms(forms))
 }
 
 /// Every file with a wikilink that named `old_path` of `old_source`,

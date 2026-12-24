@@ -418,12 +418,33 @@ impl UnitGraph {
     /// The path of unit `id` in `source`, extension included: its own path
     /// in its own source, and its GitHub name in a GitHub source that
     /// covers the repo of the primary clone it is in. `None` when it has no
-    /// name there, or is not in the graph.
+    /// name there. `id` need not be in the graph: for a path that is not
+    /// indexed (yet), this is the name a file there would have, by the
+    /// clones the graph was built with.
     pub fn name_in_source(&self, source: &str, id: &str) -> Option<String> {
-        let facts = self.nodes.get(id)?;
+        let (own, rel_path) = parse_federated_id(id)?;
+        if !self.known_sources.contains(own) {
+            return None;
+        }
         self.names
-            .in_source(source, &facts.source, &facts.rel_path)
+            .in_source(source, own, rel_path)
             .map(|path| path.into_owned())
+    }
+
+    /// Whether `source` is a GitHub source that local clones can give
+    /// names to.
+    pub fn is_github_source(&self, source: &str) -> bool {
+        self.names.is_github(source)
+    }
+
+    /// Whether the bare file name of unit `id`, as it is named in
+    /// `scope`, would reach it there with the unit `moved_from` (the same
+    /// file at its old place, if the graph still holds it) gone. `id` need
+    /// not be indexed yet. `false` when it has no name in `scope`.
+    pub fn bare_name_reaches(&self, scope: &str, id: &str, moved_from: &str) -> bool {
+        self.name_in_source(scope, id).is_some_and(|name| {
+            crate::resolver::bare_name_reaches(&self.index(), scope, &name, id, moved_from)
+        })
     }
 
     /// `graph.get_forward_links` (G4): every edge authored by `id`,

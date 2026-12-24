@@ -39,7 +39,7 @@
 //!   never written, so its mtime stays as it was and a second run
 //!   writes nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,6 +49,7 @@ use tephra_graph::{Edge, UnitGraph};
 
 use crate::refactor::fix_write::RewriteMode;
 use crate::refactor::{apply_changes_to_content, rewrite_links_atomic, DOCUMENT_READ_ONLY};
+use crate::refactor::{scoped_new_raw, ScopedTarget};
 use crate::rpc::backend::SourceBackend;
 
 /// What happened to one file that has a link to the renamed file.
@@ -181,6 +182,59 @@ impl FixSpelling {
     }
 }
 
+/// The new text of each wikilink of `edges` whose scope (its `@source:`
+/// prefix, else the linking file's source) is a GitHub source, for the
+/// file of a local source that moved from `old_id` to `new_id`
+/// (tephra-6), by linking unit and raw text. **The spelling of such a
+/// link is decided here and nowhere else**: its name in that source,
+/// bare only if the bare name still reaches the file there, or
+/// `@<local source>:<path>` when it has no name there. The text may be
+/// the old one, which keeps the other rewrite rules off the link.
+///
+/// `graph` need not hold `new_id` yet. Empty when the moved file is
+/// itself a GitHub source's.
+pub fn github_forms(
+    graph: &UnitGraph,
+    edges: &[Edge],
+    old_id: &str,
+    new_id: &str,
+) -> BTreeMap<(String, String), String> {
+    let mut forms = BTreeMap::new();
+    let Some((source, path)) = new_id.strip_prefix('@').and_then(|i| i.split_once(':')) else {
+        return forms;
+    };
+    if graph.is_github_source(source) {
+        return forms;
+    }
+    for edge in edges {
+        if edge.kind != tephra_parser::LINK_KIND_WIKILINK {
+            continue;
+        }
+        let prefix = tephra_parser::parse_wikilink_inner(&edge.to_raw).source_prefix;
+        let from = edge.from.strip_prefix('@').and_then(|i| i.split_once(':'));
+        let Some(scope) = prefix.as_deref().or(from.map(|(s, _)| s)) else {
+            continue;
+        };
+        if !graph.is_github_source(scope) {
+            continue;
+        }
+        let target = match graph.name_in_source(scope, new_id) {
+            Some(name) => ScopedTarget::Named {
+                bare_reaches: graph.bare_name_reaches(scope, new_id, old_id),
+                path: name,
+            },
+            None => ScopedTarget::Unnamed {
+                source: source.to_string(),
+                path: path.to_string(),
+            },
+        };
+        if let Some(raw) = scoped_new_raw(&edge.to_raw, &target) {
+            forms.insert((edge.from.clone(), edge.to_raw.clone()), raw);
+        }
+    }
+    forms
+}
+
 /// Whether the unit `id` (`@source:rel_path`) is inside a folder of its
 /// source, so a fuller same-source path than its bare name exists.
 fn has_folder(id: &str) -> bool {
@@ -278,6 +332,9 @@ pub fn fix_rename_with(
         by_file.entry(edge.from.clone()).or_default().push(edge);
     }
 
+    let all: Vec<Edge> = by_file.values().flatten().cloned().collect();
+    let forms = github_forms(graph, &all, &old_id, &new_id);
+
     let mut files: Vec<&String> = by_file.keys().collect();
     files.sort();
     let mut result = FixResult::default();
@@ -289,6 +346,7 @@ pub fn fix_rename_with(
             old_path,
             new_path,
             spelling,
+            &forms,
         );
         if let Some(fix) = outcome {
             if fix.status == FixStatus::Changed {
@@ -309,6 +367,7 @@ fn fix_one_file(
     old_path: &str,
     new_path: &str,
     spelling: FixSpelling,
+    forms: &BTreeMap<(String, String), String>,
 ) -> Option<FileFix> {
     let report = |status, links_changed, reason: Option<String>| {
         Some(FileFix {
@@ -361,6 +420,7 @@ fn fix_one_file(
     let contents = HashMap::from([(file_id.to_string(), content.clone())]);
     let changes = spelling
         .rewrite_mode()
+        .with_github_forms(forms.clone())
         .changes(edges, &contents, old_path, new_path);
     if changes.is_empty() {
         return None;

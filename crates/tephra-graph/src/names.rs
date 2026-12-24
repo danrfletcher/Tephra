@@ -214,6 +214,12 @@ impl GithubNames {
         names
     }
 
+    /// Whether `source` is a GitHub source. Only known while some clone
+    /// is primary, which is the only time a file has a GitHub name.
+    pub(crate) fn is_github(&self, source: &str) -> bool {
+        self.github.contains_key(source)
+    }
+
     /// The unit's path in `scope`, if it has a name there.
     pub(crate) fn in_source<'a>(
         &'a self,

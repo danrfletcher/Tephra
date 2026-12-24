@@ -44,7 +44,7 @@
 //! rewrites a link whose `to_raw`/`kind` the graph already told it
 //! resolves to the unit being renamed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -716,6 +716,77 @@ fn is_safe_bare_destination(path: &str) -> bool {
         }
     }
     depth == 0
+}
+
+/// Where a moved file of a local source stands in the GitHub source that
+/// a link to it is scoped to (tephra-6). Which of the two it is, and
+/// whether the bare name reaches, is decided in
+/// [`crate::fix::github_forms`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScopedTarget {
+    /// It has a name there: `path`, and whether the bare file name of it
+    /// reaches the file in that source.
+    Named { path: String, bare_reaches: bool },
+    /// It has no name there any more: it is `path` of the local source
+    /// `source`.
+    Unnamed { source: String, path: String },
+}
+
+/// The new raw text of a wikilink whose scope is a GitHub source: the
+/// name there with the link's own prefix, or `@<local source>:<path>`.
+/// The `#anchor`, the alias and a typed `.md` are kept. `None` for a
+/// same-file anchor link. The result may equal `to_raw`.
+pub(crate) fn scoped_new_raw(to_raw: &str, target: &ScopedTarget) -> Option<String> {
+    let w = tephra_parser::parse_wikilink_inner(to_raw);
+    if w.target.is_empty() {
+        return None;
+    }
+    let (prefix, path, bare_ok) = match target {
+        ScopedTarget::Named { path, bare_reaches } => {
+            (w.source_prefix.as_deref(), path, *bare_reaches)
+        }
+        ScopedTarget::Unnamed { source, path } => (Some(source.as_str()), path, false),
+    };
+    Some(join_wikilink(
+        prefix,
+        &rewrite_target_component(&w.target, path, bare_ok),
+        w.anchor.as_deref(),
+        w.alias.as_deref(),
+    ))
+}
+
+/// The changes that write each wikilink of `edges` listed in `links`
+/// (by linking unit and raw text) as `links` says. A link whose new text
+/// is its old one gives none.
+pub(crate) fn compute_listed_changes(
+    edges: &[Edge],
+    file_contents: &HashMap<String, String>,
+    links: &BTreeMap<(String, String), String>,
+) -> Vec<LinkChange> {
+    let listed: BTreeSet<(&str, &str)> = edges
+        .iter()
+        .filter(|e| e.kind == tephra_parser::LINK_KIND_WIKILINK)
+        .map(|e| (e.from.as_str(), e.to_raw.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    for (from, raw) in listed {
+        let (Some(content), Some(new_raw)) = (
+            file_contents.get(from),
+            links.get(&(from.to_string(), raw.to_string())),
+        ) else {
+            continue;
+        };
+        if new_raw != raw {
+            out.extend(locate_and_diff(
+                from,
+                content,
+                tephra_parser::LINK_KIND_WIKILINK,
+                raw,
+                new_raw,
+            ));
+        }
+    }
+    out
 }
 
 /// Rewrites one wikilink's full raw inner text (`WikiLink::raw` /
@@ -1528,6 +1599,7 @@ impl RefactorEngine {
         let old_id = format!("@{source}:{old_path}");
         let edges = self.graph.get_backlinks_all(&old_id);
 
+        let new_id = format!("@{source}:{new_path}");
         let mut mtimes = HashMap::new();
         let mut skipped = Vec::new();
         let changes = if old_path == new_path {
@@ -1611,7 +1683,12 @@ impl RefactorEngine {
                 mtimes.insert(edge.from.clone(), mtime);
                 file_contents.insert(edge.from.clone(), content);
             }
-            compute_changes(&edges, &file_contents, old_path, new_path)
+            // The new path is not indexed yet: the graph answers for the
+            // name a file there will have.
+            let forms = self.graph.github_forms(&edges, &old_id, &new_id);
+            fix_write::RewriteMode::Manual
+                .with_github_forms(forms)
+                .changes(&edges, &file_contents, old_path, new_path)
         };
 
         let key = (
@@ -1821,6 +1898,81 @@ impl RefactorEngine {
 
 #[cfg(test)]
 mod tests {
+    /// Every form of link by what its GitHub source knows of the file:
+    /// named with a bare name that reaches it, named with one that does
+    /// not, and no name at all.
+    #[test]
+    fn a_github_form_link_by_form_and_outcome() {
+        let named = |bare_reaches| ScopedTarget::Named {
+            path: "owner/repo/docs/GUIDE.md".to_string(),
+            bare_reaches,
+        };
+        let unnamed = ScopedTarget::Unnamed {
+            source: "dev".to_string(),
+            path: "other/GUIDE.md".to_string(),
+        };
+        let full = "owner/repo/docs/GUIDE";
+        // (link, bare still reaches, bare does not, no name)
+        let table = [
+            (
+                "@gh:owner/repo/README",
+                format!("@gh:{full}"),
+                format!("@gh:{full}"),
+                "@dev:other/GUIDE".to_string(),
+            ),
+            (
+                "@gh:README",
+                "@gh:GUIDE".to_string(),
+                format!("@gh:{full}"),
+                "@dev:other/GUIDE".to_string(),
+            ),
+            (
+                "@gh:README.md",
+                "@gh:GUIDE.md".to_string(),
+                format!("@gh:{full}.md"),
+                "@dev:other/GUIDE.md".to_string(),
+            ),
+            (
+                "@gh:owner/repo/README#A heading",
+                format!("@gh:{full}#A heading"),
+                format!("@gh:{full}#A heading"),
+                "@dev:other/GUIDE#A heading".to_string(),
+            ),
+            (
+                "@gh:README#^abc123",
+                "@gh:GUIDE#^abc123".to_string(),
+                format!("@gh:{full}#^abc123"),
+                "@dev:other/GUIDE#^abc123".to_string(),
+            ),
+            (
+                "@gh:README|read me",
+                "@gh:GUIDE|read me".to_string(),
+                format!("@gh:{full}|read me"),
+                "@dev:other/GUIDE|read me".to_string(),
+            ),
+            (
+                "README",
+                "GUIDE".to_string(),
+                full.to_string(),
+                "@dev:other/GUIDE".to_string(),
+            ),
+        ];
+        for (link, reaches, not, gone) in table {
+            for (target, want) in [
+                (named(true), reaches),
+                (named(false), not),
+                (unnamed.clone(), gone),
+            ] {
+                assert_eq!(
+                    scoped_new_raw(link, &target),
+                    Some(want),
+                    "{link} {target:?}"
+                );
+            }
+        }
+        assert_eq!(scoped_new_raw("#A heading", &unnamed), None);
+    }
+
     use super::*;
     use tephra_graph::{EdgeTarget, ResolveError, ResolveResult};
 

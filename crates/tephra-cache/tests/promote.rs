@@ -4,7 +4,7 @@
 mod common;
 
 use tephra_cache::{
-    Cache, CacheError, NewFixLog, NewPendingFix, NewPromote, NewUnit, SourceStatus,
+    Cache, CacheError, LocalCloneRow, NewFixLog, NewPendingFix, NewPromote, NewUnit, SourceStatus,
 };
 
 fn add_unit(cache: &Cache, source_id: i64, rel_path: &str) -> i64 {
@@ -263,4 +263,77 @@ fn a_source_already_promoted_out_of_the_folder_becomes_a_child_of_the_new_one() 
     );
     // A sibling whose name only starts like the folder is not touched.
     assert_eq!(cache.promoted_roots_of("tephra").unwrap().len(), 1);
+}
+
+fn clone_row(source: &str, rel_path: &str) -> LocalCloneRow {
+    LocalCloneRow {
+        source: source.into(),
+        rel_path: rel_path.into(),
+        owner: "me".into(),
+        repo: "tool".into(),
+        is_worktree: false,
+    }
+}
+
+fn clone_places(cache: &Cache) -> Vec<(String, String)> {
+    cache
+        .local_clones()
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.source, c.rel_path))
+        .collect()
+}
+
+#[test]
+fn a_promote_takes_the_clones_at_and_below_the_folder_and_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    cache
+        .register_source("tephra", "/repo", SourceStatus::Active)
+        .unwrap();
+    let parent = cache.get_source("tephra").unwrap().unwrap();
+    for rel in [
+        "",
+        "crates",
+        "crates/tephrad",
+        "crates/tephrad/vendor/é x",
+        "crates/tephrad-old",
+        "docs",
+    ] {
+        cache.insert_local_clone(&clone_row("tephra", rel)).unwrap();
+    }
+    let before = clone_places(&cache);
+    let after: Vec<(String, String)> = [
+        ("tephra", ""),
+        ("tephra", "crates"),
+        ("tephra", "crates/tephrad-old"),
+        ("tephra", "docs"),
+        ("tephrad", ""),
+        ("tephrad", "vendor/é x"),
+    ]
+    .iter()
+    .map(|(s, r)| (s.to_string(), r.to_string()))
+    .collect();
+
+    let seen = cache
+        .simulate_promote(
+            parent.id,
+            "tephrad",
+            "/repo/crates/tephrad",
+            "crates/tephrad",
+            clone_places,
+        )
+        .unwrap();
+    assert_eq!(seen, after);
+    assert_eq!(clone_places(&cache), before);
+
+    let (log, rows) = (log(), [pending("README.md")]);
+    let taken = cache.begin_promote(&promote_request(&log, &rows, "tephra"));
+    assert!(matches!(taken, Err(CacheError::DuplicateSource(_))));
+    assert_eq!(clone_places(&cache), before);
+
+    cache
+        .begin_promote(&promote_request(&log, &rows, "tephrad"))
+        .unwrap();
+    assert_eq!(clone_places(&cache), after);
 }

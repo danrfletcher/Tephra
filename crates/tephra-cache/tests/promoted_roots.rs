@@ -5,8 +5,8 @@
 mod common;
 
 use tephra_cache::{
-    Cache, CacheError, FaultInjector, NewFixLog, NewPendingFix, NewPromote, NewUnit, NewUnpromote,
-    SourceStatus,
+    Cache, CacheError, FaultInjector, LocalCloneRow, NewFixLog, NewPendingFix, NewPromote, NewUnit,
+    NewUnpromote, SourceStatus,
 };
 
 fn add_unit(cache: &Cache, source_id: i64, rel_path: &str) -> i64 {
@@ -373,4 +373,67 @@ fn a_stale_row_is_not_moved_by_a_later_promote_of_the_new_parent() {
         ]
     );
     assert_eq!(cache.live_promoted_roots().unwrap().len(), 1);
+}
+
+fn clone_places(cache: &Cache) -> Vec<(String, String)> {
+    cache
+        .local_clones()
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.source, c.rel_path))
+        .collect()
+}
+
+fn places(of: &[(&str, &str)]) -> Vec<(String, String)> {
+    of.iter()
+        .map(|(s, r)| (s.to_string(), r.to_string()))
+        .collect()
+}
+
+#[test]
+fn an_unpromote_gives_the_clones_back_under_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    promoted(&cache);
+    for (source, rel_path) in [
+        ("tephrad", ""),
+        ("tephrad", "vendor/x y"),
+        ("tephra", "crates"),
+        ("tephra", "crates/tephrad-old"),
+    ] {
+        cache
+            .insert_local_clone(&LocalCloneRow {
+                source: source.into(),
+                rel_path: rel_path.into(),
+                owner: "me".into(),
+                repo: "tool".into(),
+                is_worktree: false,
+            })
+            .unwrap();
+    }
+    let before = clone_places(&cache);
+    let after = places(&[
+        ("tephra", "crates"),
+        ("tephra", "crates/tephrad"),
+        ("tephra", "crates/tephrad-old"),
+        ("tephra", "crates/tephrad/vendor/x y"),
+    ]);
+
+    let seen = cache
+        .simulate_unpromote("tephrad", "tephra", "crates/tephrad", clone_places)
+        .unwrap();
+    assert_eq!(seen, after);
+    assert_eq!(clone_places(&cache), before);
+
+    let (log, rows) = (log("unpromote"), [pending("README.md")]);
+    let mut wrong = unpromote(&log, &rows);
+    wrong.rel_path = "crates/other";
+    assert!(matches!(
+        cache.begin_unpromote(&wrong),
+        Err(CacheError::NotPromoted(_))
+    ));
+    assert_eq!(clone_places(&cache), before);
+
+    cache.begin_unpromote(&unpromote(&log, &rows)).unwrap();
+    assert_eq!(clone_places(&cache), after);
 }

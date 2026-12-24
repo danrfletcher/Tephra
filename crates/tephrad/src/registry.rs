@@ -4150,6 +4150,10 @@ impl crate::fixes::FixSink for SourceRegistry {
                 slot.0.push(file.path.clone());
             }
         }
+        // A moved clone row changes names with no file to name.
+        for source in announcement.clones_moved {
+            by_source.entry(source).or_default();
+        }
         let primary = announcement.notices.first().map(|n| n.source.clone());
         for notice in announcement.notices {
             by_source

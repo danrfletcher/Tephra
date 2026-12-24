@@ -552,3 +552,42 @@ fn rename_backlinks_include_the_github_form() {
     // The dir is kept so the cache file outlives the graph's reads.
     assert!(w.dir.path().exists());
 }
+
+#[test]
+fn a_path_that_is_not_indexed_yet_has_its_name_and_its_bare_check() {
+    let w = World::new();
+    w.local("dev", CLONE_FILES);
+    w.clone_at("dev", "Tephra", "tephra");
+    w.account(&["Tephra"], &[]);
+    w.one_repo("Tephra", &[]);
+    w.repo_folder("Tephra", &[]);
+    let graph = w.graph();
+    let old = "@dev:Tephra/docs/Guide.md";
+    let new = "@dev:Tephra/docs/Manual.md";
+
+    for (source, name) in [
+        (ACCOUNT, "danrfletcher/Tephra/docs/Manual.md"),
+        (ONE, "docs/Manual.md"),
+        (FOLDER, "Manual.md"),
+        ("dev", "Tephra/docs/Manual.md"),
+    ] {
+        assert_eq!(graph.name_in_source(source, new), Some(name.to_string()));
+        assert!(graph.bare_name_reaches(source, new, old), "{source}");
+    }
+    assert!(graph.is_github_source(ONE));
+    assert!(!graph.is_github_source("dev"));
+
+    // A shorter file of the same bare name wins; a longer one does not,
+    // and the unit that is moving does not count.
+    let deeper = "@dev:Tephra/a/b/c/README.md";
+    assert!(!graph.bare_name_reaches(ONE, deeper, old));
+    assert!(graph.bare_name_reaches(ONE, deeper, "@dev:Tephra/README.md"));
+    assert!(graph.bare_name_reaches(ONE, "@dev:Tephra/Guide.md", old));
+    // Outside the clone, or the folder of the source, there is no name.
+    let outside = "@dev:Tephra2/Manual.md";
+    assert_eq!(graph.name_in_source(ONE, outside), None);
+    assert!(!graph.bare_name_reaches(ONE, outside, old));
+    let above = "@dev:Tephra/Manual.md";
+    assert_eq!(graph.name_in_source(FOLDER, above), None);
+    assert_eq!(graph.name_in_source(ONE, "@nowhere:Manual.md"), None);
+}
