@@ -5,7 +5,10 @@
 //! A pass checks the stored clones first, then discovers new ones, then
 //! acts on what is stored ([`apply_skips`]). A repo that was skipped at the
 //! previous pass and is not now is released: each whole-account source that
-//! lists it takes a full list at its next poll. A pass runs every [`DEFAULT_CLONE_TICK`] once a remote hub is set, once during
+//! lists it takes a full list at its next poll, and until a poll of a source
+//! that holds it has finished, the repo is remembered, in memory only, as
+//! still being read again ([`CloneChecker::being_read_again`]). A pass runs
+//! every [`DEFAULT_CLONE_TICK`] once a remote hub is set, once during
 //! start-up, and on [`SourceRegistry::check_clones_now`]. Only a counting
 //! pass (the timer's) counts misses; a clone is dropped at its second miss
 //! in a row.
@@ -53,9 +56,21 @@ struct State {
     /// Each searched source's unit count and highest unit id at its last
     /// search, by source id.
     searched: HashMap<i64, (i64, i64)>,
-    /// The repos skipped at the last pass, as `(owner, repo)` in lower case.
-    /// Empty after a start, whose first poll is a full list anyway.
-    skipped: HashSet<(String, String)>,
+}
+
+/// A repo as `(owner, repo)` in lower case.
+pub(crate) type RepoKey = (String, String);
+
+/// What is known of repos released from their clones. Its lock is taken
+/// with the cache locked or not, and nothing else is locked under it.
+#[derive(Default)]
+struct Releases {
+    /// The repos skipped at the last pass. Empty after a start, whose first
+    /// poll is a full list anyway.
+    skipped: HashSet<RepoKey>,
+    /// By the id of each GitHub source: the released repos that no poll of
+    /// it has read since.
+    unread: HashMap<i64, HashSet<RepoKey>>,
 }
 
 /// What a look at a stored clone says.
@@ -125,6 +140,7 @@ pub(crate) struct CloneChecker {
     gate: Arc<WriterGate>,
     events_tx: tokio::sync::broadcast::Sender<DaemonEvent>,
     state: Mutex<State>,
+    releases: Mutex<Releases>,
     stop: AtomicBool,
     hook: Mutex<Option<CloneLookHook>>,
 }
@@ -162,6 +178,7 @@ impl CloneChecker {
             gate,
             events_tx,
             state: Mutex::new(State::default()),
+            releases: Mutex::new(Releases::default()),
             stop: AtomicBool::new(false),
             hook: Mutex::new(None),
         }
@@ -170,6 +187,49 @@ impl CloneChecker {
     /// A running pass stops before its next folder; later ones do nothing.
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn releases(&self) -> MutexGuard<'_, Releases> {
+        self.releases.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether GitHub's copy of `owner/repo`, released from its clone, has
+    /// not been read again by the GitHub source `source` yet. A repo whose
+    /// last clone went since the last pass counts too.
+    pub(crate) fn being_read_again(
+        &self,
+        cache: &Cache,
+        source: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Result<bool, CacheError> {
+        let Some(row) = cache.get_source(source)? else {
+            return Ok(false);
+        };
+        let key = (owner.to_ascii_lowercase(), repo.to_ascii_lowercase());
+        let releases = self.releases();
+        Ok(releases
+            .unread
+            .get(&row.id)
+            .is_some_and(|repos| repos.contains(&key))
+            || (releases.skipped.contains(&key) && !cache.is_skipped(owner, repo)?))
+    }
+
+    /// The released repos the source `id` has still to read. A poll takes
+    /// this before it asks GitHub anything.
+    pub(crate) fn unread(&self, id: i64) -> HashSet<RepoKey> {
+        self.releases().unread.get(&id).cloned().unwrap_or_default()
+    }
+
+    /// A poll of the source `id` that started with `repos` unread finished.
+    pub(crate) fn read_again(&self, id: i64, repos: &HashSet<RepoKey>) {
+        let mut releases = self.releases();
+        if let Some(unread) = releases.unread.get_mut(&id) {
+            unread.retain(|r| !repos.contains(r));
+            if unread.is_empty() {
+                releases.unread.remove(&id);
+            }
+        }
     }
 
     fn cache(&self) -> MutexGuard<'_, Cache> {
@@ -235,7 +295,7 @@ impl Pass<'_> {
 
         self.check_stored(state, &sources, &stored)?;
         self.discover(state, &sources)?;
-        passed.released = self.released(state)?;
+        passed.released = self.released()?;
         apply_skips(
             &self.checker.cache,
             &self.checker.gate,
@@ -249,8 +309,9 @@ impl Pass<'_> {
 
     /// Compares the skipped repos with those of the previous pass. A repo
     /// never pushed to has a row like a released one, so the rows alone
-    /// cannot tell.
-    fn released(&self, state: &mut State) -> Result<Vec<String>, CacheError> {
+    /// cannot tell. Each GitHub source that holds a released repo has it to
+    /// read again; the whole-account ones are returned.
+    fn released(&self) -> Result<Vec<String>, CacheError> {
         let cache = self.checker.cache();
         let mut skipped = HashSet::new();
         for clone in cache.local_clones()? {
@@ -258,26 +319,59 @@ impl Pass<'_> {
                 skipped.insert((clone.owner, clone.repo));
             }
         }
-        let gone: HashSet<&(String, String)> = state.skipped.difference(&skipped).collect();
+        let gone: HashSet<RepoKey> = self
+            .checker
+            .releases()
+            .skipped
+            .difference(&skipped)
+            .cloned()
+            .collect();
         let mut accounts = Vec::new();
+        let mut unread: Vec<(i64, HashSet<RepoKey>)> = Vec::new();
         if !gone.is_empty() {
             for (owner, repo) in &gone {
                 tracing::info!(%owner, %repo, "repo released: it has no local clone any more");
             }
+            let key = |owner: &str, repo: &str| -> RepoKey {
+                (owner.to_ascii_lowercase(), repo.to_ascii_lowercase())
+            };
             for source in cache.remote_sources()? {
-                if source.kind != GITHUB_KIND || source.target != WHOLE_ACCOUNT_TARGET {
+                if source.kind != GITHUB_KIND {
                     continue;
                 }
-                let listed = cache.remote_account_repos(&source.name)?.iter().any(|r| {
-                    gone.contains(&(r.owner.to_ascii_lowercase(), r.repo.to_ascii_lowercase()))
-                });
-                if listed {
+                let whole = source.target == WHOLE_ACCOUNT_TARGET;
+                let held: HashSet<RepoKey> = if whole {
+                    cache
+                        .remote_account_repos(&source.name)?
+                        .iter()
+                        .map(|r| key(&r.owner, &r.repo))
+                        .collect()
+                } else {
+                    source
+                        .target
+                        .split_once('/')
+                        .map(|(o, r)| key(o, r))
+                        .into_iter()
+                        .collect()
+                };
+                let held: HashSet<RepoKey> = held.intersection(&gone).cloned().collect();
+                if held.is_empty() {
+                    continue;
+                }
+                if let Some(row) = cache.get_source(&source.name)? {
+                    unread.push((row.id, held));
+                }
+                if whole {
                     accounts.push(source.name);
                 }
             }
         }
         // Stored only now, so a failed look is made again.
-        state.skipped = skipped;
+        let mut releases = self.checker.releases();
+        for (id, repos) in unread {
+            releases.unread.entry(id).or_default().extend(repos);
+        }
+        releases.skipped = skipped;
         Ok(accounts)
     }
 

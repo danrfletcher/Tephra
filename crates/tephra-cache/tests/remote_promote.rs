@@ -5,8 +5,9 @@
 mod common;
 
 use tephra_cache::{
-    Cache, CacheError, NewFixLog, NewPendingFix, NewRemoteItem, NewRemotePromote, NewRemoteSource,
-    RemotePromoteError, RemotePromoteStep, RemoteSourceOptions, SourceStatus,
+    Cache, CacheError, LocalCloneRow, NewFixLog, NewPendingFix, NewRemoteItem, NewRemotePromote,
+    NewRemoteSource, NewRemoteUnpromote, RemotePromoteError, RemotePromoteStep,
+    RemoteSourceOptions, RemoteUnpromoteError, SourceStatus,
 };
 
 fn log() -> NewFixLog {
@@ -650,4 +651,97 @@ fn a_folder_with_no_item_or_no_repo_is_refused() {
         0
     );
     assert!(cache.remote_source("notes").unwrap().is_none());
+}
+
+/// A registered local source with a clone of `acme/notes` in it.
+fn clone_notes(cache: &Cache) {
+    cache
+        .register_source("dev", "/nowhere/dev", SourceStatus::Active)
+        .unwrap();
+    cache
+        .insert_local_clone(&LocalCloneRow {
+            source: "dev".into(),
+            rel_path: "notes".into(),
+            owner: "acme".into(),
+            repo: "notes".into(),
+            is_worktree: false,
+        })
+        .unwrap();
+}
+
+const WRITTEN: &str = "SELECT (SELECT COUNT(*) FROM fix_log) * 1000000 \
+     + (SELECT COUNT(*) FROM pending_fixes) * 10000 \
+     + (SELECT COUNT(*) FROM remote_account_repos) * 100 \
+     + (SELECT COUNT(*) FROM remote_promoted_roots)";
+
+#[test]
+fn a_repo_with_a_local_clone_is_not_promoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    seeded(&cache);
+    clone_notes(&cache);
+    let (l, p) = (log(), [pending()]);
+    let args = promote_args(&l, &p, None);
+    let before = count(&cache, WRITTEN);
+
+    let real = cache.begin_remote_promote(&args).map(|_| ());
+    let simulated = cache.simulate_remote_promote(&args, |_| ());
+    for refused in [real, simulated] {
+        assert!(
+            matches!(&refused, Err(RemotePromoteError::SkippedLocalPrimary(r)) if r == "acme/notes"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(count(&cache, WRITTEN), before);
+    assert_eq!(cache.remote_account_repos("gh").unwrap().len(), 2);
+    assert!(cache.get_source("notes").unwrap().is_none());
+}
+
+#[test]
+fn a_promote_already_made_still_answers_already_once_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    seeded(&cache);
+    let l = log();
+    let args = promote_args(&l, &[], None);
+    cache.begin_remote_promote(&args).unwrap();
+    clone_notes(&cache);
+    assert!(cache.begin_remote_promote(&args).unwrap().already);
+}
+
+#[test]
+fn a_child_of_a_repo_with_a_local_clone_is_not_folded_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    seeded(&cache);
+    let l = log();
+    cache
+        .begin_remote_promote(&promote_args(&l, &[], None))
+        .unwrap();
+    clone_notes(&cache);
+    let (l, p) = (log(), [pending()]);
+    let args = NewRemoteUnpromote {
+        name: "notes",
+        parent: "gh",
+        prefix: "acme/notes",
+        listing: None,
+        created_at: 30,
+        log: &l,
+        pending: &p,
+        copies_left_behind: false,
+        fail_after: None,
+    };
+    let before = count(&cache, WRITTEN);
+
+    let real = cache.begin_remote_unpromote(&args).map(|_| ());
+    let simulated = cache.simulate_remote_unpromote(&args, |_| ());
+    for refused in [real, simulated] {
+        assert!(
+            matches!(&refused, Err(RemoteUnpromoteError::SkippedLocalPrimary(r)) if r == "acme/notes"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(count(&cache, WRITTEN), before);
+    assert!(cache.get_source("notes").unwrap().is_some());
+    assert_eq!(cache.remote_items("notes").unwrap().len(), 2);
 }

@@ -7,7 +7,7 @@ mod checker;
 mod origin;
 mod skip;
 
-pub(crate) use checker::CloneChecker;
+pub(crate) use checker::{CloneChecker, RepoKey};
 pub use checker::{CloneLookHook, DEFAULT_CLONE_TICK};
 pub use origin::{read_origin, GithubOrigin, OriginUnreadable};
 pub use skip::SkippedRepoWire;

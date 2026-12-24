@@ -88,7 +88,9 @@ use tephra_cache::{REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE, REASON
 use tephra_remote::github::{complete_tree, AccountRepo, RepoRef};
 use tephra_remote::{Conditional, RemoteError};
 
-use super::{apply_plan, build_plan, offline_reason, Committed, Plan, PollJob, Step, REASON_TOKEN};
+use super::{
+    apply_plan, build_plan, offline_reason, Committed, Plan, PollJob, Step, Unread, REASON_TOKEN,
+};
 use crate::clones::unread_row;
 use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::remote::github_account::per_repo_failure;
@@ -395,7 +397,12 @@ enum Done {
 
 impl PollJob {
     /// One poll of the whole-account source `source`.
-    pub(super) async fn poll_account(&self, source: &RemoteSourceRow, state: &PollState) -> Step {
+    pub(super) async fn poll_account(
+        &self,
+        source: &RemoteSourceRow,
+        state: &PollState,
+        unread: &Unread,
+    ) -> Step {
         let started = self.hub.clock.now();
         let scope = match self.db(|c, n| c.remote_source_options(n)).await {
             Ok(Some(o)) => Scope {
@@ -432,6 +439,8 @@ impl PollJob {
             Ok(Done::Applied { etag }) => {
                 if full {
                     self.account.full_finished(started);
+                    // Only a full list is sure to read a released repo.
+                    self.read_again(unread);
                 } else if run.denied {
                     self.account.want_full();
                 }

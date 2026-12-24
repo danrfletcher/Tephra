@@ -59,6 +59,26 @@ pub fn is_kept_deleted(item: &RemoteItemRow) -> bool {
     is_kept_reason(item.reason.as_deref())
 }
 
+impl Cache {
+    /// Whether `source` has an item under `folder` (no trailing slash) that
+    /// is not a kept edited copy ([`is_kept_reason`]).
+    pub fn has_unkept_items_under(&self, source: &str, folder: &str) -> Result<bool, CacheError> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM remote_items \
+             WHERE source = ?1 AND path >= ?2 AND path < ?3 \
+             AND (reason IS NULL OR reason NOT IN (?4, ?5)))",
+            params![
+                source,
+                format!("{folder}/"),
+                format!("{folder}0"),
+                REASON_DELETED_ON_REMOTE,
+                REASON_SKIPPED_KEPT
+            ],
+            |r| r.get(0),
+        )?)
+    }
+}
+
 /// The cursor text stored in `remote_cursors.cursor`: the commit the index
 /// is at and, when there is one, the ETag the remote gave for that commit.
 /// `<commit>` alone is what a cursor was before the ETag was kept.

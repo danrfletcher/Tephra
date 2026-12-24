@@ -623,7 +623,7 @@ pub fn is_ancestor(git: &Git, old: &str, new: &str) -> Result<bool, GitError> {
 /// every file the tip has and HEAD lacks or holds differently, from ONE
 /// `git diff` of the two commits. The untracked files are checked against it
 /// without a git call each (there can be thousands).
-fn tip_blobs(
+pub(crate) fn tip_blobs(
     git: &Git,
     head: &str,
     tip: &str,

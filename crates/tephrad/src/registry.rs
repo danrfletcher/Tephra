@@ -681,6 +681,9 @@ pub enum RegistryError {
     UnsentWork {
         name: String,
         work: tephra_cache::UnsentWork,
+        /// What git ignores in the source's clone, counted in
+        /// `work.needs_attention` and named in the message.
+        ignored: Vec<String>,
     },
     /// `source.promote`, `source.unpromote` or `source.rename` refused
     /// (E9, `source_indexing`): `source` is a local source whose
@@ -706,9 +709,13 @@ impl fmt::Display for RegistryError {
             RegistryError::Rename(e) => write!(f, "{e}"),
             RegistryError::Fix(m) => write!(f, "{m}"),
             RegistryError::Remote(e) => write!(f, "{e}"),
-            RegistryError::UnsentWork { name, work } => {
-                f.write_str(&crate::remote::remove::unsent_work_message(name, work))
-            }
+            RegistryError::UnsentWork {
+                name,
+                work,
+                ignored,
+            } => f.write_str(&crate::remote::remove::unsent_work_message(
+                name, work, ignored,
+            )),
             RegistryError::Indexing { source, action } => write!(
                 f,
                 "\"{source}\" is still being indexed, so it cannot {action} yet; try again when its indexing has finished"
@@ -2266,7 +2273,9 @@ impl SourceRegistry {
     /// when `name` is not promoted (a normal source, an unknown name, or
     /// one already unregistered): nothing was done and the caller
     /// unregisters it the plain way. A refusal of the unpromote (the
-    /// parent is offline) is an error and changes nothing.
+    /// parent is offline) is an error and changes nothing, except
+    /// `skipped_local_primary` (tephra-6): a suspended child cannot be
+    /// folded back, so it answers `Ok(false)` and is removed the plain way.
     pub fn unregister_promoted(
         &self,
         name: &str,
@@ -2280,6 +2289,12 @@ impl SourceRegistry {
             // Another call unpromoted it between the check and here.
             Err(RegistryError::NotFound(_))
             | Err(RegistryError::Unpromote(UnpromoteError::NotPromoted { .. })) => Ok(false),
+            // It is the last check of an unpromote: every other refusal
+            // has had its say.
+            Err(RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                reason: crate::remote::reasons::SKIPPED_LOCAL_PRIMARY,
+                ..
+            })) => Ok(false),
             Err(e) => Err(e),
         }
     }

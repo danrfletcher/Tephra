@@ -441,6 +441,34 @@ fn a_github_source_has_the_clone_count_the_source_list_shows_and_nothing_else() 
 }
 
 #[test]
+fn a_github_copy_kept_with_edits_when_its_repo_was_skipped_is_unsent_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    cache
+        .connection()
+        .execute_batch(
+            "INSERT INTO sources (name, path, status) VALUES ('g', 'remote:g', 'active');
+             INSERT INTO remote_sources (name, kind, target, created_at) VALUES ('g', 'github', 'o/r', 1);",
+        )
+        .unwrap();
+    // The reason while the repo is skipped, and the one after its release.
+    for (path, reason) in [
+        ("a.md", tephra_cache::REASON_SKIPPED_KEPT),
+        ("b.md", tephra_cache::REASON_RELISTED_KEPT),
+    ] {
+        cache
+            .connection()
+            .execute(
+                "INSERT INTO remote_items (source, path, kind, state, reason) \
+                 VALUES ('g', ?1, 'prose', 'needs_attention', ?2)",
+                [path, reason],
+            )
+            .unwrap();
+    }
+    assert_eq!(unsent(&cache, "g").needs_attention, 2);
+}
+
+#[test]
 fn a_name_that_is_no_remote_source_has_nothing_unsent() {
     let dir = tempfile::tempdir().unwrap();
     let cache = common::open_temp_cache(&dir);

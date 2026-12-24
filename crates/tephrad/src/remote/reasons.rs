@@ -61,8 +61,9 @@ pub const ALL: [&str; 16] = [
 // ---------------------------------------------------------------------------
 
 /// `block.ensure_id`, `unit.fetch` and `unit.pin` on a repo that has a local
-/// clone, and a `source.add_github` of one that a whole-account source
-/// covers: the clone is the copy to use.
+/// clone, a `source.add_github` of one that a whole-account source covers,
+/// and `source.promote` or `source.unpromote` of one: the clone is the copy
+/// to use.
 pub const SKIPPED_LOCAL_PRIMARY: &str = "skipped_local_primary";
 
 /// The message of a [`SKIPPED_LOCAL_PRIMARY`] refusal: it starts with the
@@ -89,7 +90,9 @@ pub const SHARED_DRIVES_ROOT: &str = "shared_drives_root";
 /// The text is `Shared with me`: the list of what others shared is not one
 /// folder.
 pub const SHARED_WITH_ME_ROOT: &str = "shared_with_me_root";
-/// The source the root is in is still reading its first index.
+/// The source the root is in is still reading its first index, or GitHub's
+/// copy of a repo just released from its local clone is still being read
+/// again.
 pub const PARENT_INDEXING: &str = "parent_indexing";
 /// The source the root is in is offline.
 pub const SOURCE_OFFLINE: &str = "source_offline";
@@ -110,7 +113,7 @@ pub const NOT_WHOLE_ACCOUNT: &str = "not_whole_account";
 /// `docs/ARCHITECTURE.md` lists them. `tests/remote_promote_refusals.rs`
 /// checks each against the refusal the real code path gives and that the
 /// paragraph names it.
-pub const PROMOTE_ALL: [&str; 16] = [
+pub const PROMOTE_ALL: [&str; 17] = [
     BARE_OWNER,
     MY_DRIVE_ROOT,
     SHARED_DRIVES_ROOT,
@@ -127,6 +130,7 @@ pub const PROMOTE_ALL: [&str; 16] = [
     INVALID_FOLDER,
     NOT_FOUND,
     READ_ONLY,
+    SKIPPED_LOCAL_PRIMARY,
 ];
 
 /// The repo or folder holds sources promoted out of it: they are folded
@@ -139,10 +143,11 @@ pub const HAS_PROMOTED_CHILDREN: &str = "has_promoted_children";
 /// `docs/ARCHITECTURE.md` lists them. `not_promoted` is the existing word for
 /// a source that has no parent (the parent was removed, or it was never
 /// promoted).
-pub const UNPROMOTE_ALL: [&str; 5] = [
+pub const UNPROMOTE_ALL: [&str; 6] = [
     "not_promoted",
     SOURCE_OFFLINE,
     PARENT_INDEXING,
     QUEUED_UPLOADS,
     HAS_PROMOTED_CHILDREN,
+    SKIPPED_LOCAL_PRIMARY,
 ];

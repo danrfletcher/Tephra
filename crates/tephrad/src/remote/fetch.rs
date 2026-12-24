@@ -755,13 +755,15 @@ impl SourceRegistry {
                 renamed,
                 stamp,
             }) => {
-                // The stamp goes in first: a copy with a `cached` row and no
-                // stamp is kept by eviction (unknown), never deleted.
+                // The stamp goes in first: a Drive copy with a `cached` row and
+                // no stamp is kept by eviction (unknown), never deleted. A
+                // GitHub copy's stamp is the blob fetched, so a removal can
+                // tell a copy the listing moved on from from an edited one.
                 if let Some(hash) = &stamp {
                     if let Err(e) =
                         self.fetch_db(|c| c.record_remote_copy_stamp(&row.source, &row.path, hash))
                     {
-                        tracing::warn!(source = %row.source, error = %e.message, "could not note what a Drive copy was when it was written; it will not be dropped from the cache");
+                        tracing::warn!(source = %row.source, error = %e.message, "could not note what a copy was when it was written");
                     }
                 }
                 // The revision the bytes are noted at is the one the row had
@@ -896,8 +898,9 @@ impl SourceRegistry {
         match &origin {
             Origin::Github { sha, .. } => {
                 if let Some(found) = layout.existing(false)? {
+                    let fetched = Some(sha.clone());
                     return self
-                        .adopt_or_keep(row, found, None, |path| file_has_blob_sha(path, sha));
+                        .adopt_or_keep(row, found, fetched, |path| file_has_blob_sha(path, sha));
                 }
             }
             // A symlink or a directory in the way is refused before any
@@ -1013,7 +1016,7 @@ impl SourceRegistry {
                     .map_err(|e| io_failure(&e, "checking the file"))?
                     .1,
             ),
-            Origin::Github { .. } => None,
+            Origin::Github { sha, .. } => Some(sha.clone()),
         };
 
         if let Origin::Github { sha, .. } = origin {

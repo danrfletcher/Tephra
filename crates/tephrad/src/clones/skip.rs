@@ -208,9 +208,6 @@ pub(super) fn apply_skips(
             if stopped() {
                 break;
             }
-            if row.head_sha.is_none() && row.pushed_at.is_none() {
-                continue;
-            }
             let cleared = {
                 let cache = lock();
                 retry_cache_on_busy(gate, || {

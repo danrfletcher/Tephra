@@ -3,7 +3,8 @@
 //!
 //! It is read from the same rows `source.list` shows, by the same helpers:
 //! the clone's `not_pushed` count ([`Cache::remote_clone_state`], the line
-//! `N changes not pushed`) for a GitHub source, and the Drive holds
+//! `N changes not pushed`) and the edited copies kept when a file was
+//! deleted on GitHub or its repo was skipped for a GitHub source, and the Drive holds
 //! ([`Cache::drive_holds`], the lines `N pending upload` and `needs
 //! attention`) for a Drive one. Nothing is recomputed and nothing is read
 //! from the disk or the network.
@@ -11,7 +12,9 @@
 use rusqlite::params;
 
 use crate::remote_fetch::ITEM_STATE_PENDING_UPLOAD;
-use crate::remote_sync::ITEM_STATE_NEEDS_ATTENTION;
+use crate::remote_sync::{
+    ITEM_STATE_NEEDS_ATTENTION, REASON_DELETED_ON_REMOTE, REASON_RELISTED_KEPT, REASON_SKIPPED_KEPT,
+};
 use crate::{Cache, CacheError};
 
 /// What a remote source holds that the remote does not have, by kind.
@@ -28,8 +31,11 @@ pub struct UnsentWork {
     pub pending_upload: u64,
     /// A Drive source's held files (`needs_attention`): each holds a local
     /// version Drive does not have (a conflict, a refused upload, a file
-    /// Drive deleted that kept its edits). 0 for a GitHub source (its
-    /// held files are in `not_pushed`).
+    /// Drive deleted that kept its edits). For a GitHub source, the edited
+    /// copies kept when the file was deleted on GitHub or the repo was
+    /// skipped, marked so since or listed again after its release. (A removal
+    /// adds what only the disk shows: the other edited cached copies, and in
+    /// a source with no git clone the unlisted files and hand-made clones.)
     pub needs_attention: u64,
 }
 
@@ -70,10 +76,20 @@ impl Cache {
             });
         }
         let clone = self.remote_clone_state(source)?;
+        let kept: i64 = self.connection().query_row(
+            "SELECT COUNT(*) FROM remote_items WHERE source = ?1 AND reason IN (?2, ?3, ?4)",
+            params![
+                source,
+                REASON_SKIPPED_KEPT,
+                REASON_RELISTED_KEPT,
+                REASON_DELETED_ON_REMOTE
+            ],
+            |r| r.get(0),
+        )?;
         Ok(UnsentWork {
             not_pushed: clone.map_or(0, |c| c.not_pushed),
             pending_upload: 0,
-            needs_attention: 0,
+            needs_attention: kept.max(0) as u64,
         })
     }
 }

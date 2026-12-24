@@ -49,7 +49,8 @@ use crate::registry::{
 use crate::remote::reasons::{
     ALREADY_PROMOTED, AMBIGUOUS_FOLDER, BARE_OWNER, COVERS_PROMOTED, INVALID_FOLDER, INVALID_NAME,
     MY_DRIVE_ROOT, NAME_TAKEN, NOT_A_FOLDER, NOT_FOUND, NOT_WHOLE_ACCOUNT, PARENT_INDEXING,
-    QUEUED_UPLOADS, READ_ONLY, SHARED_DRIVES_ROOT, SHARED_WITH_ME_ROOT, SOURCE_OFFLINE,
+    QUEUED_UPLOADS, READ_ONLY, SHARED_DRIVES_ROOT, SHARED_WITH_ME_ROOT, SKIPPED_LOCAL_PRIMARY,
+    SOURCE_OFFLINE,
 };
 use crate::remote::safe_path;
 use crate::remote::subfolder;
@@ -172,6 +173,17 @@ impl SourceRegistry {
             |_: &tephra_cache::RemotePromoted| self.finish_remote_promote(&hub, &spec, kind);
         let done = match engine.promote_remote(&spec, &after) {
             Ok(done) => done,
+            // The clone was stored after `check_repo_text` looked: say
+            // where it is, as that check does.
+            Err(RemotePromoteFailure::Refused(e @ RemotePromoteError::SkippedLocalPrimary(_))) => {
+                let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                return Err(
+                    match crate::clones::refusal(&cache, &checked.parent, &spec.prefix)? {
+                        Some(message) => refused(SKIPPED_LOCAL_PRIMARY, message),
+                        None => refusal(e),
+                    },
+                );
+            }
             Err(RemotePromoteFailure::Refused(e)) => return Err(refusal(e)),
             Err(RemotePromoteFailure::Fix(e)) => {
                 // A kill stand-in is left exactly as a kill leaves it. Any
@@ -412,6 +424,27 @@ impl SourceRegistry {
                 ),
             ));
         };
+        // A repo with a local clone is not promoted (tephra-6). It has no
+        // items, so this comes before the folder checks.
+        if let Some(message) = crate::clones::refusal(&cache, parent, &whole)? {
+            return Err(refused(SKIPPED_LOCAL_PRIMARY, message));
+        }
+        // Nor, for the same reason, is one released from its clone that has
+        // not been read again.
+        if let Some((owner, repo)) = repo_name.split_once('/') {
+            if self
+                .clones
+                .being_read_again(&cache, &parent.name, owner, repo)?
+            {
+                return Err(refused(
+                    PARENT_INDEXING,
+                    format!(
+                        "GitHub's copy of {} is still being read again: promote when it is done",
+                        printable(&repo_name)
+                    ),
+                ));
+            }
+        }
         if parts.len() == 2 {
             return Ok((repo_name.clone(), repo_name));
         }
@@ -666,6 +699,13 @@ fn refusal(e: RemotePromoteError) -> RegistryError {
         RemotePromoteError::NoSuchFolder(p) => refused(
             NOT_FOUND,
             format!("the account has no folder \"{}\"", printable(&p)),
+        ),
+        RemotePromoteError::SkippedLocalPrimary(r) => refused(
+            SKIPPED_LOCAL_PRIMARY,
+            format!(
+                "{SKIPPED_LOCAL_PRIMARY}: {} has a local clone",
+                printable(&r)
+            ),
         ),
         RemotePromoteError::Cache(e) => RegistryError::Cache(e),
     }

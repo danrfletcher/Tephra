@@ -50,7 +50,7 @@ use tephra_cache::{PollState, REASON_LFS_POINTER};
 use tephra_remote::github::{full_tree, GitBlobHasher, RefHead, RepoRef};
 use tephra_remote::{Conditional, RemoteError, UnreachableCause};
 
-use crate::clones::is_suspended;
+use crate::clones::{is_suspended, RepoKey};
 use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
 use crate::remote::clone_sync::{self, CloneCtx, Pass};
@@ -321,6 +321,13 @@ impl Plan {
     }
 }
 
+/// The released repos a poll set out to read, and the source's id.
+#[derive(Default)]
+struct Unread {
+    id: i64,
+    repos: HashSet<RepoKey>,
+}
+
 /// A file the remote no longer has.
 struct Removal {
     path: String,
@@ -461,6 +468,31 @@ impl PollJob {
         });
     }
 
+    /// The released repos this source has still to read
+    /// ([`CloneChecker::unread`](crate::clones::CloneChecker)).
+    async fn unread_releases(&self) -> Unread {
+        let Some(registry) = self.hub.registry.get().and_then(|r| r.upgrade()) else {
+            return Unread::default();
+        };
+        let Ok(Some(id)) = self.db(|c, n| Ok(c.get_source(n)?.map(|s| s.id))).await else {
+            return Unread::default();
+        };
+        Unread {
+            id,
+            repos: registry.clones.unread(id),
+        }
+    }
+
+    /// The poll that took `unread` got through.
+    fn read_again(&self, unread: &Unread) {
+        if unread.repos.is_empty() {
+            return;
+        }
+        if let Some(registry) = self.hub.registry.get().and_then(|r| r.upgrade()) {
+            registry.clones.read_again(unread.id, &unread.repos);
+        }
+    }
+
     async fn poll(&self) -> Step {
         // A removal of the source is under way: no request, no write. The
         // poller looks again soon (the removal may be refused).
@@ -480,6 +512,9 @@ impl PollJob {
                 return Step::Next(None);
             }
         };
+        // Taken before anything is asked: a poll that gets through has read
+        // these released repos again.
+        let unread = self.unread_releases().await;
         // A source whose repo has a local clone is suspended (tephra-6): no
         // request, no write, no watch on a clone of its own. The loop stays,
         // so the source fills again when the last clone goes.
@@ -526,7 +561,7 @@ impl PollJob {
         if source.kind == crate::remote_github::GITHUB_KIND
             && source.target == crate::remote_github::WHOLE_ACCOUNT_TARGET
         {
-            return self.poll_account(&source, &state).await;
+            return self.poll_account(&source, &state, &unread).await;
         }
         let Ok(repo) = RepoRef::parse(&source.target) else {
             return Step::Next(None);
@@ -542,15 +577,17 @@ impl PollJob {
         match answer {
             Ok(Conditional::NotModified) => {
                 let step = self.settle(&source, &state, None).await;
+                self.read_again(&unread);
                 self.retry_fixes(None).await;
                 step
             }
             Ok(Conditional::Modified(head)) if state.commit.as_deref() == Some(&head.sha) => {
                 let step = self.settle(&source, &state, Some(head)).await;
+                self.read_again(&unread);
                 self.retry_fixes(None).await;
                 step
             }
-            Ok(Conditional::Modified(head)) => self.apply(&source, &repo, head).await,
+            Ok(Conditional::Modified(head)) => self.apply(&source, &repo, head, &unread).await,
             Err(e) => self.fail(&source, &repo, &branch, e, Phase::Head).await,
         }
     }
@@ -599,7 +636,13 @@ impl PollJob {
     }
 
     /// The ref moved: read the tree, apply the difference.
-    async fn apply(&self, source: &RemoteSourceRow, repo: &RepoRef, head: RefHead) -> Step {
+    async fn apply(
+        &self,
+        source: &RemoteSourceRow,
+        repo: &RepoRef,
+        head: RefHead,
+        unread: &Unread,
+    ) -> Step {
         let branch = source.branch.clone().unwrap_or_default();
         let tree = match full_tree(&*self.hub.adapter, repo, &head.sha).await {
             Ok(tree) => tree,
@@ -717,6 +760,7 @@ impl PollJob {
             .run()
             .await;
         }
+        self.read_again(unread);
         Step::Next(None)
     }
 
@@ -1000,8 +1044,9 @@ impl Cleared {
 
 /// Clears `owner/repo` of the whole-account source `name` if it is skipped:
 /// its items and units go and its row stays with no head commit and no push
-/// time, in ONE transaction. `None` when there was nothing to do. The caller
-/// holds the writer gate.
+/// time, in ONE transaction. `None` when there was nothing to do: the row
+/// has neither, and no item of the repo is left but kept edited copies. The
+/// caller holds the writer gate.
 pub(crate) fn clear_account_repo(
     cache: &Cache,
     name: &str,
@@ -1019,10 +1064,16 @@ pub(crate) fn clear_account_repo(
         .remote_account_repos(name)?
         .into_iter()
         .find(|r| r.owner == owner && r.repo == repo)
-        .filter(|r| r.head_sha.is_some() || r.pushed_at.is_some())
     else {
         return Ok(None);
     };
+    // A repo just folded back has a row with neither, and its items still.
+    if row.head_sha.is_none()
+        && row.pushed_at.is_none()
+        && !cache.has_unkept_items_under(name, &format!("{owner}/{repo}"))?
+    {
+        return Ok(None);
+    }
     let plan = build_plan(cache, name, &format!("{owner}/{repo}/"), &[], clone_root)?;
     let tx = cache.connection().unchecked_transaction()?;
     apply_plan(cache, name, source.id, &[], &plan, &[], REASON_SKIPPED_KEPT)?;
