@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tephra_cache::{Cache, CacheError, SourceRow, SourceStatus};
 
 use crate::catch_up::{self, BootHooks};
-use crate::ignore::IgnoreRules;
+use crate::ignore::{is_google_drive_folder, IgnoreRules};
 use crate::local_scan::{JobOutcome, ScanJob, ScanPool};
 use crate::purge::{self, PurgeBatchHook, PurgeLimits, PurgeOutcome, PurgeQueue};
 use crate::rename_detect::{self, RenameFixer, RenamePool, SourceRenames};
@@ -136,6 +136,10 @@ pub enum RegisterError {
         with: String,
         reason: ConflictReason,
     },
+    /// The root is Google Drive's own folder, or inside it (G17).
+    GoogleDriveFolder {
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for RegisterError {
@@ -163,6 +167,7 @@ impl fmt::Display for RegisterError {
             RegisterError::Conflict { with, reason } => {
                 write!(f, "conflicts with existing source \"{with}\": {reason}")
             }
+            RegisterError::GoogleDriveFolder { path } => f.write_str(&google_drive_refusal(path)),
         }
     }
 }
@@ -184,11 +189,22 @@ impl RegisterError {
                 ..
             } => "is_a_source_root",
             RegisterError::Conflict { .. } => "nested_source",
+            RegisterError::GoogleDriveFolder { .. } => "google_drive_folder",
         }
     }
 }
 
 impl std::error::Error for RegisterError {}
+
+/// The sentence of the `google_drive_folder` refusal, the same from
+/// `source.register` and `source.promote`.
+fn google_drive_refusal(path: &Path) -> String {
+    format!(
+        "{} is in Google Drive's own folder, and Tephra reads Drive through its own connection: \
+         use `tephractl source add drive <name> <folder>`",
+        path.display()
+    )
+}
 
 /// Validates a candidate `(name, root)` registration against the
 /// already-registered `existing` sources and a pre-computed `probe`
@@ -206,7 +222,8 @@ impl std::error::Error for RegisterError {}
 /// nonexistent `Source` fixtures in the unit tests below.
 ///
 /// Checked in this order: path validity first (an invalid path is
-/// rejected regardless of what else is registered), then name
+/// rejected regardless of what else is registered), then Google Drive's
+/// own folder ([`is_google_drive_folder`]), then name
 /// duplication (compared without regard to case, like promote and
 /// rename: `BIG` clashes with an active `big`), then the three
 /// path-conflict shapes (exact duplicate,
@@ -223,6 +240,11 @@ pub fn validate_register<'a>(
         return Err(RegisterError::InvalidPath {
             path: root.to_path_buf(),
             reason: probe,
+        });
+    }
+    if is_google_drive_folder(root) {
+        return Err(RegisterError::GoogleDriveFolder {
+            path: root.to_path_buf(),
         });
     }
 
@@ -274,6 +296,8 @@ pub enum PromoteError {
     /// A source already has this name, compared without regard to case
     /// (FR14).
     NameTaken { name: String, with: String },
+    /// The folder is Google Drive's own folder, or inside it (G17).
+    GoogleDriveFolder { path: PathBuf },
 }
 
 impl PromoteError {
@@ -287,6 +311,7 @@ impl PromoteError {
             PromoteError::SourceOffline { .. } => "source_offline",
             PromoteError::InvalidName { .. } => "invalid_name",
             PromoteError::NameTaken { .. } => "name_taken",
+            PromoteError::GoogleDriveFolder { .. } => "google_drive_folder",
         }
     }
 }
@@ -317,6 +342,7 @@ impl fmt::Display for PromoteError {
             PromoteError::NameTaken { name, with } => {
                 write!(f, "the name \"{name}\" is taken by the source \"{with}\"")
             }
+            PromoteError::GoogleDriveFolder { path } => f.write_str(&google_drive_refusal(path)),
         }
     }
 }
@@ -516,7 +542,8 @@ pub fn deepest_owner<'a>(existing: &'a [Source], path: &Path) -> Option<&'a Sour
 /// name of the source the folder is in, the one that gives it up.
 ///
 /// Checked in this order: the folder itself (a file or a path that is
-/// not there: `not_a_folder`; one the OS will not list), whether it is a
+/// not there: `not_a_folder`; one the OS will not list), whether it is
+/// Google Drive's own folder (`google_drive_folder`), whether it is a
 /// registered root (`is_a_source_root`), whether it is inside a source
 /// at all (`not_inside_a_source`), then the name (`invalid_name`, then
 /// `name_taken`, case-insensitively). A folder that already holds a
@@ -540,6 +567,11 @@ pub fn validate_promote(
                 reason: probe,
             })
         }
+    }
+    if is_google_drive_folder(root) {
+        return Err(PromoteError::GoogleDriveFolder {
+            path: root.to_path_buf(),
+        });
     }
     if let Some(src) = existing.iter().find(|s| s.root == root) {
         return Err(PromoteError::IsASourceRoot {
@@ -4372,6 +4404,29 @@ mod tests {
                 .expect_err(&format!("{name:?} at {root:?} must be refused"));
             assert_eq!(err.reason(), *reason, "{name:?} at {root:?}: {err}");
         }
+
+        // G17: Google Drive's own folder, checked after the path and
+        // before the registered roots and the name.
+        let drive = "/home/dan/Vault/Library/CloudStorage/GoogleDrive-x";
+        let mut with_drive = promote_fixtures();
+        with_drive.push(source("drive", drive));
+        let sentence = validate_register(&[], "x", Path::new(drive), PathProbe::Ok)
+            .expect_err("register refuses it too")
+            .to_string();
+        for (name, existing) in [
+            ("x", &existing),
+            ("vault", &existing),
+            ("has space", &existing),
+            ("x", &with_drive),
+        ] {
+            let err = validate_promote(existing, name, Path::new(drive), PathProbe::Ok)
+                .expect_err("must be refused");
+            assert_eq!(err.reason(), "google_drive_folder", "{name:?}: {err}");
+            assert_eq!(err.to_string(), sentence);
+        }
+        let gone = validate_promote(&existing, "x", Path::new(drive), PathProbe::Missing)
+            .expect_err("must be refused");
+        assert_eq!(gone.reason(), "not_a_folder");
     }
 
     // ---- rename (G13, G14) ---------------------------------------------
@@ -4531,6 +4586,26 @@ mod tests {
         assert_eq!(
             reason("x", "/home/dan/f.txt", PathProbe::NotADirectory),
             "not_a_folder"
+        );
+        let drive = "/home/dan/Library/CloudStorage/GoogleDrive-x";
+        assert_eq!(reason("x", drive, PathProbe::Ok), "google_drive_folder");
+        // G17: after the path check, before the name and nesting checks.
+        assert_eq!(reason("x", drive, PathProbe::Missing), "not_a_folder");
+        assert_eq!(reason("vault", drive, PathProbe::Ok), "google_drive_folder");
+        for root in [
+            "/home/dan/Vault/Library/CloudStorage/GoogleDrive-x",
+            "/home/dan/Library/CloudStorage/GoogleDrive-x/My Drive/Notes",
+        ] {
+            assert_eq!(reason("x", root, PathProbe::Ok), "google_drive_folder");
+        }
+        let registered = vec![source("drive", drive)];
+        let err = validate_register(&registered, "x", Path::new(drive), PathProbe::Ok)
+            .expect_err("must be refused");
+        assert_eq!(err.reason(), "google_drive_folder");
+        assert!(
+            err.to_string()
+                .contains("tephractl source add drive <name> <folder>"),
+            "{err}"
         );
     }
 

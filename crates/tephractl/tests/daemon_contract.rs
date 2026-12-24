@@ -291,3 +291,102 @@ mod remove_contract {
         server.join().unwrap();
     }
 }
+
+// ---- `source add` of Google Drive's own folder against a real tephrad (GP8) -------------
+
+mod google_drive_folder_contract {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tephra_cache::Cache;
+    use tephra_graph::UnitGraph;
+    use tephractl::cli::Command;
+    use tephractl::commands;
+    use tephractl::transport::RpcClient;
+    use tephrad::refactor::{RefactorEngine, WatcherPauseControl};
+    use tephrad::registry::SourceRegistry;
+    use tephrad::rpc::backend::{
+        GraphBackend, GraphRefresh, RefactorBackend, SharedGraph, SourceBackend,
+    };
+    use tephrad::rpc::server::{build_router, AppState};
+
+    #[test]
+    fn source_add_of_a_drive_folder_exits_one_names_add_drive_and_registers_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let cache_path = data.path().join("cache.db");
+        let token_path = data.path().join("token");
+        let token = "e".repeat(64);
+        std::fs::write(&token_path, &token).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let drive = folder.path().join("Library/CloudStorage/GoogleDrive-x");
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::write(drive.join("a.md"), "# a\n").unwrap();
+
+        let registry = Arc::new(SourceRegistry::new(Cache::open(&cache_path).unwrap()).unwrap());
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = {
+            let registry = registry.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(async move {
+                    let graph_cache = Cache::open(&cache_path).unwrap();
+                    let shared = Arc::new(SharedGraph::new(
+                        UnitGraph::build_from_cache(&graph_cache).unwrap(),
+                    ));
+                    let refresh = GraphRefresh::new(shared.clone(), cache_path);
+                    let engine = RefactorEngine::new(
+                        shared.clone() as Arc<dyn GraphBackend>,
+                        registry.clone() as Arc<dyn SourceBackend>,
+                        registry.clone() as Arc<dyn WatcherPauseControl>,
+                    );
+                    let state = Arc::new(AppState::new(
+                        token_path,
+                        shared as Arc<dyn GraphBackend>,
+                        registry as Arc<dyn SourceBackend>,
+                        Arc::new(engine) as Arc<dyn RefactorBackend>,
+                        Some(refresh),
+                    ));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                    let task = tokio::spawn(async move {
+                        let _ = axum::serve(listener, build_router(state)).await;
+                    });
+                    let _ = stop_rx.await;
+                    task.abort();
+                });
+                rt.shutdown_background();
+            })
+        };
+        let addr = addr_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let client = RpcClient::new(addr.to_string(), token);
+        let run =
+            |command: Command| commands::execute(&command, false, &client, &mut std::io::empty());
+
+        let added = run(Command::SourceAdd {
+            name: "mydrive".to_string(),
+            path: drive.display().to_string(),
+            no_wait: false,
+        });
+        assert_eq!(added.exit_code, 1, "{}", added.stderr);
+        assert_eq!(added.stdout, "");
+        assert!(
+            added.stderr.contains("Google Drive's own folder"),
+            "{}",
+            added.stderr
+        );
+        assert!(
+            added.stderr.contains("tephractl source add drive"),
+            "{}",
+            added.stderr
+        );
+
+        let listed = run(Command::SourceList);
+        assert_eq!(listed.exit_code, 0, "{}", listed.stderr);
+        assert!(!listed.stdout.contains("mydrive"), "{}", listed.stdout);
+        assert!(registry.list().unwrap().is_empty());
+
+        let _ = stop_tx.send(());
+        server.join().unwrap();
+    }
+}

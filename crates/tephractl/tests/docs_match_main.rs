@@ -242,6 +242,7 @@ fn rename_is_named_and_its_refusal_reasons_are_listed() {
         "nested_source",
         "unknown_source",
         "not_promoted",
+        "google_drive_folder",
     ] {
         assert!(
             architecture.contains(&format!("`{reason}`")),
