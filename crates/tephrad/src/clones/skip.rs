@@ -175,7 +175,10 @@ pub(crate) fn unread_row(owner: &str, repo: &str, listed: &AccountRepo) -> Accou
 /// that changed. No request is made. A whole-account source's status is not
 /// touched; a suspended source becomes `active`. With nothing to do it writes
 /// nothing. The names of the whole-account sources that changed are added to
-/// `changed_sources`, those of the sources suspended to `suspended`.
+/// `changed_sources`, those of the sources suspended to `suspended`; `failed`
+/// is set if a source or repo could not be written and is left for the next
+/// pass.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_skips(
     cache: &Mutex<Cache>,
     gate: &WriterGate,
@@ -184,6 +187,7 @@ pub(super) fn apply_skips(
     stopped: &dyn Fn() -> bool,
     changed_sources: &mut Vec<String>,
     suspended: &mut Vec<String>,
+    failed: &mut bool,
 ) -> Result<(), CacheError> {
     let lock = || cache.lock().unwrap_or_else(|p| p.into_inner());
     let sources = lock().remote_sources()?;
@@ -195,7 +199,7 @@ pub(super) fn apply_skips(
             if stopped() {
                 break;
             }
-            if suspend(cache, gate, data_dir, &source) {
+            if suspend(cache, gate, data_dir, &source, failed) {
                 announce(events_tx, &source.name);
                 suspended.push(source.name);
             }
@@ -222,6 +226,7 @@ pub(super) fn apply_skips(
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    *failed = true;
                     tracing::warn!(source = %source.name, repo = %format!("{}/{}", row.owner, row.repo), error = %e, "a skipped repo could not be cleared; the next clone check tries again");
                 }
             }
@@ -248,6 +253,7 @@ fn suspend(
     gate: &WriterGate,
     data_dir: &Path,
     source: &RemoteSourceRow,
+    failed: &mut bool,
 ) -> bool {
     // Where the source's cached copies are (`remote::subfolder`).
     let dir = data_dir.join("remote").join(&source.name);
@@ -272,6 +278,7 @@ fn suspend(
         }
         Ok(None) => false,
         Err(e) => {
+            *failed = true;
             tracing::warn!(source = %source.name, error = %e, "a source could not be suspended; the next clone check tries again");
             false
         }

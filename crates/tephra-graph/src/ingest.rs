@@ -12,6 +12,7 @@ use std::fmt;
 use tephra_cache::{Cache, CacheError, SourceStatus};
 
 use crate::model::{federated_id, is_tephra_block_id, parse_federated_id, LinkFact, NodeFacts};
+use crate::names::GithubNames;
 use crate::resolver::{
     basename_of, edge_block_anchor, edge_target_scope_key, normalize_key, resolve_edge_target,
     strip_markdown_extension,
@@ -230,65 +231,45 @@ impl UnitGraph {
             .or_default()
             .insert(id.clone());
 
-        let stem = normalize_key(strip_markdown_extension(rel_path));
-        let basename = basename_of(&stem).to_string();
-
-        // Re-upserting the same path (an edit) must not duplicate
-        // this id's own entry in either index (R9): a bare re-insert
-        // of an already-indexed id would otherwise leave `[id, id]`
-        // behind, making every future lookup under this exact
-        // stem/basename see a spurious two-way tie with itself.
-        let stem_bucket = self
-            .stem_index
-            .entry(source.to_string())
-            .or_default()
-            .entry(stem)
-            .or_default();
-        if !stem_bucket.contains(&id) {
-            stem_bucket.push(id.clone());
-        }
-        let basename_bucket = self
-            .basename_index
-            .entry(source.to_string())
-            .or_default()
-            .entry(basename)
-            .or_default();
-        if !basename_bucket.contains(&id) {
-            basename_bucket.push(id.clone());
-        }
-        // E9: a Drive duplicate is also found under the name it duplicates.
-        if let Some(plain) = self.duplicate_alias(source, rel_path) {
-            let plain_base = basename_of(&plain).to_string();
-            for (index, key) in [
-                (&mut self.stem_index, plain),
-                (&mut self.basename_index, plain_base),
-            ] {
-                let bucket = index
-                    .entry(source.to_string())
-                    .or_default()
-                    .entry(key)
-                    .or_default();
-                if !bucket.contains(&id) {
-                    bucket.push(id.clone());
-                }
-            }
-        }
-
         // A re-upsert replaces the node: drop what the old copy put in
         // the block index before the new copy's blocks go in.
-        self.unindex_blocks(source, &id);
-        for block in &facts.blocks {
-            if !is_tephra_block_id(&block.id) {
-                continue;
+        self.unindex_blocks(&id);
+
+        for (scope, name) in self.names_of(source, rel_path) {
+            self.register_source(&scope);
+            // Re-upserting the same path (an edit) must not duplicate
+            // this id's own entry in either index (R9): a bare re-insert
+            // of an already-indexed id would otherwise leave `[id, id]`
+            // behind, making every future lookup under this exact
+            // stem/basename see a spurious two-way tie with itself.
+            for (stem, basename) in self.index_keys(&scope, &name) {
+                for (index, key) in [
+                    (&mut self.stem_index, stem),
+                    (&mut self.basename_index, basename),
+                ] {
+                    let bucket = index
+                        .entry(scope.clone())
+                        .or_default()
+                        .entry(key)
+                        .or_default();
+                    if !bucket.contains(&id) {
+                        bucket.push(id.clone());
+                    }
+                }
             }
-            let units = self
-                .block_index
-                .entry(source.to_string())
-                .or_default()
-                .entry(block.id.clone())
-                .or_default();
-            if !units.contains(&id) {
-                units.push(id.clone());
+            for block in &facts.blocks {
+                if !is_tephra_block_id(&block.id) {
+                    continue;
+                }
+                let units = self
+                    .block_index
+                    .entry(scope.clone())
+                    .or_default()
+                    .entry(block.id.clone())
+                    .or_default();
+                if !units.contains(&id) {
+                    units.push(id.clone());
+                }
             }
         }
 
@@ -318,21 +299,47 @@ impl UnitGraph {
         );
     }
 
-    /// Removes unit `id`'s entries from [`UnitGraph::block_index`],
-    /// going by the blocks its current node holds. A no-op for an id
-    /// with no node.
-    fn unindex_blocks(&mut self, source: &str, id: &str) {
+    /// [`GithubNames::of`] for the unit at `rel_path` of `source`, owned,
+    /// so the indices can be written while it is walked.
+    fn names_of(&self, source: &str, rel_path: &str) -> Vec<(String, String)> {
+        self.names
+            .of(source, rel_path)
+            .into_iter()
+            .map(|(scope, name)| (scope.to_string(), name.into_owned()))
+            .collect()
+    }
+
+    /// The `(stem, basename)` keys a unit named `name` in `scope` is
+    /// indexed under: its own and, for a Drive duplicate, those of the
+    /// name it duplicates (E9).
+    fn index_keys(&self, scope: &str, name: &str) -> Vec<(String, String)> {
+        let stem = normalize_key(strip_markdown_extension(name));
+        std::iter::once(stem)
+            .chain(self.duplicate_alias(scope, name))
+            .map(|stem| {
+                let basename = basename_of(&stem).to_string();
+                (stem, basename)
+            })
+            .collect()
+    }
+
+    /// Removes unit `id`'s entries from [`UnitGraph::block_index`], under
+    /// each of its names, going by the blocks its current node holds. A
+    /// no-op for an id with no node.
+    fn unindex_blocks(&mut self, id: &str) {
         let Some(node) = self.nodes.get(id) else {
             return;
         };
-        let Some(by_id) = self.block_index.get_mut(source) else {
-            return;
-        };
-        for block in &node.blocks {
-            if let Some(units) = by_id.get_mut(&block.id) {
-                units.retain(|u| u != id);
-                if units.is_empty() {
-                    by_id.remove(&block.id);
+        for (scope, _) in self.names.of(&node.source, &node.rel_path) {
+            let Some(by_id) = self.block_index.get_mut(scope) else {
+                continue;
+            };
+            for block in &node.blocks {
+                if let Some(units) = by_id.get_mut(&block.id) {
+                    units.retain(|u| u != id);
+                    if units.is_empty() {
+                        by_id.remove(&block.id);
+                    }
                 }
             }
         }
@@ -342,31 +349,20 @@ impl UnitGraph {
     /// (no edge rebuild — see [`UnitGraph::insert_node`]).
     fn remove_node(&mut self, source: &str, rel_path: &str) {
         let id = federated_id(source, rel_path);
-        self.unindex_blocks(source, &id);
+        self.unindex_blocks(&id);
         self.nodes.remove(&id);
         if let Some(set) = self.by_source.get_mut(source) {
             set.remove(&id);
         }
-        let stem = normalize_key(strip_markdown_extension(rel_path));
-        let basename = basename_of(&stem).to_string();
-        if let Some(m) = self.stem_index.get_mut(source) {
-            if let Some(v) = m.get_mut(&stem) {
-                v.retain(|existing| existing != &id);
-            }
-        }
-        if let Some(m) = self.basename_index.get_mut(source) {
-            if let Some(v) = m.get_mut(&basename) {
-                v.retain(|existing| existing != &id);
-            }
-        }
-        if let Some(plain) = self.duplicate_alias(source, rel_path) {
-            let plain_base = basename_of(&plain).to_string();
-            for (index, key) in [
-                (&mut self.stem_index, plain),
-                (&mut self.basename_index, plain_base),
-            ] {
-                if let Some(v) = index.get_mut(source).and_then(|m| m.get_mut(&key)) {
-                    v.retain(|existing| existing != &id);
+        for (scope, name) in self.names_of(source, rel_path) {
+            for (stem, basename) in self.index_keys(&scope, &name) {
+                for (index, key) in [
+                    (&mut self.stem_index, stem),
+                    (&mut self.basename_index, basename),
+                ] {
+                    if let Some(v) = index.get_mut(&scope).and_then(|m| m.get_mut(&key)) {
+                        v.retain(|existing| existing != &id);
+                    }
                 }
             }
         }
@@ -552,24 +548,20 @@ impl UnitGraph {
             // landing on a path nothing resolved to before) or no
             // longer exists (a removal), every edge in the graph —
             // resolved *or* dangling — whose own match key equals
-            // this id's stem or basename might now resolve
-            // differently (R10). The key is derived from `tid`'s own
-            // path, parsed back out of the id string itself, so this
-            // works identically whether `tid` currently has a node or
-            // not.
+            // the stem or basename of one of this id's names might now
+            // resolve differently (R10). The names are derived from
+            // `tid`'s own path, parsed back out of the id string itself,
+            // so this works identically whether `tid` currently has a
+            // node or not.
             if let Some((source, rel_path)) = parse_federated_id(tid) {
-                let stem = normalize_key(strip_markdown_extension(rel_path));
-                let basename = basename_of(&stem).to_string();
-                let mut keys = vec![(source.to_string(), stem.clone())];
-                if basename != stem {
-                    keys.push((source.to_string(), basename));
-                }
-                if let Some(plain) = self.duplicate_alias(source, rel_path) {
-                    let plain_base = basename_of(&plain).to_string();
-                    if plain_base != plain {
-                        keys.push((source.to_string(), plain_base));
+                let mut keys = Vec::new();
+                for (scope, name) in self.names_of(source, rel_path) {
+                    for (stem, basename) in self.index_keys(&scope, &name) {
+                        if basename != stem {
+                            keys.push((scope.clone(), basename));
+                        }
+                        keys.push((scope.clone(), stem));
                     }
-                    keys.push((source.to_string(), plain));
                 }
                 for key in keys {
                     let Some(idxs) = self.match_index.get(&key).cloned() else {
@@ -637,7 +629,11 @@ impl UnitGraph {
         // ones), never as a row whose links are not there yet.
         let mut graph = cache.read_snapshot(|| {
             let mut graph = UnitGraph::new();
-            for source in cache.list_sources()? {
+            let sources = cache.list_sources()?;
+            // Before the first node: a node is indexed under every name it
+            // has.
+            graph.names = GithubNames::load(cache, sources.iter().map(|s| s.name.as_str()))?;
+            for source in sources {
                 graph.register_source(&source.name);
                 if source.path.starts_with(DRIVE_ROOT_PREFIX) {
                     graph.set_duplicate_suffix_source(&source.name);
@@ -666,6 +662,9 @@ impl UnitGraph {
     /// longer present is removed) and recomputes only the edges this
     /// batch of changes could affect (R3), rather than re-ingesting or
     /// re-resolving every source from scratch.
+    ///
+    /// Units keep the names loaded at the last full build: a change to the
+    /// stored local clones needs [`UnitGraph::build_from_cache`] again.
     pub fn apply_change_notification(
         &mut self,
         cache: &Cache,

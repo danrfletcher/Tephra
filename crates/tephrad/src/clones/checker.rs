@@ -293,8 +293,30 @@ impl Pass<'_> {
             (sources, cache.local_clones()?)
         };
 
-        self.check_stored(state, &sources, &stored)?;
-        self.discover(state, &sources)?;
+        let mut failed = false;
+        let done = self.act(state, &sources, &stored, passed, &mut failed);
+        // The graph names local files by the stored clones, so a change to
+        // them needs a rebuild even when no GitHub source changed (a second
+        // clone taking over, say). Any event of `apply_skips` gives one. A
+        // skip that failed is left whole: the pass that finishes it sends
+        // the event.
+        if !failed && passed.cleared.is_empty() && passed.suspended.is_empty() {
+            self.announce_changed_clones(&stored)?;
+        }
+        done
+    }
+
+    /// The writes of a pass.
+    fn act(
+        &self,
+        state: &mut State,
+        sources: &[SourceRow],
+        stored: &[LocalCloneRow],
+        passed: &mut Passed,
+        failed: &mut bool,
+    ) -> Result<(), CacheError> {
+        self.check_stored(state, sources, stored)?;
+        self.discover(state, sources)?;
         passed.released = self.released()?;
         apply_skips(
             &self.checker.cache,
@@ -304,7 +326,26 @@ impl Pass<'_> {
             &|| self.stopped(),
             &mut passed.cleared,
             &mut passed.suspended,
+            failed,
         )
+    }
+
+    /// Sends one `SourceChanged` with no paths if the stored clones are not
+    /// those of `before`.
+    fn announce_changed_clones(&self, before: &[LocalCloneRow]) -> Result<(), CacheError> {
+        let now = self.checker.cache().local_clones()?;
+        let changed = now
+            .iter()
+            .find(|c| !before.contains(c))
+            .or_else(|| before.iter().find(|c| !now.contains(c)));
+        if let Some(clone) = changed {
+            let _ = self.checker.events_tx.send(DaemonEvent::SourceChanged {
+                source: clone.source.clone(),
+                paths: Vec::new(),
+                fixes: Vec::new(),
+            });
+        }
+        Ok(())
     }
 
     /// Compares the skipped repos with those of the previous pass. A repo
