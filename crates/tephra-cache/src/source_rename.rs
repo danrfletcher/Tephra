@@ -6,7 +6,8 @@
 //!
 //! The cache refers to a source by id almost everywhere (`units`,
 //! `scan_state`), so those rows need no change. The durable tables that
-//! hold a source by NAME (`promoted_roots`, `pending_fixes`) follow it.
+//! hold a source by NAME (`promoted_roots`, `pending_fixes`,
+//! `local_clones`) follow it.
 //! `fix_log` is history and keeps the names as they were when each entry
 //! was written.
 
@@ -37,7 +38,7 @@ impl Cache {
     /// Renames the source `old_name` to `new_name` and records the fix, in
     /// ONE transaction: the registry row, the `promoted_roots` rows that
     /// name it (as parent or as promoted source), the pending rows of
-    /// earlier fixes that name it, then the log entry and the pending list
+    /// earlier fixes that name it, its `local_clones` rows, then the log entry and the pending list
     /// of this rename. [`CacheError::SourceNotFound`] when `old_name` is
     /// not registered and [`CacheError::DuplicateSource`] when another
     /// source has `new_name`, compared without regard to case (FR14);
@@ -84,6 +85,15 @@ impl Cache {
         for column in ["source", "old_source", "new_source"] {
             tx.execute(
                 &format!("UPDATE pending_fixes SET {column} = ?1 WHERE {column} = ?2"),
+                params![new.new_name, new.old_name],
+            )?;
+        }
+        if new.old_name != new.new_name {
+            // A row left under the new name by a source that is gone (a
+            // local un-promote) would collide with a renamed one.
+            tx.execute("DELETE FROM local_clones WHERE source = ?1", [new.new_name])?;
+            tx.execute(
+                "UPDATE local_clones SET source = ?1 WHERE source = ?2",
                 params![new.new_name, new.old_name],
             )?;
         }

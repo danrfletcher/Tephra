@@ -4,6 +4,21 @@
       "name": "linux-tephrad script tests",
       "cmd": "scripts/tests/linux-tephrad.test.sh",
       "why": "Tests scripts/linux-tephrad.sh argument handling, exit codes, --help and refusals against a stubbed docker, so it needs no Docker or container."
+    },
+    {
+      "name": "cargo fmt",
+      "cmd": "cargo fmt --all -- --check",
+      "why": "Every PR must be formatted."
+    },
+    {
+      "name": "cargo clippy",
+      "cmd": "cargo clippy --workspace --all-targets -- -D warnings",
+      "why": "Every PR must pass clippy with no warnings across the workspace."
+    },
+    {
+      "name": "cargo test",
+      "cmd": "cargo test --workspace",
+      "why": "The workspace's Rust tests."
     }
   ]
 }

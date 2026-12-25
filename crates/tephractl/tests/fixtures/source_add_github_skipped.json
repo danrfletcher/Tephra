@@ -1,0 +1,24 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "name": "github-atlas",
+    "kind": "github",
+    "repo": "danrfletcher/atlas",
+    "branch": "main",
+    "commit": "",
+    "files": 0,
+    "status": "active",
+    "index_done": 0,
+    "index_total": 0,
+    "skipped_repos": [
+      {
+        "repo": "danrfletcher/Atlas",
+        "source": "dev",
+        "rel_path": "atlas",
+        "path": "/Users/dan/dev/atlas\u001b[31m\u202e",
+        "offline": false
+      }
+    ]
+  }
+}

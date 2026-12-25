@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tephra_cache::{RemoteSourceRow, RemoteUnpromoteStep, RepoListing};
+use tephra_cache::{Cache, CacheError, RemoteSourceRow, RemoteUnpromoteStep, RepoListing};
 use tephra_remote::drive::{DriveAdapter, DriveFile};
 use tephra_remote::github::RepoRef;
 
@@ -58,7 +58,7 @@ use crate::registry::{
 use crate::remote::clone_sync::is_git_clone;
 use crate::remote::promote::SkippedLink;
 use crate::remote::reasons::{
-    HAS_PROMOTED_CHILDREN, PARENT_INDEXING, QUEUED_UPLOADS, SOURCE_OFFLINE,
+    HAS_PROMOTED_CHILDREN, PARENT_INDEXING, QUEUED_UPLOADS, SKIPPED_LOCAL_PRIMARY, SOURCE_OFFLINE,
 };
 use crate::remote::remove::{is_plain_dir_name, Paused};
 use crate::remote::safe_path;
@@ -347,6 +347,17 @@ impl SourceRegistry {
             Err(RemoteUnpromoteFailure::Refused(e)) => {
                 self.undo_clone_move(hub, name, moved.as_ref());
                 self.restart_watchers(hub, name, &plan.child.kind);
+                // The clone was stored after the check before the move: say
+                // where it is, as that check does.
+                if matches!(
+                    e,
+                    tephra_cache::RemoteUnpromoteError::SkippedLocalPrimary(_)
+                ) {
+                    let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(message) = skipped_unpromote(&cache, &plan.child, name)? {
+                        return Err(refused(SKIPPED_LOCAL_PRIMARY, message));
+                    }
+                }
                 return Err(unpromote_refusal(name, e));
             }
             Err(RemoteUnpromoteFailure::Fix(e)) => {
@@ -419,7 +430,8 @@ impl SourceRegistry {
 
     /// Every refusal that needs no request: the child is a promoted remote
     /// root, its parent is there, online and read, nothing is queued for
-    /// upload, and nothing was promoted out of it.
+    /// upload, nothing was promoted out of it, and its repo has no local
+    /// clone and is not still being read again after one went.
     fn check_remote_unpromote(&self, name: &str) -> Result<Plan, RegistryError> {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let not_promoted = || {
@@ -481,6 +493,30 @@ impl SourceRegistry {
                         .join(", ")
                 ),
             ));
+        }
+        // A suspended child has no units, so the links naming it could not
+        // be rewritten (tephra-6).
+        if let Some(message) = skipped_unpromote(&cache, &child, name)? {
+            return Err(refused(SKIPPED_LOCAL_PRIMARY, message));
+        }
+        // Nor could they before its repo has been read again.
+        if child.kind == GITHUB_KIND {
+            if let Some((owner, repo)) = child.target.split_once('/') {
+                if self
+                    .clones
+                    .being_read_again(&cache, &child.name, owner, repo)?
+                {
+                    return Err(refused(
+                        PARENT_INDEXING,
+                        format!(
+                            "GitHub's copy of {} is still being read again: fold \"{}\" back when \
+                             it is done",
+                            printable(&child.target),
+                            printable(name)
+                        ),
+                    ));
+                }
+            }
         }
         Ok(Plan {
             parent,
@@ -668,7 +704,7 @@ impl SourceRegistry {
 
     /// The parent's next poll is a full list, so it reads the repo (or the
     /// folder) that came back; a poller is started when none runs.
-    fn list_parent_again(&self, hub: &RemoteHub, parent: &str) {
+    pub(crate) fn list_parent_again(&self, hub: &RemoteHub, parent: &str) {
         hub.full_requests
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -761,6 +797,22 @@ impl SourceRegistry {
     }
 }
 
+/// The `skipped_local_primary` message for the child `name`, if its repo has
+/// a local clone.
+fn skipped_unpromote(
+    cache: &Cache,
+    child: &RemoteSourceRow,
+    name: &str,
+) -> Result<Option<String>, CacheError> {
+    Ok(crate::clones::refusal(cache, child, "")?.map(|message| {
+        format!(
+            "{message}; \"{}\" is not folded back, because links to this source would stop \
+             working",
+            printable(name)
+        )
+    }))
+}
+
 /// The refusal of the transaction as a registry error.
 fn unpromote_refusal(name: &str, e: tephra_cache::RemoteUnpromoteError) -> RegistryError {
     use tephra_cache::RemoteUnpromoteError as E;
@@ -789,6 +841,13 @@ fn unpromote_refusal(name: &str, e: tephra_cache::RemoteUnpromoteError) -> Regis
             "the parent already holds {what} where one of \"{}\" would go; nothing was changed",
             printable(name)
         )),
+        E::SkippedLocalPrimary(r) => refused(
+            SKIPPED_LOCAL_PRIMARY,
+            format!(
+                "{SKIPPED_LOCAL_PRIMARY}: {} has a local clone",
+                printable(&r)
+            ),
+        ),
         E::Cache(c) => RegistryError::Cache(c),
     }
 }

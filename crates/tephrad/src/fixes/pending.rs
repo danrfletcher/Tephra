@@ -22,6 +22,7 @@ use tephra_graph::UnitGraph;
 
 use super::log::{FILE_CANCELLED, FILE_NEEDS_MANUAL_FIX, FILE_NOTHING_TO_FIX};
 use super::FixError;
+use crate::clones::Hop;
 
 /// The most renames a chain is followed through. A longer one, or a
 /// loop in a damaged log, is dropped rather than followed forever.
@@ -47,6 +48,42 @@ pub enum Verdict {
 
 fn unit_id(source: &str, path: &str) -> String {
     format!("@{source}:{path}")
+}
+
+/// The logged renames that took the file of `row` from its old path to
+/// `target`, oldest first: the row's own entry, then the later ones. Empty
+/// when the log does not lead there.
+pub(crate) fn hops(
+    cache: &Cache,
+    row: &PendingFixRow,
+    target: (&str, &str),
+) -> Result<Vec<Hop>, FixError> {
+    let Some(id) = row.fix_id else {
+        return Ok(Vec::new());
+    };
+    let mut next = cache
+        .get_fix_log(id)?
+        .filter(|e| (&e.old_source, &e.old_path) == (&row.old_source, &row.old_path));
+    let mut after = id;
+    let mut hops = Vec::new();
+    for _ in 0..=MAX_CHAIN_HOPS {
+        let Some(e) = next else { break };
+        let (Some(old_source), Some(old_path), Some(source), Some(path)) =
+            (e.old_source, e.old_path, e.new_source, e.new_path)
+        else {
+            break;
+        };
+        hops.push(((old_source, old_path), (source.clone(), path.clone())));
+        if (source.as_str(), path.as_str()) == target {
+            return Ok(hops);
+        }
+        next = cache
+            .fix_renames_from(&source, &path, after)?
+            .into_iter()
+            .find(|e| e.new_path.is_some());
+        after = next.as_ref().map_or(after, |e| e.id);
+    }
+    Ok(Vec::new())
 }
 
 fn finish(status: &'static str, reason: impl Into<String>) -> Verdict {

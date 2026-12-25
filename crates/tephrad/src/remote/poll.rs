@@ -42,13 +42,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tephra_cache::{
-    is_clone_reason, is_kept_deleted, Cache, CacheError, RemoteItemRow, RemoteSourceRow,
-    STATUS_ACTIVE, STATUS_AUTH_REQUIRED, STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
+    is_clone_reason, is_kept_deleted, AccountRepoRow, Cache, CacheError, RemoteItemRow,
+    RemoteSourceRow, REASON_DELETED_ON_REMOTE, REASON_SKIPPED_KEPT, STATUS_ACTIVE,
+    STATUS_AUTH_REQUIRED, STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_cache::{PollState, REASON_LFS_POINTER};
 use tephra_remote::github::{full_tree, GitBlobHasher, RefHead, RepoRef};
 use tephra_remote::{Conditional, RemoteError, UnreachableCause};
 
+use crate::clones::{is_suspended, RepoKey};
 use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::registry::{retry_cache_on_busy, DaemonEvent, SourceRegistry};
 use crate::remote::clone_sync::{self, CloneCtx, Pass};
@@ -319,6 +321,13 @@ impl Plan {
     }
 }
 
+/// The released repos a poll set out to read, and the source's id.
+#[derive(Default)]
+struct Unread {
+    id: i64,
+    repos: HashSet<RepoKey>,
+}
+
 /// A file the remote no longer has.
 struct Removal {
     path: String,
@@ -384,8 +393,11 @@ impl PollJob {
 
     /// Runs one pass over the source's git clone on the blocking pool, and
     /// makes sure a save in it is watched. Nothing happens for a source
-    /// whose `clone/` has no `.git`.
+    /// whose `clone/` has no `.git`, or for a suspended one.
     async fn look_after_clone(&self, pass: Pass) {
+        if !matches!(self.is_suspended().await, Ok(false)) {
+            return;
+        }
         let ctx = CloneCtx {
             name: self.name.clone(),
             cache_path: self.cache_path.clone(),
@@ -395,6 +407,15 @@ impl PollJob {
         };
         clone_sync::ensure_watch(&ctx, &tokio::runtime::Handle::current());
         let _ = tokio::task::spawn_blocking(move || ctx.run(pass)).await;
+    }
+
+    /// The source's repo has a local clone (see [`is_suspended`]).
+    async fn is_suspended(&self) -> Result<bool, String> {
+        self.db(|c, n| match c.remote_source(n)? {
+            Some(source) => is_suspended(c, &source),
+            None => Ok(false),
+        })
+        .await
     }
 
     /// The source was removed since this poller started.
@@ -447,6 +468,31 @@ impl PollJob {
         });
     }
 
+    /// The released repos this source has still to read
+    /// ([`CloneChecker::unread`](crate::clones::CloneChecker)).
+    async fn unread_releases(&self) -> Unread {
+        let Some(registry) = self.hub.registry.get().and_then(|r| r.upgrade()) else {
+            return Unread::default();
+        };
+        let Ok(Some(id)) = self.db(|c, n| Ok(c.get_source(n)?.map(|s| s.id))).await else {
+            return Unread::default();
+        };
+        Unread {
+            id,
+            repos: registry.clones.unread(id),
+        }
+    }
+
+    /// The poll that took `unread` got through.
+    fn read_again(&self, unread: &Unread) {
+        if unread.repos.is_empty() {
+            return;
+        }
+        if let Some(registry) = self.hub.registry.get().and_then(|r| r.upgrade()) {
+            registry.clones.read_again(unread.id, &unread.repos);
+        }
+    }
+
     async fn poll(&self) -> Step {
         // A removal of the source is under way: no request, no write. The
         // poller looks again soon (the removal may be refused).
@@ -466,6 +512,23 @@ impl PollJob {
                 return Step::Next(None);
             }
         };
+        // Taken before anything is asked: a poll that gets through has read
+        // these released repos again.
+        let unread = self.unread_releases().await;
+        // A source whose repo has a local clone is suspended (tephra-6): no
+        // request, no write, no watch on a clone of its own. The loop stays,
+        // so the source fills again when the last clone goes.
+        match self.is_suspended().await {
+            Ok(false) => {}
+            Ok(true) => {
+                clone_sync::stop_watch(&self.hub, &self.name);
+                return Step::Again(POLL_INTERVAL);
+            }
+            Err(e) => {
+                tracing::warn!(source = %self.name, error = %e, "could not read the local clones before a poll");
+                return Step::Next(None);
+            }
+        }
         // A Drive source cut off while its folder was being listed has the
         // feed position but no listing (E8): it is listed again from
         // scratch, with a fresh start token, before anything is read.
@@ -498,7 +561,7 @@ impl PollJob {
         if source.kind == crate::remote_github::GITHUB_KIND
             && source.target == crate::remote_github::WHOLE_ACCOUNT_TARGET
         {
-            return self.poll_account(&source, &state).await;
+            return self.poll_account(&source, &state, &unread).await;
         }
         let Ok(repo) = RepoRef::parse(&source.target) else {
             return Step::Next(None);
@@ -514,15 +577,17 @@ impl PollJob {
         match answer {
             Ok(Conditional::NotModified) => {
                 let step = self.settle(&source, &state, None).await;
+                self.read_again(&unread);
                 self.retry_fixes(None).await;
                 step
             }
             Ok(Conditional::Modified(head)) if state.commit.as_deref() == Some(&head.sha) => {
                 let step = self.settle(&source, &state, Some(head)).await;
+                self.read_again(&unread);
                 self.retry_fixes(None).await;
                 step
             }
-            Ok(Conditional::Modified(head)) => self.apply(&source, &repo, head).await,
+            Ok(Conditional::Modified(head)) => self.apply(&source, &repo, head, &unread).await,
             Err(e) => self.fail(&source, &repo, &branch, e, Phase::Head).await,
         }
     }
@@ -571,7 +636,13 @@ impl PollJob {
     }
 
     /// The ref moved: read the tree, apply the difference.
-    async fn apply(&self, source: &RemoteSourceRow, repo: &RepoRef, head: RefHead) -> Step {
+    async fn apply(
+        &self,
+        source: &RemoteSourceRow,
+        repo: &RepoRef,
+        head: RefHead,
+        unread: &Unread,
+    ) -> Step {
         let branch = source.branch.clone().unwrap_or_default();
         let tree = match full_tree(&*self.hub.adapter, repo, &head.sha).await {
             Ok(tree) => tree,
@@ -623,10 +694,11 @@ impl PollJob {
 
         // Read the text of every added or changed file. Nothing is written
         // yet: a failure here (or a shutdown) leaves the index as it was.
-        let (staged, left_unread) = match self.stage_blobs(repo, &items, &plan).await {
-            Ok(done) => done,
-            Err(e) => return self.fail(source, repo, &branch, e, Phase::Later).await,
-        };
+        let (staged, left_unread) =
+            match self.stage_blobs(repo, &items, &plan, &HashSet::new()).await {
+                Ok(done) => done,
+                Err(e) => return self.fail(source, repo, &branch, e, Phase::Later).await,
+            };
 
         // The one transaction.
         let now = now_secs(&*self.hub.clock);
@@ -642,8 +714,11 @@ impl PollJob {
         };
         drop(staged);
         match committed {
-            Ok(true) => {}
-            Ok(false) => return Step::Gone,
+            Ok(Committed::Stored) => {}
+            // A repo with a local clone: nothing of what was read is kept,
+            // so there is nothing to tidy, fix or announce.
+            Ok(Committed::Discarded) => return Step::Next(None),
+            Ok(Committed::Gone) => return Step::Gone,
             Err(e) => {
                 tracing::warn!(source = %self.name, error = %e, "a poll could not be applied; nothing was changed");
                 return Step::Next(None);
@@ -685,17 +760,21 @@ impl PollJob {
             .run()
             .await;
         }
+        self.read_again(unread);
         Step::Next(None)
     }
 
     /// Reads the text of every added or changed file of a plan, up to the
     /// poll's byte budget. The flag is `true` when some were left unread for
-    /// the first index's reader. Nothing is written.
+    /// the first index's reader. That reader skips an item with a reason, so
+    /// the files in `marked` (an edited copy was kept) are read here even
+    /// past the budget. Nothing is written.
     async fn stage_blobs(
         &self,
         repo: &RepoRef,
         items: &[TreeItem],
         plan: &Plan,
+        marked: &HashSet<String>,
     ) -> Result<(Vec<(usize, Vec<u8>)>, bool), RemoteError> {
         let mut staged: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut staged_bytes = 0u64;
@@ -708,7 +787,7 @@ impl PollJob {
                 continue;
             }
             let size = item.size.unwrap_or(0) as u64;
-            if staged_bytes + size > STAGE_CAP_BYTES {
+            if staged_bytes + size > STAGE_CAP_BYTES && !marked.contains(&item.path) {
                 left_unread = true;
                 continue;
             }
@@ -724,17 +803,7 @@ impl PollJob {
     async fn drop_copies(&self, plan: &Arc<Plan>, clone_root: &Path) {
         let removals = plan.clone();
         let root = clone_root.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || {
-            if clone_sync::is_git_clone(&root) {
-                return;
-            }
-            for r in &removals.removed {
-                if let (false, Some(copy), Some(sha)) = (r.keep, &r.copy, &r.sha) {
-                    remove_unmodified_copy(&root, copy, sha);
-                }
-            }
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || drop_unedited_copies(&removals, &root)).await;
     }
 
     /// The newest fix log entry before this sync fixes its renames.
@@ -936,6 +1005,135 @@ fn run_renames(
     fixer.finish_batch();
 }
 
+/// [`PollJob::drop_copies`], on the calling thread.
+fn drop_unedited_copies(plan: &Plan, clone_root: &Path) {
+    if clone_sync::is_git_clone(clone_root) {
+        return;
+    }
+    for r in &plan.removed {
+        if let (false, Some(copy), Some(sha)) = (r.keep, &r.copy, &r.sha) {
+            remove_unmodified_copy(clone_root, copy, sha);
+        }
+    }
+}
+
+/// How a poll's commit ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Committed {
+    Stored,
+    /// What was read is not the source's to store any more; nothing was
+    /// written.
+    Discarded,
+    /// The source is gone.
+    Gone,
+}
+
+/// A skipped repo just cleared from a whole-account source; its unedited
+/// cached copies are still on disk.
+pub(crate) struct Cleared {
+    plan: Plan,
+    clone_root: PathBuf,
+}
+
+impl Cleared {
+    /// Deletes the cached copies nobody edited. Blocking.
+    pub(crate) fn drop_copies(&self) {
+        drop_unedited_copies(&self.plan, &self.clone_root);
+    }
+}
+
+/// Clears `owner/repo` of the whole-account source `name` if it is skipped:
+/// its items and units go and its row stays with no head commit and no push
+/// time, in ONE transaction. `None` when there was nothing to do: the row
+/// has neither, and no item of the repo is left but kept edited copies. The
+/// caller holds the writer gate.
+pub(crate) fn clear_account_repo(
+    cache: &Cache,
+    name: &str,
+    owner: &str,
+    repo: &str,
+    clone_root: &Path,
+) -> Result<Option<Cleared>, CacheError> {
+    let Some(source) = cache.get_source(name)? else {
+        return Ok(None);
+    };
+    if !cache.is_skipped(owner, repo)? {
+        return Ok(None);
+    }
+    let Some(row) = cache
+        .remote_account_repos(name)?
+        .into_iter()
+        .find(|r| r.owner == owner && r.repo == repo)
+    else {
+        return Ok(None);
+    };
+    // A repo just folded back has a row with neither, and its items still.
+    if row.head_sha.is_none()
+        && row.pushed_at.is_none()
+        && !cache.has_unkept_items_under(name, &format!("{owner}/{repo}"))?
+    {
+        return Ok(None);
+    }
+    let plan = build_plan(cache, name, &format!("{owner}/{repo}/"), &[], clone_root)?;
+    let tx = cache.connection().unchecked_transaction()?;
+    apply_plan(cache, name, source.id, &[], &plan, &[], REASON_SKIPPED_KEPT)?;
+    cache.upsert_account_repo(
+        name,
+        &AccountRepoRow {
+            head_sha: None,
+            pushed_at: None,
+            ..row
+        },
+    )?;
+    tx.commit()?;
+    Ok(Some(Cleared {
+        plan,
+        clone_root: clone_root.to_path_buf(),
+    }))
+}
+
+/// Suspends the one-repo or repo-folder source `name` if its repo is skipped
+/// and it is not suspended already: no items (an edited cached copy keeps
+/// its item, marked) and no units, an empty cursor, a complete index,
+/// `active` with no reason, `last_sync_at` as it was, in ONE transaction.
+/// `None` when there was nothing to do. The caller holds the writer gate.
+pub(crate) fn suspend_repo_source(
+    cache: &Cache,
+    name: &str,
+    clone_root: &Path,
+    now: i64,
+) -> Result<Option<Cleared>, CacheError> {
+    let (Some(source), Some(remote)) = (cache.get_source(name)?, cache.remote_source(name)?) else {
+        return Ok(None);
+    };
+    if !is_suspended(cache, &remote)? {
+        return Ok(None);
+    }
+    let plan = build_plan(cache, name, "", &[], clone_root)?;
+    let cursor_set = cache
+        .remote_cursor(name)?
+        .is_none_or(|c| c.index_complete && c.cursor.as_deref() == Some(""));
+    if plan.removed.is_empty()
+        && cursor_set
+        && remote.status == STATUS_ACTIVE
+        && remote.status_reason.is_none()
+        && cache.unit_paths(source.id)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let tx = cache.connection().unchecked_transaction()?;
+    apply_plan(cache, name, source.id, &[], &plan, &[], REASON_SKIPPED_KEPT)?;
+    cache.delete_units_for_source(source.id)?;
+    cache.set_remote_poll_state(name, "", None, now)?;
+    cache.set_remote_index_complete(name, true, now)?;
+    cache.set_remote_status(name, STATUS_ACTIVE, None, None)?;
+    tx.commit()?;
+    Ok(Some(Cleared {
+        plan,
+        clone_root: clone_root.to_path_buf(),
+    }))
+}
+
 /// What the tree changed against the items under `prefix` (every item for a
 /// one-repo source, `owner/repo/` for one repo of a whole-account source). A
 /// removed file's cached copy is looked at here, so the commit knows which
@@ -999,7 +1197,7 @@ fn build_plan(
 }
 
 /// Applies a poll: the rows, the staged files, the cursor and the status,
-/// in one transaction. `false` when the source is gone.
+/// in one transaction. Nothing is written for a repo that is skipped.
 fn commit_poll(
     cache: &Cache,
     name: &str,
@@ -1008,12 +1206,26 @@ fn commit_poll(
     staged: &[(usize, Vec<u8>)],
     head: &RefHead,
     now: i64,
-) -> Result<bool, CacheError> {
+) -> Result<Committed, CacheError> {
     let Some(source) = cache.get_source(name)? else {
-        return Ok(false);
+        return Ok(Committed::Gone);
     };
     let tx = cache.connection().unchecked_transaction()?;
-    apply_plan(cache, name, source.id, items, plan, staged)?;
+    let target = cache.remote_source(name)?.map(|r| r.target);
+    if let Some((owner, repo)) = target.as_deref().and_then(|t| t.split_once('/')) {
+        if cache.is_skipped(owner, repo)? {
+            return Ok(Committed::Discarded);
+        }
+    }
+    apply_plan(
+        cache,
+        name,
+        source.id,
+        items,
+        plan,
+        staged,
+        REASON_DELETED_ON_REMOTE,
+    )?;
     cache.set_remote_poll_state(name, &head.sha, head.etag.as_deref(), now)?;
     // A status the clone's pass wrote stays (see `settle`).
     match cache
@@ -1026,11 +1238,11 @@ fn commit_poll(
         None => cache.set_remote_status(name, STATUS_ACTIVE, None, Some(now))?,
     }
     tx.commit()?;
-    Ok(true)
+    Ok(Committed::Stored)
 }
 
-/// The rows of a plan and its staged files: removed items (kept ones marked,
-/// the others deleted with their units), then added and changed ones. Opens
+/// The rows of a plan and its staged files: removed items (kept ones marked
+/// with `kept_reason`, the others deleted with their units), then added and changed ones. Opens
 /// no transaction: the caller's is the one. Shared by a one-repo poll and
 /// each repo of a whole-account poll.
 fn apply_plan(
@@ -1040,13 +1252,14 @@ fn apply_plan(
     items: &[TreeItem],
     plan: &Plan,
     staged: &[(usize, Vec<u8>)],
+    kept_reason: &str,
 ) -> Result<(), CacheError> {
     for r in &plan.removed {
         if let Some(unit) = cache.get_unit_by_rel_path(source_id, &r.path)? {
             cache.delete_unit(unit.id)?;
         }
         if r.keep {
-            cache.keep_deleted_remote_item(name, &r.path)?;
+            cache.keep_deleted_remote_item(name, &r.path, kept_reason)?;
         } else {
             cache.delete_remote_item(name, &r.path)?;
         }
@@ -1291,5 +1504,52 @@ mod tests {
         std::fs::write(root.join("a.md"), b"edited\n").unwrap();
         remove_unmodified_copy(&root, &root.join("a.md"), &sha);
         assert_eq!(std::fs::read(root.join("a.md")).unwrap(), b"edited\n");
+    }
+
+    #[test]
+    fn a_poll_of_a_skipped_one_repo_source_commits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+        cache
+            .add_remote_source(
+                &tephra_cache::NewRemoteSource {
+                    name: "one",
+                    kind: "github",
+                    target: "Dan/Repo",
+                    branch: Some("main"),
+                    cursor: "old",
+                    now: 1,
+                },
+                &[],
+                MAX_INDEXED_BYTES,
+            )
+            .unwrap();
+        cache
+            .insert_local_clone(&tephra_cache::LocalCloneRow {
+                source: "dev".into(),
+                rel_path: "repo".into(),
+                owner: "dan".into(),
+                repo: "repo".into(),
+                is_worktree: false,
+            })
+            .unwrap();
+        cache
+            .register_source("dev", "/nowhere", tephra_cache::SourceStatus::Active)
+            .unwrap();
+        let head = RefHead {
+            sha: "new".into(),
+            etag: None,
+        };
+        let plan = Plan {
+            added: Vec::new(),
+            changed: Vec::new(),
+            removed: Vec::new(),
+        };
+        let commit = || commit_poll(&cache, "one", &[], &plan, &[], &head, 2).unwrap();
+        let cursor = || cache.remote_poll_state("one").unwrap().unwrap().commit;
+        assert_eq!(commit(), Committed::Discarded);
+        assert_eq!(cursor(), Some("old".to_string()));
+        cache.delete_local_clone("dev", "repo").unwrap();
+        assert_eq!(commit(), Committed::Stored);
     }
 }

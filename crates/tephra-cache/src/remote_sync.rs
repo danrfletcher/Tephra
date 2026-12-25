@@ -38,11 +38,45 @@ pub const REASON_DELETED_ON_REMOTE: &str = "deleted on GitHub";
 /// edited local copy, and has since been added there again.
 pub const REASON_READDED_AFTER_DELETE: &str =
     "deleted on GitHub and added again there; the local copy has edits";
+/// `remote_items.reason` of a file of a repo that is skipped (it has a local
+/// clone) while its cached copy had edits. The copy is kept; the file has no
+/// `units` row and is not read.
+pub const REASON_SKIPPED_KEPT: &str =
+    "not indexed from GitHub any more; this cached copy has edits";
+/// `remote_items.reason` of a file marked [`REASON_SKIPPED_KEPT`] that the
+/// remote lists again: it is indexed, and the edited copy is left alone.
+pub const REASON_RELISTED_KEPT: &str = "indexed from GitHub again; the cached copy has edits";
 
-/// Whether the item is one the remote deleted but whose edited copy was
-/// kept: it has a row here and no `units` row.
+/// Whether the reason marks an edited copy kept for a file that is out of
+/// the index: the remote deleted it, or its repo is skipped.
+pub fn is_kept_reason(reason: Option<&str>) -> bool {
+    matches!(reason, Some(REASON_DELETED_ON_REMOTE | REASON_SKIPPED_KEPT))
+}
+
+/// Whether the item is out of the index with its edited copy kept (see
+/// [`is_kept_reason`]): it has a row here and no `units` row.
 pub fn is_kept_deleted(item: &RemoteItemRow) -> bool {
-    item.reason.as_deref() == Some(REASON_DELETED_ON_REMOTE)
+    is_kept_reason(item.reason.as_deref())
+}
+
+impl Cache {
+    /// Whether `source` has an item under `folder` (no trailing slash) that
+    /// is not a kept edited copy ([`is_kept_reason`]).
+    pub fn has_unkept_items_under(&self, source: &str, folder: &str) -> Result<bool, CacheError> {
+        Ok(self.connection().query_row(
+            "SELECT EXISTS (SELECT 1 FROM remote_items \
+             WHERE source = ?1 AND path >= ?2 AND path < ?3 \
+             AND (reason IS NULL OR reason NOT IN (?4, ?5)))",
+            params![
+                source,
+                format!("{folder}/"),
+                format!("{folder}0"),
+                REASON_DELETED_ON_REMOTE,
+                REASON_SKIPPED_KEPT
+            ],
+            |r| r.get(0),
+        )?)
+    }
 }
 
 /// The cursor text stored in `remote_cursors.cursor`: the commit the index
@@ -156,12 +190,28 @@ impl Cache {
         Ok(n > 0)
     }
 
+    /// The `reason` of the item `path` of `source`; `None` when there is no
+    /// such item.
+    pub fn remote_item_reason(
+        &self,
+        source: &str,
+        path: &str,
+    ) -> Result<Option<Option<String>>, CacheError> {
+        let mut stmt = self
+            .connection()
+            .prepare_cached("SELECT reason FROM remote_items WHERE source = ?1 AND path = ?2")?;
+        let mut rows = stmt.query_map(params![source, path], |r| r.get(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// Adds the item, or brings the row of that path to this listing (kind,
     /// sha, size). A reason from an earlier read (an LFS pointer, a blob
     /// that was gone) is cleared: the file is read again. An item whose
     /// edited copy was kept when the remote deleted the file stays
     /// `needs_attention`, with [`REASON_READDED_AFTER_DELETE`]: an edited
-    /// copy is never overwritten or hidden. A held upload (PR-11:
+    /// copy is never overwritten or hidden. The same goes for a copy kept
+    /// when its repo was skipped, with [`REASON_RELISTED_KEPT`], which later
+    /// listings keep. A held upload (PR-11:
     /// `changed on Drive`, or Drive's own refusal) keeps its reason: only
     /// `resolve` or a new save clears it.
     pub fn upsert_remote_item(
@@ -175,10 +225,13 @@ impl Cache {
              ON CONFLICT(source, path) DO UPDATE SET \
                 kind = excluded.kind, sha = excluded.sha, size = excluded.size, \
                 file_id = excluded.file_id, revision = excluded.revision, \
-                state = CASE WHEN remote_items.reason = ?8 THEN ?9 ELSE remote_items.state END, \
+                state = CASE WHEN remote_items.reason IN (?8, ?13) THEN ?9 \
+                             ELSE remote_items.state END, \
                 reason = CASE WHEN remote_items.reason = ?8 THEN ?10 \
+                              WHEN remote_items.reason = ?13 THEN ?14 \
                               WHEN remote_items.state = ?9 \
-                                   AND (remote_items.reason = ?11 OR remote_items.reason LIKE ?12) \
+                                   AND (remote_items.reason IN (?11, ?14) \
+                                        OR remote_items.reason LIKE ?12) \
                                 THEN remote_items.reason \
                               ELSE NULL END",
             params![
@@ -194,6 +247,8 @@ impl Cache {
                 REASON_READDED_AFTER_DELETE,
                 crate::REASON_CHANGED_ON_DRIVE,
                 format!("{}%", crate::UPLOAD_REFUSED_PREFIX),
+                REASON_SKIPPED_KEPT,
+                REASON_RELISTED_KEPT,
             ],
         )?;
         Ok(())
@@ -264,19 +319,20 @@ impl Cache {
         Ok(())
     }
 
-    /// The remote deleted the file but its cached copy has edits and stays:
-    /// the item stays too, `needs_attention` with [`REASON_DELETED_ON_REMOTE`].
+    /// The file leaves the index but its cached copy has edits and stays:
+    /// the item stays too, `needs_attention` with `reason`
+    /// ([`REASON_DELETED_ON_REMOTE`] or [`REASON_SKIPPED_KEPT`]).
     /// Its `units` row is the caller's to delete (the file is out of the
     /// index). The file's pin goes with it.
-    pub fn keep_deleted_remote_item(&self, source: &str, path: &str) -> Result<(), CacheError> {
+    pub fn keep_deleted_remote_item(
+        &self,
+        source: &str,
+        path: &str,
+        reason: &str,
+    ) -> Result<(), CacheError> {
         self.connection().execute(
             "UPDATE remote_items SET state = ?3, reason = ?4 WHERE source = ?1 AND path = ?2",
-            params![
-                source,
-                path,
-                ITEM_STATE_NEEDS_ATTENTION,
-                REASON_DELETED_ON_REMOTE
-            ],
+            params![source, path, ITEM_STATE_NEEDS_ATTENTION, reason],
         )?;
         self.connection().execute(
             "DELETE FROM remote_pins WHERE source = ?1 AND path = ?2 AND is_folder = 0",
@@ -306,7 +362,7 @@ impl Cache {
     /// be current, so it is read again from scratch. Every `units` row of
     /// the source is deleted and made again from `remote_items` with no
     /// content, the reasons of the files that were read are cleared (not the
-    /// marks of a deleted file whose copy was kept), a fresh cursor row (no
+    /// marks of a file whose edited copy was kept), a fresh cursor row (no
     /// commit, no ETag, index not complete) is written and the source is
     /// `indexing`. One transaction; no remote call. `false` for a name that
     /// is not a remote source.
@@ -348,8 +404,14 @@ impl Cache {
         }
         self.connection().execute(
             "UPDATE remote_items SET reason = NULL WHERE source = ?1 \
-             AND (reason IS NULL OR reason NOT IN (?2, ?3))",
-            params![name, REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE],
+             AND (reason IS NULL OR reason NOT IN (?2, ?3, ?4, ?5))",
+            params![
+                name,
+                REASON_DELETED_ON_REMOTE,
+                REASON_READDED_AFTER_DELETE,
+                REASON_SKIPPED_KEPT,
+                REASON_RELISTED_KEPT
+            ],
         )?;
         self.connection().execute(
             "INSERT INTO remote_cursors (source, cursor, index_complete, updated_at) \

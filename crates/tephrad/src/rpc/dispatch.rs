@@ -761,11 +761,16 @@ fn block_ensure_id(params: &Value, blocks: &dyn BlockBackend) -> DispatchResult 
         .map_err(|e| match e {
             crate::block_id::BlockIdError::InvalidParams(m) => invalid_params(m),
             crate::block_id::BlockIdError::Refused(m) => {
-                // A write the account may not make says so in `data.reason`
-                // as well as in the text (`read_only`, PR-6).
-                let data = m
-                    .starts_with(crate::remote::reasons::READ_ONLY)
-                    .then(|| serde_json::json!({"reason": crate::remote::reasons::READ_ONLY}));
+                // A refusal with a stable reason says it in `data.reason`
+                // as well as at the start of the text (`read_only`, PR-6;
+                // `skipped_local_primary`, tephra-6).
+                let data = [
+                    crate::remote::reasons::READ_ONLY,
+                    crate::remote::reasons::SKIPPED_LOCAL_PRIMARY,
+                ]
+                .into_iter()
+                .find(|reason| m.starts_with(reason))
+                .map(|reason| serde_json::json!({ "reason": reason }));
                 (BLOCK_ERROR, m, data)
             }
         })
@@ -1444,5 +1449,20 @@ mod tests {
         let stub = BlockStub::answering(Err(BlockIdError::InvalidParams("bad unit".into())));
         let err = block_ensure_id(&json!({"unit": "@notes:a.md", "line": 5}), &stub).unwrap_err();
         assert_eq!((err.0, err.1.as_str()), (INVALID_PARAMS, "bad unit"));
+    }
+
+    #[test]
+    fn a_skipped_local_primary_refusal_carries_data_reason_and_an_ordinary_one_none() {
+        let params = json!({"unit": "@gh:o/r/a.md", "line": 5});
+        let message =
+            crate::remote::reasons::skipped_local_primary("o/r", "dev", "a.md", "/d/a.md");
+        assert!(message.starts_with("skipped_local_primary"), "{message}");
+        let stub = BlockStub::answering(Err(BlockIdError::Refused(message.clone())));
+        let err = block_ensure_id(&params, &stub).unwrap_err();
+        assert_eq!((err.0, &err.1), (BLOCK_ERROR, &message));
+        assert_eq!(err.2, Some(json!({"reason": "skipped_local_primary"})));
+
+        let stub = BlockStub::answering(Err(BlockIdError::Refused("line 5 is blank".into())));
+        assert_eq!(block_ensure_id(&params, &stub).unwrap_err().2, None);
     }
 }

@@ -517,16 +517,24 @@ impl Cache {
     }
 
     /// `owner/repo` of every repo of the whole-account source `name` that
-    /// has no commit: listed as an empty folder. Read-only.
+    /// has no commit: listed as an empty folder. A skipped repo
+    /// ([`Cache::is_skipped`]) keeps its row with no commit and is not one
+    /// of them. Read-only.
     pub fn remote_empty_repo_folders(&self, name: &str) -> Result<Vec<String>, CacheError> {
         let mut stmt = self.connection().prepare(
-            "SELECT owner || '/' || repo FROM remote_account_repos \
+            "SELECT owner, repo FROM remote_account_repos \
              WHERE source = ?1 AND head_sha IS NULL ORDER BY owner, repo",
         )?;
         let rows = stmt
-            .query_map([name], |r| r.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
-        Ok(rows)
+            .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?;
+        let mut folders = Vec::new();
+        for (owner, repo) in rows {
+            if !self.is_skipped(&owner, &repo)? {
+                folders.push(format!("{owner}/{repo}"));
+            }
+        }
+        Ok(folders)
     }
 
     /// The first half of adding a source whose feed position must be kept
@@ -770,14 +778,19 @@ impl Cache {
     }
 
     /// How many repos the last listing of the whole-account source `name`
-    /// saw (its `remote_account_repos` rows). Read-only.
+    /// saw (its `remote_account_repos` rows), skipped repos
+    /// ([`Cache::is_skipped`]) left out. Read-only.
     pub fn remote_account_repo_count(&self, name: &str) -> Result<u64, CacheError> {
-        let count: i64 = self.connection().query_row(
-            "SELECT count(*) FROM remote_account_repos WHERE source = ?1",
-            [name],
-            |r| r.get(0),
-        )?;
-        Ok(count.max(0) as u64)
+        let mut stmt = self
+            .connection()
+            .prepare("SELECT owner, repo FROM remote_account_repos WHERE source = ?1")?;
+        let mut rows = stmt.query([name])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let (owner, repo): (String, String) = (row.get(0)?, row.get(1)?);
+            count += u64::from(!self.is_skipped(&owner, &repo)?);
+        }
+        Ok(count)
     }
 
     /// How many folders the items of the remote source `name` sit in,
@@ -978,11 +991,12 @@ impl Cache {
             |r| r.get(0),
         )?;
         let items = self.remote_items(name)?;
-        if have > 0 || items.is_empty() {
+        // Kept copies alone get no unit, so there is nothing to make again.
+        if have > 0 || items.iter().all(crate::remote_sync::is_kept_deleted) {
             return Ok(false);
         }
-        // A file the remote deleted while its cached copy had edits is not
-        // in the index: it gets no unit back, and keeps its reason.
+        // A file whose edited copy was kept when it left the index (deleted
+        // on the remote, or its repo skipped) is not in the index: it gets no unit back, and keeps its reason.
         for item in items
             .iter()
             .filter(|i| !crate::remote_sync::is_kept_deleted(i))
@@ -1008,13 +1022,16 @@ impl Cache {
         // the next index redoes.
         self.connection().execute(
             "UPDATE remote_items SET reason = NULL WHERE source = ?1 \
-             AND (reason IS NULL OR (reason NOT IN (?2, ?3, ?4) AND reason NOT LIKE ?5))",
+             AND (reason IS NULL \
+                  OR (reason NOT IN (?2, ?3, ?4, ?6, ?7) AND reason NOT LIKE ?5))",
             params![
                 name,
                 crate::remote_sync::REASON_DELETED_ON_REMOTE,
                 crate::remote_sync::REASON_READDED_AFTER_DELETE,
                 crate::REASON_CHANGED_ON_DRIVE,
                 format!("{}%", crate::UPLOAD_REFUSED_PREFIX),
+                crate::remote_sync::REASON_SKIPPED_KEPT,
+                crate::remote_sync::REASON_RELISTED_KEPT,
             ],
         )?;
         self.set_remote_index_complete(name, false, 0)?;

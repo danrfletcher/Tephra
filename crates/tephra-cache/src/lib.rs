@@ -3,7 +3,8 @@
 //! Owns `cache.db` (WAL mode), its schema (`sources`, `units`, `links`,
 //! `tags`, `blocks`, `headings`, `symbols`, the `block_fts` FTS5 index,
 //! `scan_state`, `schema_version`, the durable `fix_log`,
-//! `pending_fixes` and `promoted_roots`, and the durable remote tables
+//! `pending_fixes`, `promoted_roots` and `local_clones`, and the durable
+//! remote tables
 //! `remote_sources`, `remote_items`, `upload_queue`, `remote_pins` and
 //! `remote_cursors`), the single drop-and-rebuild
 //! path triggered by a schema-version mismatch (F2 — no migration
@@ -22,6 +23,7 @@ mod fts;
 mod held_renames;
 mod in_file;
 mod listing;
+mod local_clones;
 mod pending_fixes;
 mod promote;
 mod remote;
@@ -60,6 +62,7 @@ pub use in_file::{InFileCandidate, InFileScope};
 pub use listing::{
     compare_entries, compare_names, FolderEntry, FolderListing, FolderState, FOLDER_KIND,
 };
+pub use local_clones::LocalCloneRow;
 pub use pending_fixes::{
     NewPendingFix, PendingFixRow, PendingOp, PendingWrite, STATE_NEEDS_MANUAL_FIX, STATE_PENDING,
 };
@@ -89,9 +92,10 @@ pub use remote_promote::{
     RemotePromotedRoot,
 };
 pub use remote_sync::{
-    decode_cursor, encode_cursor, is_kept_deleted, PollState, ITEM_STATE_NEEDS_ATTENTION,
-    REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE, STATUS_AUTH_REQUIRED,
-    STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
+    decode_cursor, encode_cursor, is_kept_deleted, is_kept_reason, PollState,
+    ITEM_STATE_NEEDS_ATTENTION, REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE,
+    REASON_RELISTED_KEPT, REASON_SKIPPED_KEPT, STATUS_AUTH_REQUIRED, STATUS_NEEDS_ATTENTION,
+    STATUS_OFFLINE, STATUS_SYNCING,
 };
 pub use remote_unpromote::{
     NewRemoteUnpromote, RemoteUnpromoteError, RemoteUnpromoteStep, RemoteUnpromoted, RepoListing,
@@ -116,8 +120,8 @@ pub use units::{
 /// on next open, [`Cache::open`] compares the stored `schema_version`
 /// row against this value and, on mismatch, drops and recreates
 /// every core table (never `sources`, `schema_version`,
-/// `scan_state`, `fix_log`, `pending_fixes`, `promoted_roots` or any of
-/// the five remote tables) — see [`Cache::rebuild`]. There is no
+/// `scan_state`, `fix_log`, `pending_fixes`, `promoted_roots`,
+/// `local_clones` or any of the five remote tables) — see [`Cache::rebuild`]. There is no
 /// migration-file mechanism or version-ladder anywhere in this crate
 /// (F2).
 ///

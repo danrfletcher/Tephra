@@ -242,6 +242,7 @@ fn rename_is_named_and_its_refusal_reasons_are_listed() {
         "nested_source",
         "unknown_source",
         "not_promoted",
+        "google_drive_folder",
     ] {
         assert!(
             architecture.contains(&format!("`{reason}`")),
@@ -670,4 +671,47 @@ fn no_wait_is_in_the_usage_text_and_the_readme_for_every_add_form() {
     }
     assert!(readme.contains("indexing done/total"));
     assert!(readme.contains("Ctrl-C"));
+}
+
+// ---- tephra-6: local clones (G19) ----------------------------------------
+
+#[test]
+fn architecture_describes_local_clones_skipping_and_github_names() {
+    let architecture = doc("docs/ARCHITECTURE.md");
+    for want in [
+        "## Local clones",
+        "**The `local_clones` table**",
+        "**The clone checker**",
+        "**Skip and release.**",
+        "`skipped_repos`",
+        "`skipped_local_primary`",
+        "`google_drive_folder`",
+        "**GitHub names in the graph.**",
+        "which is left out of that source's index",
+    ] {
+        assert!(
+            architecture.contains(want),
+            "ARCHITECTURE.md lacks {want:?}"
+        );
+    }
+    assert!(unregister_bullet(&architecture).contains("`local_clones`"));
+}
+
+#[test]
+fn the_readme_says_what_a_local_clone_changes() {
+    let readme = doc("README.md");
+    for want in [
+        "the local clone wins",
+        "To choose the other, list the first one's folder in the `.tephraignore`",
+        "then restart `tephrad` (or call `source.rescan` for that source over RPC)",
+        "dropped after two clone checks, about two minutes later",
+        "`git remote set-url origin <new url>`",
+        "until you `git pull`",
+        "Google Drive's own folder (`Library/CloudStorage/GoogleDrive…`) is refused",
+        "With no folder it is a whole-Drive add: one source that lists `My Drive/`",
+    ] {
+        assert!(readme.contains(want), "README.md lacks {want:?}");
+    }
+    assert!(!readme.contains("not available yet"));
+    assert!(!readme.contains("listed but not read, and it is not polled"));
 }

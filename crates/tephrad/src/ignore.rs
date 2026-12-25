@@ -27,6 +27,11 @@
 //!   descend into them.
 //! - `.tephraignore` itself: the rules file is never treated as a
 //!   content unit (it's config, not a note).
+//! - Google Drive's own folder on the Mac (G18): a `GoogleDrive…`
+//!   folder under `Library/CloudStorage` ([`is_google_drive_folder`])
+//!   is ignored when it lies strictly below the source root, because
+//!   Tephra reads Drive through its own connection. A source already
+//!   rooted at or inside that folder keeps all its files.
 //!
 //! `.tephraignore`, if present at a source's root, adds further
 //! patterns, one per non-empty/non-comment (`#`) line:
@@ -52,6 +57,7 @@
 //! `.gitignore` semantics — enough for a handful of folder/file
 //! patterns, not a general-purpose ignore engine.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -76,6 +82,26 @@ pub const HOME_ONLY_IGNORED_NAMES: [&str; 2] = ["Library", ".Trash"];
 /// The rules file read from a source's root. Its own path is always
 /// ignored as a content unit (it's config, not a note/doc to parse).
 pub const TEPHRAIGNORE_FILE_NAME: &str = ".tephraignore";
+
+/// Whether three consecutive path parts name Google Drive's own folder.
+/// Case matters.
+fn is_drive_triple(parts: &[&OsStr]) -> bool {
+    matches!(parts, [library, cloud, drive]
+        if *library == "Library"
+            && *cloud == "CloudStorage"
+            && (*drive == "GoogleDrive"
+                || drive.as_encoded_bytes().starts_with(b"GoogleDrive-")))
+}
+
+/// Whether `path` is Google Drive's own folder on the Mac, or anything
+/// below it (G17): it has the consecutive parts `Library`,
+/// `CloudStorage`, and one that is `GoogleDrive` or starts with
+/// `GoogleDrive-`, anywhere in the path. Purely lexical: the caller
+/// resolves symlinks first if it means the real folder.
+pub fn is_google_drive_folder(path: &Path) -> bool {
+    let parts: Vec<&OsStr> = path.components().map(|c| c.as_os_str()).collect();
+    parts.windows(3).any(is_drive_triple)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pattern {
@@ -132,29 +158,26 @@ impl Pattern {
 /// defaults (always active, never configurable) plus whatever extra
 /// patterns its `.tephraignore` file contains.
 ///
-/// `Default` has no source root or `$HOME`, so the `$HOME`-relative
-/// rule ([`HOME_ONLY_IGNORED_NAMES`]) never fires; every other default
-/// still does.
+/// `Default` has no source root or `$HOME`, so neither the
+/// `$HOME`-relative rule ([`HOME_ONLY_IGNORED_NAMES`]) nor the Google
+/// Drive folder rule ([`is_google_drive_folder`]) ever fires; every
+/// other default still does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IgnoreRules {
     patterns: Vec<Pattern>,
-    /// The source root and `$HOME`, both as the caller gave them
-    /// (after a best-effort `canonicalize`, so a symlinked `/var`
-    /// compares equal on both sides). `None` disables the
+    /// The source root, as the caller gave it (after a best-effort
+    /// `canonicalize`, so a symlinked `/var` compares equal to `home`).
+    /// `None` disables the rules that look at absolute paths.
+    root: Option<PathBuf>,
+    /// `$HOME`, canonicalized the same way. `None` disables the
     /// `$HOME`-relative rule.
-    home_rule: Option<HomeRule>,
+    home: Option<PathBuf>,
     /// Folders of this source that were made their own source (FR22),
     /// each as its path components under the root. Not a pattern and not
     /// read from any file: the registry hands them in from the cache's
     /// `promoted_roots` ([`IgnoreRules::with_promoted`]). Everything at
     /// or under one is another source's.
     promoted: Vec<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HomeRule {
-    root: PathBuf,
-    home: PathBuf,
 }
 
 /// `canonicalize`, falling back to the path as given when it doesn't
@@ -185,13 +208,10 @@ impl IgnoreRules {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let home_rule = home.map(|h| HomeRule {
-            root: canonical_or_given(root),
-            home: canonical_or_given(h),
-        });
         Ok(IgnoreRules {
             patterns,
-            home_rule,
+            root: Some(canonical_or_given(root)),
+            home: home.map(canonical_or_given),
             promoted: Vec::new(),
         })
     }
@@ -221,23 +241,42 @@ impl IgnoreRules {
     /// child of `$HOME`. Purely lexical: nothing is read from disk, so
     /// this is cheap enough to run on every walk entry.
     fn is_home_only_ignored(&self, components: &[&str]) -> bool {
-        let Some(rule) = &self.home_rule else {
+        let (Some(root), Some(home)) = (&self.root, &self.home) else {
             return false;
         };
         components.iter().enumerate().any(|(i, c)| {
             if !HOME_ONLY_IGNORED_NAMES.contains(c) {
                 return false;
             }
-            let mut abs = rule.root.clone();
+            let mut abs = root.clone();
             abs.extend(&components[..i]);
             // `abs` is now the *parent* of the candidate folder.
-            abs == rule.home
+            abs == *home
         })
+    }
+
+    /// Whether root + `components` passes through Google Drive's own
+    /// folder ([`is_google_drive_folder`]) at a point strictly below the
+    /// root: the `GoogleDrive…` part must be one of `components`, though
+    /// `Library` and `CloudStorage` may belong to the root. Purely
+    /// lexical, like [`IgnoreRules::is_home_only_ignored`].
+    fn is_under_drive_folder(&self, components: &[&str]) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let mut parts: Vec<&OsStr> = root.components().map(|c| c.as_os_str()).collect();
+        let root_len = parts.len();
+        parts.extend(components.iter().map(OsStr::new));
+        parts
+            .windows(3)
+            .enumerate()
+            .any(|(i, three)| i + 2 >= root_len && is_drive_triple(three))
     }
 
     /// Whether `rel` (relative to the source root, using forward
     /// slashes) is ignored: a default name match, a `$HOME`-relative
-    /// match, a folder the source gave up to a source of its own
+    /// match, Google Drive's own folder below the root, a folder the
+    /// source gave up to a source of its own
     /// ([`IgnoreRules::with_promoted`]), the `.tephraignore` file itself,
     /// or one of this source's extra patterns.
     pub fn is_ignored(&self, rel: &Path) -> bool {
@@ -261,6 +300,10 @@ impl IgnoreRules {
         }
 
         if self.is_home_only_ignored(&components) {
+            return true;
+        }
+
+        if self.is_under_drive_folder(&components) {
             return true;
         }
 
@@ -317,7 +360,8 @@ mod tests {
                 .iter()
                 .filter_map(|l| Pattern::parse(l))
                 .collect(),
-            home_rule: None,
+            root: None,
+            home: None,
             promoted: Vec::new(),
         }
     }
@@ -614,6 +658,81 @@ mod tests {
             assert!(!rules.is_ignored(Path::new(rel)), "{rel}");
         }
         assert!(!IgnoreRules::default().is_ignored(Path::new("crates/tephrad/x.md")));
+    }
+
+    #[test]
+    fn google_drive_folder_name_rule() {
+        let cases: &[(&str, bool)] = &[
+            // Both accepted forms, and anything below them.
+            ("/Users/dan/Library/CloudStorage/GoogleDrive", true),
+            ("/Users/dan/Library/CloudStorage/GoogleDrive-a@b.test", true),
+            ("/t/Library/CloudStorage/GoogleDrive-x/My Drive/Notes", true),
+            ("Library/CloudStorage/GoogleDrive-", true),
+            // Near misses.
+            ("/t/Library/CloudStorage/GoogleDriveNotes", false),
+            ("/t/Library/CloudStorage/MyGoogleDrive-x", false),
+            ("/t/Library/CloudStorage/googledrive-x", false),
+            ("/t/library/CloudStorage/GoogleDrive-x", false),
+            ("/t/Library/cloudstorage/GoogleDrive-x", false),
+            ("/t/Library/CloudStorage/Dropbox", false),
+            ("/t/Library/CloudStorage", false),
+            // A part missing, or not consecutive.
+            ("/t/CloudStorage/GoogleDrive-x", false),
+            ("/t/Library/GoogleDrive-x", false),
+            ("/t/Library/a/CloudStorage/GoogleDrive-x", false),
+            ("/t/Library/CloudStorage/a/GoogleDrive-x", false),
+            ("/t/CloudStorage/Library/GoogleDrive-x", false),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(is_google_drive_folder(Path::new(path)), *expected, "{path}");
+        }
+    }
+
+    /// G18: ignored only when the `GoogleDrive…` part is strictly below
+    /// the source root. Table: (source root, relative path, expected).
+    #[test]
+    fn google_drive_folder_is_ignored_only_below_the_source_root() {
+        let cases: &[(&str, &str, bool)] = &[
+            // Root above.
+            ("/t", "Library/CloudStorage/GoogleDrive-x", true),
+            ("/t", "Library/CloudStorage/GoogleDrive-x/a/b.md", true),
+            ("/t", "Library/CloudStorage/GoogleDrive/b.md", true),
+            ("/t", "Library/CloudStorage/Dropbox/b.md", false),
+            ("/t", "Library/CloudStorage/GoogleDriveNotes/b.md", false),
+            ("/t", "Library/CloudStorage", false),
+            ("/t", "a.md", false),
+            ("/t/Library", "CloudStorage/GoogleDrive-x/b.md", true),
+            ("/t/Library/CloudStorage", "GoogleDrive-x", true),
+            ("/t/Library/CloudStorage", "GoogleDrive-x/b.md", true),
+            ("/t/Library/CloudStorage", "Dropbox/b.md", false),
+            ("/t/Library/CloudStorage", "a/GoogleDrive-x", false),
+            // Root at the Drive folder, or inside it.
+            ("/t/Library/CloudStorage/GoogleDrive-x", "b.md", false),
+            (
+                "/t/Library/CloudStorage/GoogleDrive-x",
+                "My Drive/b.md",
+                false,
+            ),
+            (
+                "/t/Library/CloudStorage/GoogleDrive-x/My Drive",
+                "b.md",
+                false,
+            ),
+        ];
+        // Neither root nor home exists, so both stay as written.
+        for home in [Some(Path::new("/nobody/home")), None] {
+            for (root, rel, expected) in cases {
+                let rules = IgnoreRules::load_with_home(Path::new(root), home).expect("load");
+                assert_eq!(
+                    rules.is_ignored(Path::new(rel)),
+                    *expected,
+                    "root {root:?}, rel {rel:?}, home {home:?}"
+                );
+            }
+        }
+        for (_, rel, _) in cases {
+            assert!(!IgnoreRules::default().is_ignored(Path::new(rel)), "{rel}");
+        }
     }
 
     #[test]

@@ -213,6 +213,7 @@ impl Cache {
                  started_at = excluded.started_at, finished_at = NULL",
             [source_id],
         )?;
+        promote_clones(&tx, new.parent, new.name, new.rel_path)?;
         let fix_id = fix_log::insert(&tx, new.log)?;
         for p in new.pending {
             pending_fixes::insert(&tx, fix_id, p, new.created_at)?;
@@ -266,6 +267,11 @@ impl Cache {
             )?;
             let source_id = conn.last_insert_rowid();
             self.reown_units(parent_id, source_id, rel_prefix)?;
+            let parent: String =
+                conn.query_row("SELECT name FROM sources WHERE id = ?1", [parent_id], |r| {
+                    r.get(0)
+                })?;
+            promote_clones(conn, &parent, name, rel_prefix)?;
             Ok::<T, CacheError>(read(self))
         })();
         let undone = conn.execute_batch("ROLLBACK TO simulate_promote; RELEASE simulate_promote");
@@ -326,6 +332,31 @@ impl Cache {
     }
 }
 
+/// The clones of `parent` at or below the folder `rel_path` become
+/// clones of the source `name`, their folders made relative to it. A
+/// clone the folder is inside of stays where it is.
+fn promote_clones(
+    conn: &rusqlite::Connection,
+    parent: &str,
+    name: &str,
+    rel_path: &str,
+) -> Result<(), CacheError> {
+    // `0` is the character after `/`; `substr` counts characters from 1.
+    conn.execute(
+        "UPDATE OR REPLACE local_clones SET source = ?1, rel_path = substr(rel_path, ?2) \
+         WHERE source = ?3 AND (rel_path = ?4 OR (rel_path >= ?5 AND rel_path < ?6))",
+        params![
+            name,
+            rel_path.chars().count() as i64 + 2,
+            parent,
+            rel_path,
+            format!("{rel_path}/"),
+            format!("{rel_path}0"),
+        ],
+    )?;
+    Ok(())
+}
+
 /// The row changes of an unpromote, shared by the real transaction and
 /// its simulation. Returns how many units went back to the parent.
 fn fold_back(
@@ -378,6 +409,13 @@ fn fold_back(
     let moved = conn.execute(
         "UPDATE units SET source_id = ?1, rel_path = ?2 || '/' || rel_path WHERE source_id = ?3",
         params![parent_id, rel_path, child_id],
+    )?;
+    // Its clones are the parent's again, before the source's row goes.
+    conn.execute(
+        "UPDATE OR REPLACE local_clones SET source = ?1, \
+         rel_path = CASE rel_path WHEN '' THEN ?2 ELSE ?2 || '/' || rel_path END \
+         WHERE source = ?3",
+        params![parent, rel_path, name],
     )?;
     conn.execute("DELETE FROM scan_state WHERE source_id = ?1", [child_id])?;
     conn.execute("DELETE FROM sources WHERE id = ?1", [child_id])?;

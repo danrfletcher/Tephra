@@ -3,15 +3,16 @@
 //! Two groups of tables:
 //! - Bootstrap tables (`sources`, `schema_version`, `scan_state`,
 //!   `deleting_sources`), the durable history tables (`fix_log`, `pending_fixes`,
-//!   `promoted_roots`) and the durable remote tables (`remote_sources`,
+//!   `promoted_roots`), the durable `local_clones` table and the durable
+//!   remote tables (`remote_sources`,
 //!   `remote_items`, `upload_queue`, `remote_pins`, `remote_cursors`,
 //!   the bookkeeping tables beside them and the whole-account tables
 //!   `remote_source_options`, `remote_account_repos` and
 //!   `remote_promoted_roots`) are created once with
 //!   `CREATE TABLE IF NOT EXISTS` and are never
-//!   dropped, not even by a schema-version rebuild. The history and
-//!   remote tables are not derived from the files, so a rebuild must
-//!   not lose them; they name sources and paths as text and hold no
+//!   dropped, not even by a schema-version rebuild. The history, clone
+//!   and remote tables are not rebuilt by a rescan's parse of the files,
+//!   so a rebuild must not lose them; they name sources and paths as text and hold no
 //!   foreign key into `sources` or `units` (which is dropped and
 //!   recreated) or into each other, so a rebuild never trips a
 //!   foreign-key check on them and unregistering, renaming or promoting
@@ -429,6 +430,22 @@ const CREATE_REMOTE_ACCOUNT_REPOS: &str = "\
         PRIMARY KEY (source, owner, repo) \
     )";
 
+/// The folders of local sources that are clones of a GitHub repo: one row
+/// per `(source, rel_path)`, `rel_path` empty for a clone at the source
+/// root. `owner` and `repo` are lower case, and there is no URL column: no
+/// other part of a remote URL is ever stored. `is_worktree` is 1 when
+/// `.git` is a file (a worktree or a submodule). Durable and foreign-key
+/// free, like [`CREATE_FIX_LOG`].
+const CREATE_LOCAL_CLONES: &str = "\
+    CREATE TABLE IF NOT EXISTS local_clones ( \
+        source TEXT NOT NULL, \
+        rel_path TEXT NOT NULL, \
+        owner TEXT NOT NULL, \
+        repo TEXT NOT NULL, \
+        is_worktree INTEGER NOT NULL CHECK (is_worktree IN (0, 1)), \
+        PRIMARY KEY (source, rel_path) \
+    )";
+
 /// The repos and folders of a whole-account source that were promoted
 /// into a source of their own: one row per promoted `source`, naming its
 /// `parent_source` and the `prefix` it had inside the parent (a GitHub
@@ -637,10 +654,11 @@ pub(crate) fn create_core_indexes(conn: &Connection) -> Result<(), CacheError> {
 /// (`remote_sources`, `remote_items`, `upload_queue`, `remote_pins`,
 /// `remote_cursors`, the bookkeeping tables beside them and the three
 /// whole-account tables `remote_source_options`, `remote_account_repos`
-/// and `remote_promoted_roots`) if absent. Idempotent and safe to call on
-/// every open: never drops or truncates any of them, so none of them is
-/// touched by a rebuild, and a cache written before the remote tables
-/// existed gets them on its next open with no schema-version bump.
+/// and `remote_promoted_roots`) and the durable `local_clones` table if
+/// absent. Idempotent and safe to call on every open: never drops or
+/// truncates any of them, so none of them is touched by a rebuild, and a
+/// cache written before the remote tables or `local_clones` existed gets
+/// them on its next open with no schema-version bump.
 pub(crate) fn create_bootstrap_tables(conn: &Connection) -> Result<(), CacheError> {
     conn.execute(CREATE_SOURCES, [])?;
     conn.execute(CREATE_SCHEMA_VERSION, [])?;
@@ -663,6 +681,7 @@ pub(crate) fn create_bootstrap_tables(conn: &Connection) -> Result<(), CacheErro
     conn.execute(CREATE_REMOTE_SOURCE_OPTIONS, [])?;
     conn.execute(CREATE_REMOTE_ACCOUNT_REPOS, [])?;
     conn.execute(CREATE_REMOTE_PROMOTED_ROOTS, [])?;
+    conn.execute(CREATE_LOCAL_CLONES, [])?;
     Ok(())
 }
 
@@ -698,7 +717,8 @@ fn core_table_ddls_if_not_exists() -> [String; 8] {
 /// `DROP TABLE` in SQLite does not itself enforce foreign keys).
 /// Never touches `sources`, `schema_version`, `scan_state`,
 /// `deleting_sources`, `fix_log`,
-/// `pending_fixes`, `promoted_roots` or any of the remote tables.
+/// `pending_fixes`, `promoted_roots`, `local_clones` or any of the remote
+/// tables.
 pub(crate) fn drop_core_tables(conn: &Connection) -> Result<(), CacheError> {
     conn.execute("DROP TABLE IF EXISTS block_fts", [])?;
     conn.execute("DROP TABLE IF EXISTS block_names", [])?;

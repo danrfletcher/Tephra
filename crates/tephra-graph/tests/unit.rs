@@ -9,6 +9,8 @@ mod fixtures;
 mod block_links;
 #[path = "../../tephra-parser/tests/unit/cpu_timer.rs"]
 mod cpu_timer;
+#[path = "unit/github_names.rs"]
+mod github_names;
 #[path = "unit/large_fan_in.rs"]
 mod large_fan_in;
 #[path = "unit/markdown_links.rs"]

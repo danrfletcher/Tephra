@@ -7,7 +7,8 @@ mod common;
 use tephra_cache::{
     is_kept_deleted, Cache, FaultInjector, NewRemoteItem, NewRemoteSource, PollState,
     ITEM_STATE_NEEDS_ATTENTION, REASON_DELETED_ON_REMOTE, REASON_LFS_POINTER,
-    REASON_READDED_AFTER_DELETE, STATUS_ACTIVE, STATUS_INDEXING, STATUS_OFFLINE,
+    REASON_READDED_AFTER_DELETE, REASON_RELISTED_KEPT, REASON_SKIPPED_KEPT, STATUS_ACTIVE,
+    STATUS_INDEXING, STATUS_OFFLINE,
 };
 
 const CAP: u64 = 20 * 1024 * 1024;
@@ -199,7 +200,9 @@ fn a_kept_deleted_item_has_the_mark_no_unit_and_survives_a_rebuild_of_the_units(
     // The remote deleted a.md; its copy has edits.
     let unit = cache.get_unit_by_rel_path(id, "a.md").unwrap().unwrap();
     cache.delete_unit(unit.id).unwrap();
-    cache.keep_deleted_remote_item(NAME, "a.md").unwrap();
+    cache
+        .keep_deleted_remote_item(NAME, "a.md", REASON_DELETED_ON_REMOTE)
+        .unwrap();
     let rows = cache.remote_items(NAME).unwrap();
     let a = rows.iter().find(|r| r.path == "a.md").unwrap();
     assert_eq!(a.state, ITEM_STATE_NEEDS_ATTENTION);
@@ -227,7 +230,9 @@ fn a_kept_file_added_again_stays_needs_attention_with_its_own_reason() {
     let dir = tempfile::tempdir().unwrap();
     let cache = common::open_temp_cache(&dir);
     add(&cache);
-    cache.keep_deleted_remote_item(NAME, "a.md").unwrap();
+    cache
+        .keep_deleted_remote_item(NAME, "a.md", REASON_DELETED_ON_REMOTE)
+        .unwrap();
     cache
         .upsert_remote_item(NAME, &item("a.md", "s-new"))
         .unwrap();
@@ -255,7 +260,9 @@ fn a_lost_cursor_row_is_made_again_and_the_index_starts_over() {
     cache
         .set_remote_item_reason(NAME, "b.md", Some(REASON_LFS_POINTER))
         .unwrap();
-    cache.keep_deleted_remote_item(NAME, "c.md").unwrap();
+    cache
+        .keep_deleted_remote_item(NAME, "c.md", REASON_DELETED_ON_REMOTE)
+        .unwrap();
     let c = cache.get_unit_by_rel_path(id, "c.md").unwrap().unwrap();
     cache.delete_unit(c.id).unwrap();
     cache
@@ -317,5 +324,100 @@ fn a_schema_rebuild_keeps_the_cursor_with_its_commit_and_etag() {
         cache.remote_poll_state(NAME).unwrap().unwrap(),
         before,
         "the cursor, its ETag and the completed flag survive a rebuild"
+    );
+}
+
+/// Each kept reason, with the one a later listing gives the file.
+const KEPT: [(&str, &str); 2] = [
+    (REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE),
+    (REASON_SKIPPED_KEPT, REASON_RELISTED_KEPT),
+];
+
+#[test]
+fn both_kept_reasons_survive_restore_and_reset_and_are_replaced_by_a_listing() {
+    for (kept, listed_again) in KEPT {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = common::open_temp_cache(&dir);
+        let id = add(&cache);
+        let row = |p: &str| {
+            cache
+                .remote_items(NAME)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.path == p)
+                .unwrap()
+        };
+        let drop_unit = || {
+            let unit = cache.get_unit_by_rel_path(id, "a.md").unwrap().unwrap();
+            cache.delete_unit(unit.id).unwrap();
+        };
+        // What `a.md` is after each step that makes the units again.
+        let restored_and_reset = |reason: &str, with_unit: &[&str]| {
+            cache.delete_units_for_source(id).unwrap();
+            assert!(cache.restore_remote_units(NAME, CAP).unwrap());
+            assert_eq!(units(&cache, id), with_unit, "{reason}: restore");
+            assert_eq!(row("a.md").reason.as_deref(), Some(reason), "restore");
+            assert!(cache.reset_remote_index(NAME, 7, CAP).unwrap());
+            assert_eq!(units(&cache, id), with_unit, "{reason}: reset");
+            assert_eq!(row("a.md").reason.as_deref(), Some(reason), "reset");
+            assert_eq!(row("a.md").state, ITEM_STATE_NEEDS_ATTENTION);
+        };
+
+        drop_unit();
+        cache.keep_deleted_remote_item(NAME, "a.md", kept).unwrap();
+        assert!(is_kept_deleted(&row("a.md")), "{kept}");
+        restored_and_reset(kept, &["b.md", "c.md"]);
+
+        cache
+            .upsert_remote_item(NAME, &item("a.md", "s-new"))
+            .unwrap();
+        let a = row("a.md");
+        assert_eq!(a.reason.as_deref(), Some(listed_again), "{kept}");
+        assert_eq!(a.state, ITEM_STATE_NEEDS_ATTENTION);
+        assert_eq!(a.sha.as_deref(), Some("s-new"));
+        assert!(!is_kept_deleted(&a), "{listed_again}");
+        restored_and_reset(listed_again, &["a.md", "b.md", "c.md"]);
+    }
+}
+
+#[test]
+fn a_relisted_copy_keeps_its_reason_through_later_listings() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    add(&cache);
+    cache
+        .keep_deleted_remote_item(NAME, "a.md", REASON_SKIPPED_KEPT)
+        .unwrap();
+    for sha in ["s2", "s3", "s4"] {
+        cache.upsert_remote_item(NAME, &item("a.md", sha)).unwrap();
+        let a = cache.remote_items(NAME).unwrap().remove(0);
+        assert_eq!(a.reason.as_deref(), Some(REASON_RELISTED_KEPT), "{sha}");
+        assert_eq!(a.state, ITEM_STATE_NEEDS_ATTENTION);
+    }
+}
+
+#[test]
+fn only_the_deleted_and_skipped_reasons_mark_an_item_as_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    add(&cache);
+    let mut a = cache.remote_items(NAME).unwrap().remove(0);
+    for (reason, kept) in [
+        (Some(REASON_DELETED_ON_REMOTE), true),
+        (Some(REASON_SKIPPED_KEPT), true),
+        (Some(REASON_RELISTED_KEPT), false),
+        (Some(REASON_READDED_AFTER_DELETE), false),
+        (None, false),
+    ] {
+        a.reason = reason.map(str::to_string);
+        assert_eq!(is_kept_deleted(&a), kept, "{reason:?}");
+    }
+    assert_eq!(
+        REASON_SKIPPED_KEPT,
+        "not indexed from GitHub any more; this cached copy has edits"
+    );
+    assert_eq!(
+        REASON_RELISTED_KEPT,
+        "indexed from GitHub again; the cached copy has edits"
     );
 }

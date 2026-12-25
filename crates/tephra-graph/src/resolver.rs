@@ -15,6 +15,7 @@ use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::model::{is_block_id, is_tephra_block_id, NodeFacts, UnitMetadata};
+use crate::names::GithubNames;
 use crate::EdgeTarget;
 
 /// The full result of a successful [`crate::UnitGraph::resolve_link`]
@@ -368,10 +369,10 @@ pub(crate) fn duplicate_base(stem: &str) -> Option<&str> {
     (!base.is_empty() && !base.ends_with('/')).then_some(base)
 }
 
-/// Bundles the three pieces of [`crate::UnitGraph`] state that
+/// Bundles the four pieces of [`crate::UnitGraph`] state that
 /// resolution reads but never mutates (`nodes`, `stem_index`,
-/// `basename_index`), so [`resolve_in_scope`] and
-/// [`resolve_edge_target`] take one borrow instead of three separate
+/// `basename_index`, `names`), so [`resolve_in_scope`] and
+/// [`resolve_edge_target`] take one borrow instead of four separate
 /// parameters each — kept under clippy's `too_many_arguments` limit
 /// without losing the "plain function over borrowed data" shape the
 /// rest of this module uses. Deliberately does *not* carry
@@ -382,13 +383,16 @@ pub(crate) struct GraphIndex<'a> {
     pub nodes: &'a HashMap<String, NodeFacts>,
     pub stem_index: &'a HashMap<String, HashMap<String, Vec<String>>>,
     pub basename_index: &'a HashMap<String, HashMap<String, Vec<String>>>,
+    pub names: &'a GithubNames,
 }
 
 /// Resolves `target` (already normalized — NFC, extension stripped,
 /// and for a markdown link, percent-decoded and joined relative to
-/// its own directory) against every unit belonging to `scope_source`
-/// only (R4/"no cross-source leakage": a caller must pick the scope
-/// before calling this — it never searches outside the one source
+/// its own directory) against every unit that has a name in
+/// `scope_source` — its own units, and for a GitHub source the files of
+/// a primary local clone too — by the unit's path there, and against
+/// nothing else (R4/"no cross-source leakage": a caller must pick the
+/// scope before calling this — it never searches outside the one source
 /// given).
 ///
 /// Candidate gathering goes through `stem_index`/`basename_index`
@@ -446,8 +450,13 @@ pub(crate) fn resolve_in_scope(
     let mut matches: Vec<(String, usize)> = Vec::new();
     let mut exact = false;
     for id in candidate_ids {
-        if let Some(facts) = index.nodes.get(id) {
-            let stem = normalize_key(strip_markdown_extension(&facts.rel_path));
+        let name = index.nodes.get(id).and_then(|facts| {
+            index
+                .names
+                .in_source(scope_source, &facts.source, &facts.rel_path)
+        });
+        if let Some(name) = name {
+            let stem = normalize_key(strip_markdown_extension(&name));
             let own_key = if by_stem { &stem } else { basename_of(&stem) };
             if own_key == target {
                 exact = true;
@@ -599,6 +608,36 @@ pub(crate) fn resolve_edge_target(
     }
 }
 
+/// [`resolve_in_scope`]'s rule for a bare name, asked about a unit that
+/// may not be indexed yet: would the bare name of `name` (the path of unit
+/// `id` in `scope`) reach `id`, with `moved_from` gone? It does when every
+/// other unit of that bare name has a longer stem.
+pub(crate) fn bare_name_reaches(
+    index: &GraphIndex<'_>,
+    scope: &str,
+    name: &str,
+    id: &str,
+    moved_from: &str,
+) -> bool {
+    let stem = normalize_key(strip_markdown_extension(name));
+    let len = stem.chars().count();
+    index
+        .basename_index
+        .get(scope)
+        .and_then(|m| m.get(basename_of(&stem)))
+        .into_iter()
+        .flatten()
+        .filter(|other| *other != id && *other != moved_from)
+        .filter_map(|other| {
+            let facts = index.nodes.get(other)?;
+            index.names.in_source(scope, &facts.source, &facts.rel_path)
+        })
+        .all(|other| {
+            let other = normalize_key(strip_markdown_extension(&other));
+            duplicate_base(&other).unwrap_or(&other).chars().count() > len
+        })
+}
+
 /// The shortest wikilink target that resolves to the unit `id`, written
 /// the way a user would type it (no extension for a Markdown file, the
 /// file's own case): the bare name when [`resolve_in_scope`] maps it to
@@ -626,6 +665,10 @@ pub(crate) fn shortest_unique_target(graph: &crate::UnitGraph, id: &str) -> Opti
 /// `source`) resolved to the file at `old_rel_path` *before* it was
 /// renamed to `new_id`, judged from the graph as it is after the rename.
 ///
+/// `old_rel_path` is the old file's path in `source` (its GitHub name
+/// when `source` is a GitHub source and the file is in a clone), and
+/// `old_id` its unit id.
+///
 /// It replays [`resolve_in_scope`]'s rule on the pre-rename file set:
 /// the candidates now indexed under `key` (a full stem when `key`
 /// contains `/`, else a basename), without `new_id` (that is the old
@@ -639,6 +682,7 @@ pub(crate) fn old_path_won_before_rename(
     graph: &crate::UnitGraph,
     source: &str,
     old_rel_path: &str,
+    old_id: &str,
     new_id: &str,
     key: &str,
 ) -> bool {
@@ -663,13 +707,17 @@ pub(crate) fn old_path_won_before_rename(
         .and_then(|m| m.get(key))
         .map(|v| v.as_slice())
         .unwrap_or(&[]);
-    let old_id = format!("@{source}:{old_rel_path}");
     others
         .iter()
         .filter(|id| id.as_str() != new_id && id.as_str() != old_id)
         .filter_map(|id| graph.nodes.get(id))
-        .all(|facts| {
-            normalize_key(strip_markdown_extension(&facts.rel_path))
+        .filter_map(|facts| {
+            graph
+                .names
+                .in_source(source, &facts.source, &facts.rel_path)
+        })
+        .all(|name| {
+            normalize_key(strip_markdown_extension(&name))
                 .chars()
                 .count()
                 > old_len

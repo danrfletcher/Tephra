@@ -577,6 +577,8 @@ impl Cache {
                 [name],
             )?;
             self.conn
+                .execute("DELETE FROM local_clones WHERE source = ?1", [name])?;
+            self.conn
                 .execute("DELETE FROM sources WHERE id = ?1", [row.id])?;
         }
         Ok(())
@@ -589,7 +591,10 @@ impl Cache {
     /// commits it; an error rolls everything `f` wrote back. If this
     /// connection is already inside a transaction, `f` simply joins it and
     /// the caller's transaction decides.
-    fn in_write_tx<T>(&self, f: impl FnOnce() -> Result<T, CacheError>) -> Result<T, CacheError> {
+    pub(crate) fn in_write_tx<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, CacheError>,
+    ) -> Result<T, CacheError> {
         if !self.conn.is_autocommit() {
             return f();
         }
@@ -618,8 +623,9 @@ impl Cache {
     /// - renames the row to the sentinel `__tephra_tombstone__<id>`, which
     ///   frees `UNIQUE(name)`: a new source of the old name can be
     ///   registered the next instant;
-    /// - deletes its `scan_state` row and its `promoted_roots` rows (as
-    ///   parent or as promoted child, as [`Cache::delete_source`] does).
+    /// - deletes its `scan_state` row, its `local_clones` rows and its
+    ///   `promoted_roots` rows (as parent or as promoted child, as
+    ///   [`Cache::delete_source`] does).
     ///
     /// From then on every reader skips the source: [`Cache::list_sources`],
     /// [`Cache::get_source`], [`Cache::sources_with_unfinished_scan`],
@@ -647,6 +653,8 @@ impl Cache {
                 "DELETE FROM promoted_roots WHERE source = ?1 OR parent = ?1",
                 [name],
             )?;
+            self.conn
+                .execute("DELETE FROM local_clones WHERE source = ?1", [name])?;
             Ok(Some(row.id))
         })
     }

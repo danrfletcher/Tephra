@@ -26,6 +26,8 @@
 //!   [`EdgeTarget`]) and [`UnitGraph`] itself, plus its query-side
 //!   methods ([`UnitGraph::get_backlinks`]/[`UnitGraph::get_forward_links`]/
 //!   [`UnitGraph::get_edges`]).
+//! - `names`: every name a unit is found under, its GitHub names in
+//!   other sources included.
 //! - [`resolver`]: target resolution — [`UnitGraph::resolve_link`]
 //!   and the shared in-source matching rule (E4) edge-building also
 //!   uses.
@@ -36,6 +38,7 @@
 
 mod ingest;
 mod model;
+mod names;
 mod resolver;
 
 pub use ingest::{ChangeNotification, GraphError, UnitFacts};

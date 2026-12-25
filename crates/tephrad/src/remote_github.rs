@@ -46,6 +46,7 @@ use tephra_remote::github::{
 };
 use tephra_remote::{AdapterOptions, Clock, Conditional, RemoteError};
 
+use crate::clones::{is_suspended, mark_offline, skipped_repo, SkippedRepoWire};
 use crate::file_kind::{kind_from_name, MAX_INDEXED_BYTES};
 use crate::registry::{
     check_source_name, retry_cache_on_busy, DaemonEvent, RegistryError, SourceChange,
@@ -120,7 +121,7 @@ pub struct RemoteHub {
     pub(crate) store: Arc<dyn CredentialStore>,
     options: AdapterOptions,
     pub(crate) clock: Arc<dyn Clock>,
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     /// How often a waiting poller looks at the clock. Real time, whatever
     /// the clock is: a poll is due when the CLOCK says so (a test moves a
     /// fake clock), and this only bounds how late it notices.
@@ -150,6 +151,7 @@ pub struct RemoteHub {
     /// How often the eviction pass looks at the clock. Real time, whatever
     /// the clock is (see `poll_tick`).
     pub(crate) evict_tick: Duration,
+    pub(crate) clone_tick: Duration,
     /// The git program the clone's pass runs (PR-9): `git` on the path, or a
     /// test's recording wrapper.
     pub(crate) git_program: PathBuf,
@@ -260,6 +262,7 @@ impl RemoteHub {
             limit_saver: None,
             idle_secs: tephra_cache::DEFAULT_IDLE_SECS,
             evict_tick: crate::remote::evict::DEFAULT_EVICT_TICK,
+            clone_tick: crate::clones::DEFAULT_CLONE_TICK,
             git_program: PathBuf::from("git"),
             clone_locks: Mutex::new(HashMap::new()),
             clone_watchers: Mutex::new(HashMap::new()),
@@ -346,6 +349,12 @@ impl RemoteHub {
         self
     }
 
+    /// How often the clone checker runs a pass (default 60 s).
+    pub fn with_clone_tick(mut self, tick: Duration) -> Self {
+        self.clone_tick = tick;
+        self
+    }
+
     /// How often the eviction pass looks at the clock (default 30 s).
     pub fn with_evict_tick(mut self, tick: Duration) -> Self {
         self.evict_tick = tick;
@@ -420,7 +429,8 @@ pub struct RemoteAddWire {
     pub status: String,
     pub index_done: usize,
     pub index_total: usize,
-    /// The repos listed (a whole-account add only; left out for one repo).
+    /// The repos listed, less those with a local clone (a whole-account
+    /// add only; left out for one repo).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repos: Option<usize>,
     /// The repos a whole-account add left out, each `needs_attention` with
@@ -440,6 +450,10 @@ pub struct RemoteAddWire {
     /// under this name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promoted: Option<crate::rpc::backend::RemotePromoteWire>,
+    /// The repo this add left out because it has a local clone, with where
+    /// the clone is: the source is then suspended. Left out when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_repos: Vec<SkippedRepoWire>,
 }
 
 /// The remote part of one `source.list` row.
@@ -471,6 +485,8 @@ pub struct RemoteListing {
     /// its row: its scope and its count. `None` for a single repo or
     /// folder.
     pub whole: Option<WholeListing>,
+    /// The repos left out of a GitHub source for a local clone, by `repo`.
+    pub skipped_repos: Vec<SkippedRepoWire>,
 }
 
 /// The scope and the count of a whole-account source's `source.list` row.
@@ -645,6 +661,7 @@ impl SourceRegistry {
     pub fn set_remote_hub(self: &Arc<Self>, hub: Arc<RemoteHub>) {
         let _ = hub.registry.set(Arc::downgrade(self));
         if self.remote.set(hub.clone()).is_ok() {
+            self.start_clone_checker(&hub);
             // The cache cap is enforced from here on (PR-8).
             self.start_eviction(hub);
         }
@@ -734,6 +751,9 @@ impl SourceRegistry {
             }
         }
         self.ensure_name_free(name)?;
+        // tephra-6: a clone made since the last check is found before
+        // anything is decided. No lock is held here.
+        self.run_clone_check_for_add();
         // PR-12: a repo a whole-account source covers is promoted out of it
         // under this name. Decided from the cache, before any request.
         if let Some(done) = self.covered_github_add(name, &repo, branch)? {
@@ -761,9 +781,15 @@ impl SourceRegistry {
             }
         }
 
-        // 2. The repository, the branch and the tree at one commit.
+        // 2. The repository, the branch and the tree at one commit. A repo
+        // with a local clone (tephra-6) is not listed: the source is stored
+        // suspended.
         let adapter = hub.adapter.clone();
-        let (branch_name, commit, etag, tree, account) = self.runtime.block_on(async {
+        let skipped = {
+            let cache = self.cache.lock().unwrap();
+            cache.is_skipped(repo.owner(), repo.name())?
+        };
+        let (branch_name, commit, etag, tree, account, spelled) = self.runtime.block_on(async {
             let info = adapter
                 .get_repo(&repo)
                 .await
@@ -774,6 +800,7 @@ impl SourceRegistry {
             // failure here changes nothing about the add, and the account
             // stays unknown.
             let account = adapter.whoami().await.ok().map(|u| u.login);
+            let spelled = info.full_name.clone();
             let branch_name = branch.map_or(info.default_branch, str::to_string);
             let head = match adapter.poll_ref(&repo, &branch_name, None).await {
                 Ok(Conditional::Modified(head)) => head,
@@ -784,47 +811,103 @@ impl SourceRegistry {
                 }
                 // A repository with no commit: 0 files, nothing to index.
                 Err(RemoteError::Unexpected { status: 409 }) => {
-                    return Ok((branch_name, String::new(), None, Vec::new(), account))
+                    return Ok((
+                        branch_name,
+                        String::new(),
+                        None,
+                        Vec::new(),
+                        account,
+                        spelled,
+                    ))
                 }
                 Err(e) => return Err(refuse_remote(e, &repo, Some(&branch_name))),
             };
+            if skipped {
+                return Ok((
+                    branch_name,
+                    String::new(),
+                    None,
+                    Vec::new(),
+                    account,
+                    spelled,
+                ));
+            }
             let tree = full_tree(&*adapter, &repo, &head.sha)
                 .await
                 .map_err(|e| refuse_remote(e, &repo, Some(&branch_name)))?;
-            Ok::<_, RegistryError>((branch_name, head.sha, head.etag, tree.entries, account))
+            Ok::<_, RegistryError>((
+                branch_name,
+                head.sha,
+                head.etag,
+                tree.entries,
+                account,
+                spelled,
+            ))
         })?;
 
         // 3. The listing, as rows: a symlink and a submodule by name only.
         let listed = tree_items(&tree);
-        let items: Vec<NewRemoteItem<'_>> = listed.iter().map(TreeItem::as_new).collect();
-        let files = items.len();
-        {
+        let mut items: Vec<NewRemoteItem<'_>> = listed.iter().map(TreeItem::as_new).collect();
+        let (files, commit, mut primary) = {
             let cache = self.cache.lock().unwrap();
             // PR-12: a whole-account source stored while this repo was
             // listed may cover it now. The repo is then in exactly one
             // source: this add is refused, and adding it again promotes it.
             Self::ensure_not_covered_now(&cache, &repo, &branch_name)?;
+            // A clone may have come or gone while GitHub answered.
+            let primary = skipped_repo(&cache, repo.owner(), repo.name())?;
+            let empty = skipped || primary.is_some();
+            let (commit, etag) = if empty {
+                items.clear();
+                (String::new(), None)
+            } else {
+                (commit, etag)
+            };
+            let now = now_secs(&*hub.clock);
             let new = NewRemoteSource {
                 name,
                 kind: GITHUB_KIND,
                 target: &repo.full_name(),
                 branch: Some(&branch_name),
                 cursor: &encode_cursor(&commit, etag.as_deref()),
-                now: now_secs(&*hub.clock),
+                now,
             };
             retry_cache_on_busy(&self.gate, || {
-                cache.add_remote_source_for(&new, &items, MAX_INDEXED_BYTES, account.as_deref())
+                cache.add_remote_source_for(&new, &items, MAX_INDEXED_BYTES, account.as_deref())?;
+                // Stored suspended: nothing to index, and the poller reads
+                // the tree once no clone is left.
+                if empty {
+                    cache.set_remote_index_complete(name, true, now)?;
+                    cache.set_remote_status(name, STATUS_ACTIVE, None, None)?;
+                }
+                Ok(())
             })?;
-        }
+            (items.len(), commit, primary)
+        };
         tracing::info!(source = %name, repo = %repo.full_name(), branch = %branch_name, files, "remote source added");
 
         // 4. Tell the clients, then read the text in the background.
         self.announce_sources_changed(vec![SourceChange::new(SourceChangeKind::Added, name)]);
-        self.spawn_remote_index(name);
+        if let Some(primary) = &mut primary {
+            primary.repo = spelled;
+            mark_offline(primary);
+        } else if !skipped {
+            self.spawn_remote_index(name);
+        }
         self.spawn_remote_poll(name);
-        let progress = {
+        let (status, progress) = {
             let cache = self.cache.lock().unwrap();
-            cache.remote_index_progress(name, MAX_INDEXED_BYTES)?
+            (
+                cache
+                    .remote_source(name)?
+                    .map_or_else(|| STATUS_ACTIVE.to_string(), |r| r.status),
+                cache.remote_index_progress(name, MAX_INDEXED_BYTES)?,
+            )
+        };
+        let status = if skipped || primary.is_some() {
+            status
+        } else {
+            STATUS_INDEXING.to_string()
         };
         Ok(RemoteAddWire {
             name: name.to_string(),
@@ -833,7 +916,7 @@ impl SourceRegistry {
             branch: branch_name,
             commit,
             files,
-            status: STATUS_INDEXING.to_string(),
+            status,
             index_done: progress.done,
             index_total: progress.total,
             repos: None,
@@ -841,6 +924,7 @@ impl SourceRegistry {
             adopted: None,
             not_adopted: None,
             promoted: None,
+            skipped_repos: primary.into_iter().collect(),
         })
     }
 
@@ -1082,15 +1166,45 @@ impl SourceRegistry {
                 DriveHolds::default()
             },
             whole,
+            skipped_repos: skipped_listing(cache, source),
         })
     }
+}
+
+/// The skipped repos a GitHub source's `source.list` row names, sorted by
+/// `repo`: for a whole account, those its repo rows list (in GitHub's
+/// spelling); for a one-repo or repo-folder source, its own repo if it is
+/// suspended. Empty for any other source. `offline` is not final: the caller
+/// looks at the disk once the cache connection is closed.
+fn skipped_listing(cache: &Cache, source: &RemoteSourceRow) -> Vec<SkippedRepoWire> {
+    if source.kind != GITHUB_KIND {
+        return Vec::new();
+    }
+    let repos: Vec<(String, String)> = if source.target == WHOLE_ACCOUNT_TARGET {
+        cache
+            .remote_account_repos(&source.name)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.owner, r.repo))
+            .collect()
+    } else {
+        RepoRef::parse(&source.target)
+            .map(|r| vec![(r.owner().to_string(), r.name().to_string())])
+            .unwrap_or_default()
+    };
+    let mut skipped: Vec<SkippedRepoWire> = repos
+        .iter()
+        .filter_map(|(owner, repo)| skipped_repo(cache, owner, repo).ok().flatten())
+        .collect();
+    skipped.sort_by(|a, b| a.repo.cmp(&b.repo));
+    skipped
 }
 
 /// The scope and count of `source` when it is a whole-account GitHub source
 /// (`target` `@account`) or a whole-Drive source (`@drive`), else `None`.
 /// The switches come from the source's `remote_source_options` row (all on
-/// when it has none); the count is the repos of its last listing (GitHub)
-/// or the folders its items sit in (Drive).
+/// when it has none); the count is the repos of its last listing that are
+/// not skipped (GitHub) or the folders its items sit in (Drive).
 fn whole_listing(cache: &Cache, source: &RemoteSourceRow) -> Option<WholeListing> {
     const SEP: &str = " · ";
     let options = cache.remote_source_options(&source.name).ok().flatten();
@@ -1341,6 +1455,10 @@ impl IndexJob {
             return self.index_account(&source).await;
         }
         let repo = RepoRef::parse(&source.target).map_err(|e| e.to_string())?;
+        // A suspended source reads nothing (tephra-6).
+        if self.is_suspended().await? {
+            return Ok(PassEnd::Stopped);
+        }
         // A run after a stop starts on a source that says `offline` or
         // `auth_required`: its first good read puts `indexing` back.
         if source.status == STATUS_OFFLINE || source.status == STATUS_AUTH_REQUIRED {
@@ -1355,7 +1473,13 @@ impl IndexJob {
             let Some(sha) = item.sha.clone() else {
                 continue;
             };
-            let bytes = match self.read_blob(&repo, &sha).await {
+            let read = self.read_blob(&repo, &sha).await;
+            // A clone found while the read waited: nothing of it is stored,
+            // no error either, and nothing more is asked for.
+            if self.is_suspended().await? {
+                return Ok(PassEnd::Stopped);
+            }
+            let bytes = match read {
                 Ok(bytes) => bytes,
                 Err(ReadStop::Gone) => {
                     let path = item.path.clone();
@@ -1403,6 +1527,15 @@ impl IndexJob {
         .await?;
         self.announce();
         Ok(PassEnd::Done)
+    }
+
+    /// The source's repo has a local clone.
+    async fn is_suspended(&self) -> Result<bool, String> {
+        self.db(|c, n| match c.remote_source(n)? {
+            Some(source) => is_suspended(c, &source),
+            None => Ok(false),
+        })
+        .await
     }
 
     /// Records why the pass stops (the status and its reason) and tells the
@@ -1518,25 +1651,33 @@ pub(crate) enum ReadStop {
 }
 
 /// Writes the rows of one file from its bytes, or notes it is an LFS
-/// pointer and keeps it by name. The file's rows go in ONE transaction: a
-/// reader sees the file as it was or whole, and a kill leaves no unit with
-/// a content hash and part of its rows. Shared by the one-repo indexer and
-/// the account indexer.
+/// pointer and keeps it by name. Nothing is written unless the file still
+/// has its `remote_items` row (a skipped repo's are gone) and that row is not
+/// a kept edited copy. The file's rows go in ONE transaction: a reader sees
+/// the file as it was or whole, and a kill leaves no unit with a content
+/// hash and part of its rows. Shared by the one-repo indexer and the account
+/// indexer.
 pub(crate) fn write_file(
     cache: &Cache,
     name: &str,
     path: &str,
     bytes: &[u8],
 ) -> Result<(), tephra_cache::CacheError> {
-    if is_lfs_pointer(bytes) {
-        return cache.set_remote_item_reason(name, path, Some(REASON_LFS_POINTER));
-    }
     let Some(row) = cache.get_source(name)? else {
         return Ok(());
     };
     let tx = cache.connection().unchecked_transaction()?;
-    crate::scan::write_remote_unit(cache, row.id, path, bytes)
-        .map_err(crate::scan::cache_error_of)?;
+    match cache.remote_item_reason(name, path)? {
+        None => return Ok(()),
+        Some(reason) if tephra_cache::is_kept_reason(reason.as_deref()) => return Ok(()),
+        Some(_) => {}
+    }
+    if is_lfs_pointer(bytes) {
+        cache.set_remote_item_reason(name, path, Some(REASON_LFS_POINTER))?;
+    } else {
+        crate::scan::write_remote_unit(cache, row.id, path, bytes)
+            .map_err(crate::scan::cache_error_of)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1601,5 +1742,71 @@ mod tests {
     fn hhmm_is_utc_wall_time() {
         assert_eq!(hhmm_utc(0), "00:00 UTC");
         assert_eq!(hhmm_utc(13 * 3600 + 7 * 60 + 59), "13:07 UTC");
+    }
+
+    #[test]
+    fn a_file_is_written_only_while_its_item_row_stands_and_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+        let item = |path: &'static str| tephra_cache::NewRemoteItem {
+            revision: None,
+            path,
+            kind: "prose",
+            sha: "abc",
+            size: Some(5),
+            file_id: None,
+        };
+        let id = cache
+            .add_remote_source(
+                &tephra_cache::NewRemoteSource {
+                    name: "one",
+                    kind: "github",
+                    target: "dan/repo",
+                    branch: Some("main"),
+                    cursor: "c",
+                    now: 1,
+                },
+                &[item("a.md"), item("kept.md")],
+                MAX_INDEXED_BYTES,
+            )
+            .unwrap();
+        cache
+            .set_remote_item_reason(
+                "one",
+                "kept.md",
+                Some(tephra_cache::REASON_DELETED_ON_REMOTE),
+            )
+            .unwrap();
+        let pointer: &[u8] =
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 12\n";
+        let hashed = |path: &str| {
+            cache
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM units \
+                     WHERE source_id = ?1 AND rel_path = ?2 AND hash IS NOT NULL",
+                    rusqlite::params![id, path],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let reason = |path: &str| cache.remote_item_reason("one", path).unwrap();
+
+        // The item row is gone (the repo was skipped).
+        write_file(&cache, "one", "gone.md", b"# x\n").unwrap();
+        assert_eq!((hashed("gone.md"), reason("gone.md")), (0, None));
+        // A kept edited copy keeps its reason, LFS pointer or not.
+        for bytes in [b"# x\n".as_slice(), pointer] {
+            write_file(&cache, "one", "kept.md", bytes).unwrap();
+            assert_eq!(hashed("kept.md"), 0);
+            assert_eq!(
+                reason("kept.md"),
+                Some(Some(tephra_cache::REASON_DELETED_ON_REMOTE.to_string()))
+            );
+        }
+        write_file(&cache, "one", "a.md", b"# x\n").unwrap();
+        assert_eq!(hashed("a.md"), 1);
+        write_file(&cache, "one", "a.md", pointer).unwrap();
+        assert_eq!(reason("a.md"), Some(Some(REASON_LFS_POINTER.to_string())));
     }
 }

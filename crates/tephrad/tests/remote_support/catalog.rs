@@ -16,7 +16,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tephra_cache::{Cache, NewRemoteItem, NewRemoteSource};
+use tephra_cache::{Cache, LocalCloneRow, NewRemoteItem, NewRemoteSource, SourceStatus};
 use tephra_remote::testing::GithubLimit;
 
 use super::world::{World, DRIVE_FOLDER, DRIVE_SOURCE, GITHUB_SOURCE};
@@ -67,6 +67,10 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario {
             name: "whole sources",
             run: whole_sources,
+        },
+        Scenario {
+            name: "skipped repo",
+            run: skipped_repo,
         },
         Scenario {
             name: "adopted",
@@ -471,6 +475,42 @@ fn whole_sources() -> Run {
         "all-drive",
         WHILE_INDEXING,
     ));
+    Run {
+        samples: out,
+        world: w,
+    }
+}
+
+/// The row of a whole GitHub account that leaves a repo out for a local
+/// clone. The local source and its clone are seeded at a fixed path that does
+/// not exist, so the sample reads the same in every run and shows
+/// `offline: true`.
+fn skipped_repo() -> Run {
+    let w = World::start();
+    seed_whole(
+        &w,
+        ("gh", "github", "@account"),
+        &[],
+        "INSERT INTO remote_source_options (source, account, include_orgs, include_forks) \
+         VALUES ('gh', 'danrfletcher', 1, 1); \
+         INSERT INTO remote_account_repos (source, owner, repo) VALUES \
+         ('gh', 'danrfletcher', 'atlas'), ('gh', 'danrfletcher', 'tephra');",
+    );
+    let cache = Cache::open(&w.d.cache_path).expect("open the cache");
+    cache
+        .register_source("dev", "/data/dev", SourceStatus::Active)
+        .expect("a local source");
+    cache
+        .insert_local_clone(&LocalCloneRow {
+            source: "dev".to_string(),
+            rel_path: "atlas".to_string(),
+            owner: "danrfletcher".to_string(),
+            repo: "atlas".to_string(),
+            is_worktree: false,
+        })
+        .expect("a clone");
+    drop(cache);
+    let out = vec![row(&w, "source.list row: github, skipped repo", "gh")];
     Run {
         samples: out,
         world: w,

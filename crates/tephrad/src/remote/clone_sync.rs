@@ -43,6 +43,7 @@ use tephra_cache::{
     STATUS_AUTH_REQUIRED, STATUS_NEEDS_ATTENTION, STATUS_OFFLINE,
 };
 
+use crate::clones::is_suspended;
 use crate::ignore::IgnoreRules;
 use crate::registry::{retry_cache_on_busy, DaemonEvent};
 use crate::remote::clone_state::{
@@ -428,12 +429,17 @@ pub(crate) fn ensure_watch(ctx: &CloneCtx, runtime: &tokio::runtime::Handle) {
         return;
     }
     // A folder of a repo has no clone slot (E8): nothing in its directory
-    // is watched as a clone.
-    let is_folder = Cache::open(&ctx.cache_path)
-        .ok()
-        .and_then(|cache| cache.remote_source(&ctx.name).ok().flatten())
-        .is_some_and(|source| source.subpath.is_some());
-    if is_folder {
+    // is watched as a clone. Nor is the clone of a suspended source.
+    let left_alone = Cache::open(&ctx.cache_path).ok().is_some_and(|cache| {
+        cache
+            .remote_source(&ctx.name)
+            .ok()
+            .flatten()
+            .is_some_and(|source| {
+                source.subpath.is_some() || !matches!(is_suspended(&cache, &source), Ok(false))
+            })
+    });
+    if left_alone {
         return;
     }
     let mut watchers = hub.clone_watchers.lock().unwrap_or_else(|p| p.into_inner());

@@ -27,6 +27,10 @@
 //! read it is refused as `file changed, try again` (E3): the line the caller
 //! meant may not be the line it is now.
 //!
+//! A file of a repo with a local clone is refused as
+//! `skipped_local_primary` (tephra-6), before any request and again right
+//! before the commit.
+//!
 //! After a write the index holds the new text, and the item the new blob
 //! (GitHub) or revision (Drive), in the same transaction: the answer to the
 //! next call, a backlink query and a search all see the ID at once. A file
@@ -79,6 +83,19 @@ pub(crate) fn ensure(
         return None;
     }
     Some(Run::begin(reg, rng, unit, source, rel_path, target).and_then(Run::go))
+}
+
+/// Refuses a file of a repo with a local clone (`skipped_local_primary`).
+fn refuse_skipped(
+    cache: &Cache,
+    source: &RemoteSourceRow,
+    rel_path: &str,
+) -> Result<(), BlockIdError> {
+    match crate::clones::refusal(cache, source, rel_path) {
+        Ok(None) => Ok(()),
+        Ok(Some(message)) => Err(refused(message)),
+        Err(e) => Err(refused(e.to_string())),
+    }
 }
 
 /// Where one GitHub file is: see [`Run::github_place`].
@@ -140,6 +157,8 @@ impl<'a> Run<'a> {
                 "source \"{source}\" is being removed: its files cannot be written"
             )));
         }
+        // Before the item lookups: a skipped repo has no items.
+        refuse_skipped(&cache, &src, rel_path)?;
         let (unit_row, item) = look(&cache, &src, source, source_id, unit, rel_path, target)?;
         Ok(Run {
             reg,
@@ -454,6 +473,8 @@ impl<'a> Run<'a> {
         let Decision::Write { id, new_content } = &decision else {
             return Ok(decision);
         };
+        // A clone may have been stored while the file was read.
+        refuse_skipped(&self.cache, &self.source, self.rel_path)?;
         let message = format!("Tephra: add block ID ^{id} to {}", printable(path));
         let made = self
             .hub

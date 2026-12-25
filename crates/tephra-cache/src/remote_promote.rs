@@ -141,6 +141,9 @@ pub enum RemotePromoteError {
     NoSuchRepo(String),
     /// The parent has no item in the folder of a repo (GitHub, PR-10).
     NoSuchFolder(String),
+    /// The repo `owner/repo` has a local clone, which is the primary copy
+    /// ([`Cache::is_skipped`]).
+    SkippedLocalPrimary(String),
 }
 
 impl fmt::Display for RemotePromoteError {
@@ -162,6 +165,7 @@ impl fmt::Display for RemotePromoteError {
             }
             RemotePromoteError::NoSuchRepo(r) => write!(f, "the account has no repo \"{r}\""),
             RemotePromoteError::NoSuchFolder(p) => write!(f, "there is no folder \"{p}\""),
+            RemotePromoteError::SkippedLocalPrimary(r) => write!(f, "{r} has a local clone"),
         }
     }
 }
@@ -492,6 +496,13 @@ impl Cache {
             let Some((branch, head)) = row else {
                 return Err(RemotePromoteError::NoSuchRepo(new.prefix.to_string()));
             };
+            // Looked at here too: a clone can be stored after the caller's
+            // own check.
+            if self.is_skipped(owner, repo)? {
+                return Err(RemotePromoteError::SkippedLocalPrimary(format!(
+                    "{owner}/{repo}"
+                )));
+            }
             match sub {
                 None => {
                     conn.execute(

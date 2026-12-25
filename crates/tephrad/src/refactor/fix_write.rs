@@ -64,7 +64,7 @@
 //! A file that is deleted or renamed away mid-fix gives
 //! [`WriteStatus::NotFound`]; no temp file is left behind on any path.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -77,7 +77,8 @@ use tephra_graph::Edge;
 
 use super::{
     apply_changes_to_content, compute_changes, compute_fix_changes, compute_fix_changes_qualifying,
-    compute_move_changes, AtomicFs, LinkChange, MoveRewrite, RealFs, RefactorEngine,
+    compute_listed_changes, compute_move_changes, AtomicFs, LinkChange, MoveRewrite, RealFs,
+    RefactorEngine,
 };
 use crate::file_lock;
 
@@ -208,9 +209,28 @@ pub enum RewriteMode {
     /// [`compute_move_changes`]: the links of a file after the file they
     /// name moved to another source (G6).
     Move(MoveRewrite),
+    /// `rest`, except for the links listed in `links` (by linking unit
+    /// and raw text): those whose scope is a GitHub source, written as
+    /// [`crate::fix::github_forms`] says (tephra-6).
+    GithubForm {
+        links: BTreeMap<(String, String), String>,
+        rest: Box<RewriteMode>,
+    },
 }
 
 impl RewriteMode {
+    /// This mode with the GitHub-form links `links` written as listed.
+    pub fn with_github_forms(self, links: BTreeMap<(String, String), String>) -> Self {
+        if links.is_empty() {
+            self
+        } else {
+            RewriteMode::GithubForm {
+                links,
+                rest: Box::new(self),
+            }
+        }
+    }
+
     /// The span changes this mode implies for `edges`, found in
     /// `contents` (the current text of each linking file). Pure. The one
     /// place that picks the function behind a mode, for the writer here
@@ -231,6 +251,17 @@ impl RewriteMode {
             }
             RewriteMode::Manual => compute_changes(edges, contents, old_path, new_path),
             RewriteMode::Move(rewrite) => compute_move_changes(edges, contents, rewrite),
+            RewriteMode::GithubForm { links, rest } => {
+                let others: Vec<Edge> = edges
+                    .iter()
+                    .filter(|e| !links.contains_key(&(e.from.clone(), e.to_raw.clone())))
+                    .cloned()
+                    .collect();
+                let mut out = rest.changes(&others, contents, old_path, new_path);
+                out.extend(compute_listed_changes(edges, contents, links));
+                out.sort_by_key(|c| (c.file.clone(), c.line, c.byte_start));
+                out
+            }
         }
     }
 }

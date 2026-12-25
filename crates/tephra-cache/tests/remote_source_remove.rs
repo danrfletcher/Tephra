@@ -14,9 +14,16 @@ use tephra_cache::{
 
 /// Tables that have a `source` column and are not the remote's: the link
 /// fixes (`pending_fixes`, `promoted_roots`) are the vault's history and
-/// stay when a source goes, and `held_renames` holds the files a local
-/// watcher saw vanish (a remote source has no watcher).
-const NOT_REMOTE: [&str; 3] = ["pending_fixes", "promoted_roots", "held_renames"];
+/// stay when a source goes, `held_renames` holds the files a local
+/// watcher saw vanish (a remote source has no watcher), and
+/// `local_clones` names folders of local sources (a remote source has no
+/// folder that could be a clone).
+const NOT_REMOTE: [&str; 4] = [
+    "pending_fixes",
+    "promoted_roots",
+    "held_renames",
+    "local_clones",
+];
 
 fn seed_remote(cache: &Cache, name: &str, kind: &str) {
     cache
@@ -431,6 +438,34 @@ fn a_github_source_has_the_clone_count_the_source_list_shows_and_nothing_else() 
             needs_attention: 0
         }
     );
+}
+
+#[test]
+fn a_github_copy_kept_with_edits_when_its_repo_was_skipped_is_unsent_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    cache
+        .connection()
+        .execute_batch(
+            "INSERT INTO sources (name, path, status) VALUES ('g', 'remote:g', 'active');
+             INSERT INTO remote_sources (name, kind, target, created_at) VALUES ('g', 'github', 'o/r', 1);",
+        )
+        .unwrap();
+    // The reason while the repo is skipped, and the one after its release.
+    for (path, reason) in [
+        ("a.md", tephra_cache::REASON_SKIPPED_KEPT),
+        ("b.md", tephra_cache::REASON_RELISTED_KEPT),
+    ] {
+        cache
+            .connection()
+            .execute(
+                "INSERT INTO remote_items (source, path, kind, state, reason) \
+                 VALUES ('g', ?1, 'prose', 'needs_attention', ?2)",
+                [path, reason],
+            )
+            .unwrap();
+    }
+    assert_eq!(unsent(&cache, "g").needs_attention, 2);
 }
 
 #[test]

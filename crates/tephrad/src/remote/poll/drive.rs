@@ -39,8 +39,8 @@ use std::sync::Arc;
 use tephra_cache::{
     is_kept_deleted, is_text_item_kind, pin_covers, Cache, CacheError, NewFixLog, PollState,
     RemoteItemRow, RemotePin, RemoteSourceRow, ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_NOT_PUSHED,
-    ITEM_STATE_PENDING_UPLOAD, ITEM_STATE_REMOTE, STATUS_ACTIVE, STATUS_AUTH_REQUIRED,
-    STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
+    ITEM_STATE_PENDING_UPLOAD, ITEM_STATE_REMOTE, REASON_DELETED_ON_REMOTE, STATUS_ACTIVE,
+    STATUS_AUTH_REQUIRED, STATUS_NEEDS_ATTENTION, STATUS_OFFLINE, STATUS_SYNCING,
 };
 use tephra_remote::drive::{Change, DriveFile};
 use tephra_remote::RemoteError;
@@ -506,7 +506,7 @@ fn apply_plan(
                 )
             );
         if unsent {
-            cache.keep_deleted_remote_item(name, path)?;
+            cache.keep_deleted_remote_item(name, path, REASON_DELETED_ON_REMOTE)?;
         } else {
             cache.delete_remote_item(name, path)?;
             if !matches!(state, None | Some(ITEM_STATE_REMOTE)) {

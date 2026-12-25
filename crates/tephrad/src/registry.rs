@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tephra_cache::{Cache, CacheError, SourceRow, SourceStatus};
 
 use crate::catch_up::{self, BootHooks};
-use crate::ignore::IgnoreRules;
+use crate::ignore::{is_google_drive_folder, IgnoreRules};
 use crate::local_scan::{JobOutcome, ScanJob, ScanPool};
 use crate::purge::{self, PurgeBatchHook, PurgeLimits, PurgeOutcome, PurgeQueue};
 use crate::rename_detect::{self, RenameFixer, RenamePool, SourceRenames};
@@ -136,6 +136,10 @@ pub enum RegisterError {
         with: String,
         reason: ConflictReason,
     },
+    /// The root is Google Drive's own folder, or inside it (G17).
+    GoogleDriveFolder {
+        path: PathBuf,
+    },
 }
 
 impl fmt::Display for RegisterError {
@@ -163,6 +167,7 @@ impl fmt::Display for RegisterError {
             RegisterError::Conflict { with, reason } => {
                 write!(f, "conflicts with existing source \"{with}\": {reason}")
             }
+            RegisterError::GoogleDriveFolder { path } => f.write_str(&google_drive_refusal(path)),
         }
     }
 }
@@ -184,11 +189,22 @@ impl RegisterError {
                 ..
             } => "is_a_source_root",
             RegisterError::Conflict { .. } => "nested_source",
+            RegisterError::GoogleDriveFolder { .. } => "google_drive_folder",
         }
     }
 }
 
 impl std::error::Error for RegisterError {}
+
+/// The sentence of the `google_drive_folder` refusal, the same from
+/// `source.register` and `source.promote`.
+fn google_drive_refusal(path: &Path) -> String {
+    format!(
+        "{} is in Google Drive's own folder, and Tephra reads Drive through its own connection: \
+         use `tephractl source add drive <name> <folder>`",
+        path.display()
+    )
+}
 
 /// Validates a candidate `(name, root)` registration against the
 /// already-registered `existing` sources and a pre-computed `probe`
@@ -206,7 +222,8 @@ impl std::error::Error for RegisterError {}
 /// nonexistent `Source` fixtures in the unit tests below.
 ///
 /// Checked in this order: path validity first (an invalid path is
-/// rejected regardless of what else is registered), then name
+/// rejected regardless of what else is registered), then Google Drive's
+/// own folder ([`is_google_drive_folder`]), then name
 /// duplication (compared without regard to case, like promote and
 /// rename: `BIG` clashes with an active `big`), then the three
 /// path-conflict shapes (exact duplicate,
@@ -223,6 +240,11 @@ pub fn validate_register<'a>(
         return Err(RegisterError::InvalidPath {
             path: root.to_path_buf(),
             reason: probe,
+        });
+    }
+    if is_google_drive_folder(root) {
+        return Err(RegisterError::GoogleDriveFolder {
+            path: root.to_path_buf(),
         });
     }
 
@@ -274,6 +296,8 @@ pub enum PromoteError {
     /// A source already has this name, compared without regard to case
     /// (FR14).
     NameTaken { name: String, with: String },
+    /// The folder is Google Drive's own folder, or inside it (G17).
+    GoogleDriveFolder { path: PathBuf },
 }
 
 impl PromoteError {
@@ -287,6 +311,7 @@ impl PromoteError {
             PromoteError::SourceOffline { .. } => "source_offline",
             PromoteError::InvalidName { .. } => "invalid_name",
             PromoteError::NameTaken { .. } => "name_taken",
+            PromoteError::GoogleDriveFolder { .. } => "google_drive_folder",
         }
     }
 }
@@ -317,6 +342,7 @@ impl fmt::Display for PromoteError {
             PromoteError::NameTaken { name, with } => {
                 write!(f, "the name \"{name}\" is taken by the source \"{with}\"")
             }
+            PromoteError::GoogleDriveFolder { path } => f.write_str(&google_drive_refusal(path)),
         }
     }
 }
@@ -516,7 +542,8 @@ pub fn deepest_owner<'a>(existing: &'a [Source], path: &Path) -> Option<&'a Sour
 /// name of the source the folder is in, the one that gives it up.
 ///
 /// Checked in this order: the folder itself (a file or a path that is
-/// not there: `not_a_folder`; one the OS will not list), whether it is a
+/// not there: `not_a_folder`; one the OS will not list), whether it is
+/// Google Drive's own folder (`google_drive_folder`), whether it is a
 /// registered root (`is_a_source_root`), whether it is inside a source
 /// at all (`not_inside_a_source`), then the name (`invalid_name`, then
 /// `name_taken`, case-insensitively). A folder that already holds a
@@ -540,6 +567,11 @@ pub fn validate_promote(
                 reason: probe,
             })
         }
+    }
+    if is_google_drive_folder(root) {
+        return Err(PromoteError::GoogleDriveFolder {
+            path: root.to_path_buf(),
+        });
     }
     if let Some(src) = existing.iter().find(|s| s.root == root) {
         return Err(PromoteError::IsASourceRoot {
@@ -681,6 +713,9 @@ pub enum RegistryError {
     UnsentWork {
         name: String,
         work: tephra_cache::UnsentWork,
+        /// What git ignores in the source's clone, counted in
+        /// `work.needs_attention` and named in the message.
+        ignored: Vec<String>,
     },
     /// `source.promote`, `source.unpromote` or `source.rename` refused
     /// (E9, `source_indexing`): `source` is a local source whose
@@ -706,9 +741,13 @@ impl fmt::Display for RegistryError {
             RegistryError::Rename(e) => write!(f, "{e}"),
             RegistryError::Fix(m) => write!(f, "{m}"),
             RegistryError::Remote(e) => write!(f, "{e}"),
-            RegistryError::UnsentWork { name, work } => {
-                f.write_str(&crate::remote::remove::unsent_work_message(name, work))
-            }
+            RegistryError::UnsentWork {
+                name,
+                work,
+                ignored,
+            } => f.write_str(&crate::remote::remove::unsent_work_message(
+                name, work, ignored,
+            )),
             RegistryError::Indexing { source, action } => write!(
                 f,
                 "\"{source}\" is still being indexed, so it cannot {action} yet; try again when its indexing has finished"
@@ -1379,6 +1418,8 @@ pub struct SourceRegistry {
     pub(crate) remote: std::sync::OnceLock<Arc<crate::remote_github::RemoteHub>>,
     /// Runs the cache's eviction passes (PR-8). Set with the hub.
     pub(crate) evict: std::sync::OnceLock<Arc<crate::remote::evict::EvictRunner>>,
+    /// The clone checker. Its timer starts with the hub.
+    pub(crate) clones: Arc<crate::clones::CloneChecker>,
     /// Sources whose root exists but the OS won't list (E13: macOS
     /// Full Disk Access not granted). A runtime status only: it is
     /// never written to the `sources` table (whose `status` CHECK
@@ -1551,6 +1592,23 @@ struct WritePause {
     written: HashSet<PathBuf>,
 }
 
+/// Sets `offline` of every skipped repo from the disk: true when the root of
+/// its primary's source cannot be read now, whatever the stored status says.
+/// Each root is read at most once.
+fn mark_unreadable_primaries(
+    rows: &[SourceRow],
+    remotes: &mut HashMap<String, crate::remote_github::RemoteListing>,
+) {
+    let mut unreadable: HashMap<String, bool> = HashMap::new();
+    for skipped in remotes.values_mut().flat_map(|l| &mut l.skipped_repos) {
+        skipped.offline = *unreadable.entry(skipped.source.clone()).or_insert_with(|| {
+            rows.iter()
+                .find(|r| r.name == skipped.source)
+                .is_none_or(|r| std::fs::read_dir(&r.path).is_err())
+        });
+    }
+}
+
 /// One `source.list` row: the stored row plus the runtime
 /// `permission_denied` overlay.
 #[derive(Debug, Clone, PartialEq)]
@@ -1658,7 +1716,13 @@ impl SourceRegistry {
                 purge::purge_tombstone(&cache, &gate, source_id, limits, stop, hook.as_ref())
             }))
         };
+        let clones = Arc::new(crate::clones::CloneChecker::new(
+            Arc::clone(&cache),
+            Arc::clone(&gate),
+            events_tx.clone(),
+        ));
         Ok(SourceRegistry {
+            clones,
             cache,
             cache_path,
             gate,
@@ -2258,7 +2322,9 @@ impl SourceRegistry {
     /// when `name` is not promoted (a normal source, an unknown name, or
     /// one already unregistered): nothing was done and the caller
     /// unregisters it the plain way. A refusal of the unpromote (the
-    /// parent is offline) is an error and changes nothing.
+    /// parent is offline) is an error and changes nothing, except
+    /// `skipped_local_primary` (tephra-6): a suspended child cannot be
+    /// folded back, so it answers `Ok(false)` and is removed the plain way.
     pub fn unregister_promoted(
         &self,
         name: &str,
@@ -2272,6 +2338,12 @@ impl SourceRegistry {
             // Another call unpromoted it between the check and here.
             Err(RegistryError::NotFound(_))
             | Err(RegistryError::Unpromote(UnpromoteError::NotPromoted { .. })) => Ok(false),
+            // It is the last check of an unpromote: every other refusal
+            // has had its say.
+            Err(RegistryError::Remote(crate::remote_github::RemoteAddError::Refused {
+                reason: crate::remote::reasons::SKIPPED_LOCAL_PRIMARY,
+                ..
+            })) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -2843,6 +2915,7 @@ impl SourceRegistry {
             job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.purge.request_stop();
+        self.clones.stop();
     }
 
     /// [`SourceRegistry::begin_shutdown`], then joins the scan workers and
@@ -2894,10 +2967,12 @@ impl SourceRegistry {
     /// source whose initial scan has not finished, the live
     /// `(index_done, index_total)` counters. Like [`SourceRegistry::list`]
     /// it reads on its own read-only connection and takes no cache lock.
+    /// Whether a skipped repo's local copy is offline is read from the
+    /// disk, one read per local source root.
     pub fn list_with_runtime_status(&self) -> Result<Vec<SourceListing>, RegistryError> {
         let cache = Cache::open_read_only(&self.cache_path)?;
         let rows = cache.list_sources()?;
-        let remotes: HashMap<String, crate::remote_github::RemoteListing> =
+        let mut remotes: HashMap<String, crate::remote_github::RemoteListing> =
             if rows.iter().any(|r| r.is_remote()) {
                 cache
                     .remote_sources()?
@@ -2911,6 +2986,7 @@ impl SourceRegistry {
                 HashMap::new()
             };
         drop(cache);
+        mark_unreadable_primaries(&rows, &mut remotes);
         let denied = self.permission_denied.lock().unwrap();
         let jobs = self.scan_jobs.lock().unwrap_or_else(|p| p.into_inner());
         Ok(rows
@@ -3061,7 +3137,8 @@ impl SourceRegistry {
     /// and appeared is handed to the source's rename detector, which
     /// applies a unique hash pair after the hold
     /// ([`SourceRegistry::set_rename_hold`]) and logs the vanished that
-    /// got no pair as `uncertain`. `rescan_source` is never used: it
+    /// got no pair as `uncertain`. Before that hand-over one clone check
+    /// pass runs, counting no misses. `rescan_source` is never used: it
     /// deletes the rows first, which would leave nothing to compare.
     ///
     /// Skipped, with nothing written and no watcher: a source whose root
@@ -3422,6 +3499,12 @@ impl SourceRegistry {
             } else {
                 outcomes.push((row.name, BootOutcome::Watching));
             }
+        }
+        // The clones are stored before any rename is handed on. Nothing
+        // counts as missed: a clone gone while the daemon was down is left
+        // to the timer's passes.
+        if !stopped {
+            self.run_clone_check(false, &should_stop);
         }
         // 5. Every source's facts are in: now the holds start, together,
         // under one hold of the detector's lock (no hold can end between
@@ -4119,6 +4202,10 @@ impl crate::fixes::FixSink for SourceRegistry {
                 slot.0.push(file.path.clone());
             }
         }
+        // A moved clone row changes names with no file to name.
+        for source in announcement.clones_moved {
+            by_source.entry(source).or_default();
+        }
         let primary = announcement.notices.first().map(|n| n.source.clone());
         for notice in announcement.notices {
             by_source
@@ -4337,6 +4424,29 @@ mod tests {
                 .expect_err(&format!("{name:?} at {root:?} must be refused"));
             assert_eq!(err.reason(), *reason, "{name:?} at {root:?}: {err}");
         }
+
+        // G17: Google Drive's own folder, checked after the path and
+        // before the registered roots and the name.
+        let drive = "/home/dan/Vault/Library/CloudStorage/GoogleDrive-x";
+        let mut with_drive = promote_fixtures();
+        with_drive.push(source("drive", drive));
+        let sentence = validate_register(&[], "x", Path::new(drive), PathProbe::Ok)
+            .expect_err("register refuses it too")
+            .to_string();
+        for (name, existing) in [
+            ("x", &existing),
+            ("vault", &existing),
+            ("has space", &existing),
+            ("x", &with_drive),
+        ] {
+            let err = validate_promote(existing, name, Path::new(drive), PathProbe::Ok)
+                .expect_err("must be refused");
+            assert_eq!(err.reason(), "google_drive_folder", "{name:?}: {err}");
+            assert_eq!(err.to_string(), sentence);
+        }
+        let gone = validate_promote(&existing, "x", Path::new(drive), PathProbe::Missing)
+            .expect_err("must be refused");
+        assert_eq!(gone.reason(), "not_a_folder");
     }
 
     // ---- rename (G13, G14) ---------------------------------------------
@@ -4496,6 +4606,26 @@ mod tests {
         assert_eq!(
             reason("x", "/home/dan/f.txt", PathProbe::NotADirectory),
             "not_a_folder"
+        );
+        let drive = "/home/dan/Library/CloudStorage/GoogleDrive-x";
+        assert_eq!(reason("x", drive, PathProbe::Ok), "google_drive_folder");
+        // G17: after the path check, before the name and nesting checks.
+        assert_eq!(reason("x", drive, PathProbe::Missing), "not_a_folder");
+        assert_eq!(reason("vault", drive, PathProbe::Ok), "google_drive_folder");
+        for root in [
+            "/home/dan/Vault/Library/CloudStorage/GoogleDrive-x",
+            "/home/dan/Library/CloudStorage/GoogleDrive-x/My Drive/Notes",
+        ] {
+            assert_eq!(reason("x", root, PathProbe::Ok), "google_drive_folder");
+        }
+        let registered = vec![source("drive", drive)];
+        let err = validate_register(&registered, "x", Path::new(drive), PathProbe::Ok)
+            .expect_err("must be refused");
+        assert_eq!(err.reason(), "google_drive_folder");
+        assert!(
+            err.to_string()
+                .contains("tephractl source add drive <name> <folder>"),
+            "{err}"
         );
     }
 

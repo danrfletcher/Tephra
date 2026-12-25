@@ -763,6 +763,9 @@ pub trait RenameFixer: Send + Sync {
     /// `newer_than` is [`RenameFixer::log_mark`] taken before this sync fixed
     /// its renames: a fix those made is not tried a second time in it.
     fn remote_synced(&self, _source: &str, _newer_than: Option<i64>) {}
+    /// The GitHub source `source` was just suspended (its repo has a local
+    /// clone): its waiting fixes are tried once. Blocking.
+    fn remote_suspended(&self, _source: &str) {}
     /// The id of the newest fix log entry, to hand back to
     /// [`RenameFixer::remote_synced`]. `None` when there is no log to ask.
     fn log_mark(&self) -> Option<i64> {

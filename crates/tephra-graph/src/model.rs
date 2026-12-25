@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
+use crate::names::GithubNames;
 use crate::resolver::{basename_of, normalize_key, strip_markdown_extension};
 
 /// One `^id` occurrence in a unit: the ID (without the caret) and the
@@ -277,6 +278,9 @@ pub struct UnitGraph {
     /// (including ones written to its old file) without a scan of
     /// every edge in the graph.
     pub(crate) anchor_index: HashMap<String, Vec<usize>>,
+    /// The names units have besides their own path: read by
+    /// [`UnitGraph::build_from_cache`], and empty in any other graph.
+    pub(crate) names: GithubNames,
 }
 
 impl Default for UnitGraph {
@@ -306,6 +310,7 @@ impl UnitGraph {
             edge_keys: Vec::new(),
             block_index: HashMap::new(),
             anchor_index: HashMap::new(),
+            names: GithubNames::default(),
         }
     }
 
@@ -375,6 +380,7 @@ impl UnitGraph {
             nodes: &self.nodes,
             stem_index: &self.stem_index,
             basename_index: &self.basename_index,
+            names: &self.names,
         }
     }
 
@@ -406,6 +412,38 @@ impl UnitGraph {
             tags: f.tags.clone(),
             blocks: f.blocks.iter().map(|b| b.id.clone()).collect(),
             offline: self.offline_sources.contains(&f.source),
+        })
+    }
+
+    /// The path of unit `id` in `source`, extension included: its own path
+    /// in its own source, and its GitHub name in a GitHub source that
+    /// covers the repo of the primary clone it is in. `None` when it has no
+    /// name there. `id` need not be in the graph: for a path that is not
+    /// indexed (yet), this is the name a file there would have, by the
+    /// clones the graph was built with.
+    pub fn name_in_source(&self, source: &str, id: &str) -> Option<String> {
+        let (own, rel_path) = parse_federated_id(id)?;
+        if !self.known_sources.contains(own) {
+            return None;
+        }
+        self.names
+            .in_source(source, own, rel_path)
+            .map(|path| path.into_owned())
+    }
+
+    /// Whether `source` is a GitHub source that local clones can give
+    /// names to.
+    pub fn is_github_source(&self, source: &str) -> bool {
+        self.names.is_github(source)
+    }
+
+    /// Whether the bare file name of unit `id`, as it is named in
+    /// `scope`, would reach it there with the unit `moved_from` (the same
+    /// file at its old place, if the graph still holds it) gone. `id` need
+    /// not be indexed yet. `false` when it has no name in `scope`.
+    pub fn bare_name_reaches(&self, scope: &str, id: &str, moved_from: &str) -> bool {
+        self.name_in_source(scope, id).is_some_and(|name| {
+            crate::resolver::bare_name_reaches(&self.index(), scope, &name, id, moved_from)
         })
     }
 
@@ -533,7 +571,15 @@ impl UnitGraph {
         target: &str,
     ) -> bool {
         let key = normalize_key(strip_markdown_extension(target));
-        crate::resolver::old_path_won_before_rename(self, source, old_rel_path, new_id, &key)
+        let old_id = federated_id(source, old_rel_path);
+        crate::resolver::old_path_won_before_rename(
+            self,
+            source,
+            old_rel_path,
+            &old_id,
+            new_id,
+            &key,
+        )
     }
 
     /// Every wikilink a rename of `old_id` to `new_id` (both in this
@@ -573,17 +619,8 @@ impl UnitGraph {
         if self.nodes.contains_key(old_id) {
             return finish(idxs);
         }
-        let Some((source, rel_path)) = parse_federated_id(old_id) else {
-            return finish(idxs);
-        };
-        let stem = normalize_key(strip_markdown_extension(rel_path));
-        let basename = basename_of(&stem).to_string();
-        let mut keys = vec![stem.clone()];
-        if basename != stem {
-            keys.push(basename);
-        }
-        for key in &keys {
-            let Some(slots) = self.match_index.get(&(source.to_string(), key.clone())) else {
+        for (source, name, key) in self.stale_keys(old_id) {
+            let Some(slots) = self.match_index.get(&(source.clone(), key.clone())) else {
                 continue;
             };
             for &i in slots {
@@ -604,7 +641,7 @@ impl UnitGraph {
                 };
                 if candidate
                     && crate::resolver::old_path_won_before_rename(
-                        self, source, rel_path, new_id, key,
+                        self, &source, &name, old_id, new_id, &key,
                     )
                 {
                     idxs.push(i);
@@ -659,11 +696,15 @@ impl UnitGraph {
             return false;
         };
         let key = crate::resolver::bare_name_key(&facts.rel_path);
-        self.basename_index.iter().any(|(source, names)| {
-            *source != facts.source
-                && names
-                    .get(&key)
-                    .is_some_and(|ids| ids.iter().any(|i| !ignoring.contains(&i.as_str())))
+        // A unit is held by its own source only: a GitHub name does not
+        // make a file of this source, `id` itself included, another's.
+        self.basename_index.values().any(|names| {
+            names.get(&key).is_some_and(|ids| {
+                ids.iter().any(|i| {
+                    !ignoring.contains(&i.as_str())
+                        && self.nodes.get(i).is_some_and(|n| n.source != facts.source)
+                })
+            })
         })
     }
 
@@ -683,19 +724,11 @@ impl UnitGraph {
         let mut idxs: Vec<usize> = self.backward_index.get(id).cloned().unwrap_or_default();
 
         if !self.nodes.contains_key(id) {
-            if let Some((source, rel_path)) = parse_federated_id(id) {
-                let stem = normalize_key(strip_markdown_extension(rel_path));
-                let basename = basename_of(&stem).to_string();
-                let mut keys = vec![(source.to_string(), stem.clone())];
-                if basename != stem {
-                    keys.push((source.to_string(), basename));
-                }
-                for key in keys {
-                    if let Some(v) = self.match_index.get(&key) {
-                        idxs.extend(v.iter().copied().filter(|&i| {
-                            matches!(self.edges[i], Some(ref e) if e.to == EdgeTarget::Dangling)
-                        }));
-                    }
+            for (source, _, key) in self.stale_keys(id) {
+                if let Some(v) = self.match_index.get(&(source, key)) {
+                    idxs.extend(v.iter().copied().filter(
+                        |&i| matches!(self.edges[i], Some(ref e) if e.to == EdgeTarget::Dangling),
+                    ));
                 }
             }
         }
@@ -703,6 +736,25 @@ impl UnitGraph {
         idxs.sort_unstable();
         idxs.dedup();
         idxs.iter().filter_map(|&i| self.edges[i].clone()).collect()
+    }
+
+    /// What a link to unit `id` may have been indexed under, whether or
+    /// not the unit is still there: `(source, path there, key)` for the
+    /// full stem and the basename under each of its names.
+    fn stale_keys(&self, id: &str) -> Vec<(String, String, String)> {
+        let Some((source, rel_path)) = parse_federated_id(id) else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        for (scope, name) in self.names.of(source, rel_path) {
+            let stem = normalize_key(strip_markdown_extension(&name));
+            let basename = basename_of(&stem).to_string();
+            if basename != stem {
+                keys.push((scope.to_string(), name.to_string(), basename));
+            }
+            keys.push((scope.to_string(), name.to_string(), stem));
+        }
+        keys
     }
 
     /// The edges anchored on block `block_id` that resolve to that

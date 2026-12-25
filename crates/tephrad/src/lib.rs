@@ -12,6 +12,7 @@ pub mod access;
 pub mod block_id;
 pub mod cache_limit;
 pub mod catch_up;
+pub mod clones;
 pub mod dup_ids;
 pub mod file_kind;
 pub mod file_lock;

@@ -42,6 +42,7 @@
 
 use tephra_cache::{AccountRepoRow, AdoptedRoot, Cache, CacheError, RemoteSourceRow};
 
+use crate::clones::skipped_repo;
 use crate::registry::{RegistryError, SourceRegistry};
 use crate::remote::reasons;
 use crate::remote_github::{
@@ -397,7 +398,26 @@ pub(crate) fn promoted_wire(
         adopted: None,
         not_adopted: None,
         promoted: Some(crate::rpc::backend::RemotePromoteWire::from(outcome)),
+        skipped_repos: Vec::new(),
     }
+}
+
+/// The refusal of an add of a skipped repo that a whole-account source
+/// covers: nothing can be promoted, the local clone is the copy to use.
+/// `Ok(None)` for a repo with no local clone.
+fn skipped_refused(cache: &Cache, full: &str) -> Result<Option<RegistryError>, RegistryError> {
+    let (owner, short) = full.split_once('/').unwrap_or((full, ""));
+    Ok(skipped_repo(cache, owner, short)?.map(|primary| {
+        refused(
+            reasons::SKIPPED_LOCAL_PRIMARY,
+            reasons::skipped_local_primary(
+                &printable(full),
+                &primary.source,
+                &printable(&primary.rel_path),
+                &printable(&primary.path),
+            ),
+        )
+    }))
 }
 
 impl SourceRegistry {
@@ -427,6 +447,25 @@ impl SourceRegistry {
         let Some((parent, default_branch)) = covering else {
             return Ok(None);
         };
+        // A repo with a local clone is not promoted (tephra-6). One that is
+        // promoted whole already still says so: that refusal comes first.
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let promoted_whole = cache
+                .remote_promoted_roots_of(&parent.name)?
+                .into_iter()
+                .filter(|r| r.drive_folder_id.is_none())
+                .any(|r| {
+                    tephra_cache::split_github_prefix(&r.prefix).is_some_and(|(o, n, folder)| {
+                        folder.is_none() && format!("{o}/{n}").eq_ignore_ascii_case(&full)
+                    })
+                });
+            if !promoted_whole {
+                if let Some(refusal) = skipped_refused(&cache, &full)? {
+                    return Err(refusal);
+                }
+            }
+        }
         // The whole source lists a repo on its default branch only. A
         // promote hands the child exactly what the parent holds, so a
         // different branch cannot be promoted, and a source of its own would
@@ -474,6 +513,10 @@ impl SourceRegistry {
         let Some((parent, default_branch)) = covering_github(cache, owner, short)? else {
             return Ok(());
         };
+        // Adding it again would be refused too, so that is what this says.
+        if let Some(refusal) = skipped_refused(cache, &full)? {
+            return Err(refusal);
+        }
         if let Some(have) = default_branch.as_deref().filter(|d| *d != branch) {
             return Err(other_branch_refused(&full, &parent.name, branch, have));
         }

@@ -169,6 +169,21 @@ fn a_file_deleted_on_the_remote_and_kept_for_its_edits_is_not_planned() {
 }
 
 #[test]
+fn a_file_of_a_skipped_repo_kept_for_its_edits_is_not_planned() {
+    let mut rows = tree();
+    rows.iter_mut()
+        .find(|r| r.path == "Trip Plans/a.md")
+        .unwrap()
+        .reason = Some(tephra_cache::REASON_SKIPPED_KEPT.to_string());
+    let plan = plan_pin(&rows, "Trip Plans", true).unwrap();
+    assert_eq!(plan.files, 5);
+    assert_eq!(
+        plan_pin(&rows, "Trip Plans/a.md", false),
+        Err(PlanError::NotFound)
+    );
+}
+
+#[test]
 fn a_file_with_no_listed_size_counts_as_zero_bytes() {
     let mut rows = tree();
     rows.iter_mut()

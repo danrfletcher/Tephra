@@ -14,6 +14,7 @@
 //! derive `Serialize` themselves (and this PR does not touch those
 //! other crates' structs to add it).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -57,6 +58,18 @@ pub trait GraphBackend: Send + Sync {
     }
     fn get_forward_links(&self, id: &str) -> Vec<Edge>;
     fn get_edges(&self) -> Vec<Edge>;
+    /// The new text of each wikilink of `edges` whose scope is a GitHub
+    /// source, for the file moving from `old_id` to `new_id`
+    /// ([`crate::fix::github_forms`]). Empty for a backend with no
+    /// GitHub names.
+    fn github_forms(
+        &self,
+        _edges: &[Edge],
+        _old_id: &str,
+        _new_id: &str,
+    ) -> BTreeMap<(String, String), String> {
+        BTreeMap::new()
+    }
 }
 
 impl GraphBackend for UnitGraph {
@@ -78,6 +91,14 @@ impl GraphBackend for UnitGraph {
     }
     fn get_edges(&self) -> Vec<Edge> {
         UnitGraph::get_edges(self)
+    }
+    fn github_forms(
+        &self,
+        edges: &[Edge],
+        old_id: &str,
+        new_id: &str,
+    ) -> BTreeMap<(String, String), String> {
+        crate::fix::github_forms(self, edges, old_id, new_id)
     }
 }
 
@@ -138,6 +159,14 @@ impl GraphBackend for SharedGraph {
     }
     fn get_edges(&self) -> Vec<Edge> {
         self.inner.read().unwrap().get_edges()
+    }
+    fn github_forms(
+        &self,
+        edges: &[Edge],
+        old_id: &str,
+        new_id: &str,
+    ) -> BTreeMap<(String, String), String> {
+        crate::fix::github_forms(&self.inner.read().unwrap(), edges, old_id, new_id)
     }
 }
 
@@ -334,6 +363,10 @@ pub struct RemoteRowWire {
     /// how many there are). Left out when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attention: Vec<HeldItemWire>,
+    /// The repos a GitHub source leaves out for a local clone, sorted by
+    /// `repo`. Left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_repos: Vec<crate::clones::SkippedRepoWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_reason: Option<String>,
     /// The keys only a whole-account source (a whole GitHub account or a
@@ -430,6 +463,7 @@ impl From<SourceListing> for SourceRowWire {
                     .into_iter()
                     .map(|(path, reason)| HeldItemWire { path, reason })
                     .collect(),
+                skipped_repos: remote.skipped_repos,
                 status_reason: remote.status_reason,
                 whole: remote.whole.map(|w| WholeRowWire {
                     head_sha: None,

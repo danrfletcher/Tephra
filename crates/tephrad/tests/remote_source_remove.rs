@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use remote_support::{exec_sql, item_rows, save, DriveDaemon, FetchRig, Tuning, QUIET};
+use remote_support::{exec_sql, item_rows, save, DriveDaemon, FetchRig, Tuning, QUIET, REPO};
 use serde_json::{json, Value};
 use tephra_remote::testing::UploadHold;
 
@@ -626,6 +626,454 @@ fn removing_a_local_source_is_unchanged_and_force_does_nothing_extra() {
 
 fn drive_requests(dd: &DriveDaemon) -> usize {
     dd.drive.request_log().all().len()
+}
+
+// ---- a clone git is busy in, and cached copies with no clone ----------------------------
+
+#[test]
+fn a_clone_mid_operation_is_not_removed_without_force() {
+    for marker in ["MERGE_HEAD", "index.lock"] {
+        let g = GitRig::start();
+        let d = &g.rig.d;
+        // The marker first, so no earlier look can have counted the edit.
+        let head = g.dan(&["rev-parse", "HEAD"]);
+        let marked = g.clone().join(".git").join(marker);
+        std::fs::write(&marked, format!("{head}\n")).unwrap();
+        write(&g.clone(), "README.md", b"# Atlas\nmy edit\n");
+
+        let reply = remove(d, "g", None);
+        assert_eq!(
+            reply["error"]["code"],
+            json!(SOURCE_ERROR),
+            "{marker}: {reply}"
+        );
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("force"), "{marker}: {message}");
+        assert!(listed(d, "g"), "{marker}");
+        assert_eq!(
+            std::fs::read(g.clone().join("README.md")).unwrap(),
+            b"# Atlas\nmy edit\n",
+            "{marker}"
+        );
+
+        let forced = remove(d, "g", Some(json!(true)));
+        assert!(forced.get("error").is_none(), "{marker}: {forced}");
+        assert_removed_everywhere(d, "g");
+    }
+}
+
+/// A source `g` with no git clone and `README.md` fetched, and that copy.
+fn fetched_readme() -> (FetchRig, PathBuf) {
+    let rig = FetchRig::start(|_| {});
+    rig.d.ok("unit.fetch", json!({ "unit": "@g:README.md" }));
+    let copy = rig.d.data_dir.join("remote/g/clone/README.md");
+    assert!(copy.is_file());
+    (rig, copy)
+}
+
+fn poll(rig: &FetchRig) {
+    let before = rig.d.registry.remote_polls_done();
+    rig.clock.advance(Duration::from_secs(61));
+    rig.d.wait_for("a poll", || {
+        (rig.d.registry.remote_polls_done() > before).then_some(())
+    });
+}
+
+fn refused_for_one_held_copy(rig: &FetchRig, copy: &Path) {
+    let reply = remove(&rig.d, "g", None);
+    assert_eq!(refusal(&reply)["needs_attention"], json!(1), "{reply}");
+    assert_eq!(std::fs::read(copy).unwrap(), b"mine\n");
+    let forced = remove(&rig.d, "g", Some(json!(true)));
+    assert!(forced.get("error").is_none(), "{forced}");
+    assert_removed_everywhere(&rig.d, "g");
+}
+
+#[test]
+fn an_edited_cached_copy_with_no_clone_refuses() {
+    let (rig, copy) = fetched_readme();
+    std::fs::write(&copy, b"mine\n").unwrap();
+    refused_for_one_held_copy(&rig, &copy);
+}
+
+#[test]
+fn an_edited_copy_of_a_file_deleted_on_github_refuses() {
+    let (rig, copy) = fetched_readme();
+    std::fs::write(&copy, b"mine\n").unwrap();
+    rig.fake.gh.remove_file(REPO, "main", "README.md");
+    poll(&rig);
+    rig.d.wait_for("the kept copy", || {
+        item_rows(&rig.d.cache_path, "g")
+            .iter()
+            .any(|r| r.reason.as_deref() == Some(tephra_cache::REASON_DELETED_ON_REMOTE))
+            .then_some(())
+    });
+    refused_for_one_held_copy(&rig, &copy);
+}
+
+#[test]
+fn an_unedited_copy_the_listing_moved_on_from_does_not_refuse() {
+    let (rig, copy) = fetched_readme();
+    let fetched = std::fs::read(&copy).unwrap();
+    let sha = rig
+        .fake
+        .gh
+        .put_file(REPO, "main", "README.md", b"# Newer\n");
+    poll(&rig);
+    rig.d.wait_for("the new listing", || {
+        item_rows(&rig.d.cache_path, "g")
+            .iter()
+            .any(|r| r.path == "README.md" && r.size == Some(8))
+            .then_some(())
+    });
+    assert_eq!(std::fs::read(&copy).unwrap(), fetched, "{sha}");
+
+    let reply = remove(&rig.d, "g", None);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_removed_everywhere(&rig.d, "g");
+}
+
+#[test]
+fn a_file_saved_beside_the_cached_copies_refuses() {
+    for rel in ["clone/Mine.md", "clone/docs/deep/Mine.md", "Mine.md"] {
+        let (rig, _) = fetched_readme();
+        let dir = rig.d.data_dir.join("remote/g");
+        write(&dir, rel, b"mine\n");
+        refused_for_one_held_copy(&rig, &dir.join(rel));
+    }
+}
+
+#[test]
+fn a_clone_made_by_hand_below_the_source_directory_refuses() {
+    let (rig, _) = fetched_readme();
+    let nested = rig.d.data_dir.join("remote/g/clone/owner/repo");
+    std::fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-b", "main", "."]);
+    write(&nested, "work.md", b"mine\n");
+    git(&nested, &["add", "-A"]);
+    git(&nested, &["commit", "-m", "only here"]);
+    refused_for_one_held_copy(&rig, &nested.join("work.md"));
+}
+
+#[test]
+fn what_tephra_and_the_finder_leave_behind_does_not_refuse() {
+    let (rig, _) = fetched_readme();
+    let dir = rig.d.data_dir.join("remote/g");
+    write(&dir, "clone/.DS_Store", b"finder");
+    write(&dir, "clone/%tmp-1-1", b"half a download");
+    write(
+        &dir,
+        "kept-clones/repo/.git/HEAD",
+        b"ref: refs/heads/main\n",
+    );
+    std::fs::create_dir_all(dir.join("clone/empty")).unwrap();
+
+    let reply = remove(&rig.d, "g", None);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert!(!dir.join("clone").exists());
+    assert!(dir.join("kept-clones/repo/.git/HEAD").is_file());
+}
+
+// ---- what git does not answer for, with a git clone --------------------------------------
+
+#[test]
+fn a_file_git_ignores_in_the_clone_refuses_and_is_named() {
+    let g = GitRig::start();
+    let d = &g.rig.d;
+    write(
+        &g.clone(),
+        ".git/info/exclude",
+        b".env\nbuild/\n.DS_Store\n",
+    );
+    write(&g.clone(), ".env", b"mine\n");
+    write(&g.clone(), "build/a/out.bin", b"a");
+    write(&g.clone(), "build/b.bin", b"b");
+
+    let reply = remove(d, "g", None);
+    assert_eq!(refusal(&reply)["needs_attention"], json!(2), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains(".env, build/"), "{message}");
+    assert!(listed(d, "g"));
+    assert_eq!(std::fs::read(g.clone().join(".env")).unwrap(), b"mine\n");
+
+    let forced = remove(d, "g", Some(json!(true)));
+    assert!(forced.get("error").is_none(), "{forced}");
+    assert_removed_everywhere(d, "g");
+}
+
+#[test]
+fn ignored_finder_files_and_empty_folders_do_not_refuse() {
+    let g = GitRig::start();
+    let d = &g.rig.d;
+    write(&g.clone(), ".git/info/exclude", b".DS_Store\nbuild/\n");
+    write(&g.clone(), ".DS_Store", b"finder");
+    write(&g.clone(), "build/.DS_Store", b"finder");
+    std::fs::create_dir_all(g.clone().join("build/empty")).unwrap();
+
+    let reply = remove(d, "g", None);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_removed_everywhere(d, "g");
+}
+
+#[test]
+fn a_file_or_a_clone_outside_the_git_clone_refuses() {
+    for nested in [false, true] {
+        let g = GitRig::start();
+        let d = &g.rig.d;
+        let kept = if nested {
+            let second = g.dir().join("second");
+            std::fs::create_dir_all(&second).unwrap();
+            git(&second, &["init", "-b", "main", "."]);
+            write(&second, "work.md", b"mine\n");
+            git(&second, &["add", "-A"]);
+            git(&second, &["commit", "-m", "only here"]);
+            second.join("work.md")
+        } else {
+            write(&g.dir(), "Mine.md", b"mine\n");
+            g.dir().join("Mine.md")
+        };
+
+        let reply = remove(d, "g", None);
+        assert_eq!(refusal(&reply)["needs_attention"], json!(1), "{reply}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"mine\n");
+
+        let forced = remove(d, "g", Some(json!(true)));
+        assert!(forced.get("error").is_none(), "{forced}");
+        assert_removed_everywhere(d, "g");
+    }
+}
+
+/// A real clone of the rig's origin at `remote/<name>/clone`.
+fn clone_into(g: &GitRig, name: &str) -> PathBuf {
+    let data = g.rig.d.data_dir.as_path();
+    let clone = data.join("remote").join(name).join("clone");
+    std::fs::create_dir_all(clone.parent().unwrap()).unwrap();
+    let origin = g.origin.path().display().to_string();
+    git(
+        data,
+        &["clone", "-b", "main", &origin, &clone.display().to_string()],
+    );
+    clone
+}
+
+/// An edit and a new file in `clone`: the removal of `name` is refused, both
+/// survive, and force removes the source.
+fn refused_for_work_in_the_clone(g: &GitRig, name: &str, clone: &Path) -> Value {
+    let d = &g.rig.d;
+    write(clone, "README.md", b"# Atlas\nmy edit\n");
+    write(clone, "Mine.md", b"mine\n");
+
+    let reply = remove(d, name, None);
+    let data = refusal(&reply).clone();
+    assert_eq!(
+        std::fs::read(clone.join("README.md")).unwrap(),
+        b"# Atlas\nmy edit\n"
+    );
+    assert_eq!(std::fs::read(clone.join("Mine.md")).unwrap(), b"mine\n");
+
+    let forced = remove(d, name, Some(json!(true)));
+    assert!(forced.get("error").is_none(), "{forced}");
+    assert_removed_everywhere(d, name);
+    data
+}
+
+#[test]
+fn work_in_the_clone_of_a_folder_source_refuses() {
+    let g = GitRig::start();
+    let d = &g.rig.d;
+    // One repo is one source: `g` makes way for the folder of its repo.
+    let reply = remove(d, "g", None);
+    assert!(reply.get("error").is_none(), "{reply}");
+    d.ok("source.add_github", json!({ "name": "gh" }));
+    d.wait_active("gh");
+    d.ok(
+        "source.promote",
+        json!({ "name": "f", "source": "gh", "folder": format!("{REPO}/docs") }),
+    );
+    d.wait_active("f");
+    let clone = clone_into(&g, "f");
+
+    let data = refused_for_work_in_the_clone(&g, "f", &clone);
+    assert_eq!(data["needs_attention"], json!(1), "{data}");
+}
+
+#[test]
+fn work_in_the_clone_of_a_whole_account_source_refuses() {
+    let g = GitRig::start();
+    let d = &g.rig.d;
+    d.ok("source.add_github", json!({ "name": "gh" }));
+    d.wait_active("gh");
+    let clone = clone_into(&g, "gh");
+
+    let data = refused_for_work_in_the_clone(&g, "gh", &clone);
+    assert_eq!(data["not_pushed"], json!(2), "{data}");
+}
+
+#[test]
+fn work_in_a_clone_whose_remote_was_renamed_refuses() {
+    let g = GitRig::start();
+    g.dan(&["remote", "rename", "origin", "upstream"]);
+
+    let data = refused_for_work_in_the_clone(&g, "g", &g.clone());
+    assert_eq!(data["not_pushed"], json!(2), "{data}");
+}
+
+#[test]
+fn an_untracked_copy_of_the_tracked_branchs_file_does_not_refuse() {
+    let g = GitRig::start();
+    let d = &g.rig.d;
+    write(g.other.path(), "Added.md", b"# Added\n");
+    git(g.other.path(), &["add", "-A"]);
+    git(g.other.path(), &["commit", "-m", "added"]);
+    git(g.other.path(), &["push", "origin", "main"]);
+    g.dan(&["fetch", "origin"]);
+    write(&g.clone(), "Added.md", b"# Added\n");
+
+    let reply = remove(d, "g", None);
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_removed_everywhere(d, "g");
+}
+
+/// [`GitRig::start`] with a submodule at `clone/sub`, added, committed and
+/// pushed. The config of the clone says to ignore it.
+fn with_submodule() -> (GitRig, tempfile::TempDir) {
+    let g = GitRig::start();
+    let library = tempfile::tempdir().unwrap();
+    git(library.path(), &["init", "-b", "main", "."]);
+    write(library.path(), "lib.md", b"# Lib\n");
+    git(library.path(), &["add", "-A"]);
+    git(library.path(), &["commit", "-m", "lib"]);
+    let url = library.path().display().to_string();
+    g.dan(&["submodule", "add", &url, "sub"]);
+    g.dan(&["config", "-f", ".gitmodules", "submodule.sub.ignore", "all"]);
+    g.dan(&["add", "-f", ".gitmodules", "sub"]);
+    g.dan(&["commit", "-m", "sub"]);
+    g.dan(&["push", "origin", "main"]);
+    g.sync();
+    (g, library)
+}
+
+#[test]
+fn an_edit_or_a_new_file_in_a_submodule_refuses() {
+    for rel in ["sub/lib.md", "sub/Mine.md"] {
+        let (g, _library) = with_submodule();
+        let d = &g.rig.d;
+        write(&g.clone(), rel, b"mine\n");
+
+        let reply = remove(d, "g", None);
+        assert_eq!(refusal(&reply)["not_pushed"], json!(1), "{rel}: {reply}");
+        assert_eq!(std::fs::read(g.clone().join(rel)).unwrap(), b"mine\n");
+
+        let forced = remove(d, "g", Some(json!(true)));
+        assert!(forced.get("error").is_none(), "{forced}");
+        assert_removed_everywhere(d, "g");
+    }
+}
+
+#[test]
+fn a_clone_with_a_submodule_or_its_git_data_is_not_removed_without_force() {
+    for deinit in [false, true] {
+        let (g, _library) = with_submodule();
+        let d = &g.rig.d;
+        if deinit {
+            g.dan(&["submodule", "deinit", "-f", "sub"]);
+        }
+
+        let reply = remove(d, "g", None);
+        assert_eq!(reply["error"]["code"], json!(SOURCE_ERROR), "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap();
+        let named = if deinit { "(.git/modules)" } else { "(sub)" };
+        assert!(message.contains(named), "{message}");
+        assert!(message.contains("force"), "{message}");
+        assert!(listed(d, "g"));
+        assert!(g.clone().join(".git/modules/sub").is_dir());
+
+        let forced = remove(d, "g", Some(json!(true)));
+        assert!(forced.get("error").is_none(), "{forced}");
+        assert_removed_everywhere(d, "g");
+    }
+}
+
+#[test]
+fn a_file_in_the_folder_of_a_submodule_that_is_not_checked_out_refuses() {
+    for rel in [Some("sub/Mine.md"), Some("sub/deep/Mine.md"), None] {
+        let (g, _library) = with_submodule();
+        let d = &g.rig.d;
+        // As a plain `git clone` leaves it: an empty folder, no git data.
+        g.dan(&["submodule", "deinit", "-f", "sub"]);
+        std::fs::remove_dir_all(g.clone().join(".git/modules")).unwrap();
+        write(&g.clone(), "sub/.DS_Store", b"finder");
+        std::fs::create_dir_all(g.clone().join("sub/empty")).unwrap();
+        let Some(rel) = rel else {
+            let reply = remove(d, "g", None);
+            assert!(reply.get("error").is_none(), "{reply}");
+            assert_removed_everywhere(d, "g");
+            continue;
+        };
+        write(&g.clone(), rel, b"mine\n");
+
+        let reply = remove(d, "g", None);
+        assert_eq!(
+            reply["error"]["code"],
+            json!(SOURCE_ERROR),
+            "{rel}: {reply}"
+        );
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains("(sub)"), "{message}");
+        assert_eq!(std::fs::read(g.clone().join(rel)).unwrap(), b"mine\n");
+
+        let forced = remove(d, "g", Some(json!(true)));
+        assert!(forced.get("error").is_none(), "{forced}");
+        assert_removed_everywhere(d, "g");
+    }
+}
+
+const HIDING_FLAGS: [&str; 2] = ["--skip-worktree", "--assume-unchanged"];
+
+#[test]
+fn an_edit_git_status_is_told_to_hide_refuses() {
+    for flag in HIDING_FLAGS {
+        let g = GitRig::start();
+        let d = &g.rig.d;
+        g.dan(&["update-index", flag, "README.md"]);
+        write(&g.clone(), "README.md", b"# Atlas\nmy edit\n");
+
+        let reply = remove(d, "g", None);
+        assert_eq!(refusal(&reply)["not_pushed"], json!(1), "{flag}: {reply}");
+        assert_eq!(
+            std::fs::read(g.clone().join("README.md")).unwrap(),
+            b"# Atlas\nmy edit\n"
+        );
+
+        let forced = remove(d, "g", Some(json!(true)));
+        assert!(forced.get("error").is_none(), "{flag}: {forced}");
+        assert_removed_everywhere(d, "g");
+    }
+}
+
+#[test]
+fn a_hidden_file_that_is_unedited_or_missing_does_not_refuse() {
+    for flag in HIDING_FLAGS {
+        for missing in [false, true] {
+            let g = GitRig::start();
+            let d = &g.rig.d;
+            std::os::unix::fs::symlink("README.md", g.clone().join("link")).unwrap();
+            g.dan(&["add", "link"]);
+            g.dan(&["commit", "-m", "link"]);
+            g.dan(&["push", "origin", "main"]);
+            g.sync();
+            g.dan(&["update-index", flag, "README.md", "link"]);
+            if missing {
+                std::fs::remove_file(g.clone().join("README.md")).unwrap();
+            }
+
+            let reply = remove(d, "g", None);
+            assert!(
+                reply.get("error").is_none(),
+                "{flag}, missing {missing}: {reply}"
+            );
+            assert_removed_everywhere(d, "g");
+        }
+    }
 }
 
 // ---- the unsent-work rule, state by state ---------------------------------------------

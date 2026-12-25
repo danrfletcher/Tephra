@@ -125,6 +125,9 @@ pub enum RemoteUnpromoteError {
     Collides {
         what: &'static str,
     },
+    /// The child's repo `owner/repo` has a local clone: the child is
+    /// suspended and has no units, so no link naming it could be rewritten.
+    SkippedLocalPrimary(String),
 }
 
 impl fmt::Display for RemoteUnpromoteError {
@@ -150,6 +153,7 @@ impl fmt::Display for RemoteUnpromoteError {
                     "the parent already holds {what} where the child's would go"
                 )
             }
+            RemoteUnpromoteError::SkippedLocalPrimary(r) => write!(f, "{r} has a local clone"),
         }
     }
 }
@@ -272,6 +276,17 @@ impl Cache {
         let queued = self.queued_uploads(new.name)?;
         if queued > 0 {
             return Err(RemoteUnpromoteError::QueuedUploads { count: queued });
+        }
+        // Looked at here too: a clone can be stored while the caller waits
+        // for GitHub.
+        if root.drive_folder_id.is_none() {
+            if let Some((owner, repo)) = child.target.split_once('/') {
+                if self.is_skipped(owner, repo)? {
+                    return Err(RemoteUnpromoteError::SkippedLocalPrimary(
+                        child.target.clone(),
+                    ));
+                }
+            }
         }
 
         let prefix = new.prefix;

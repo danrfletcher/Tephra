@@ -952,3 +952,40 @@ fn a_watched_whole_account_add_prints_its_notes_above_the_bar_without_the_closin
         ran.out.ends_with("Indexed source \"gh\"\n") || ran.out.contains("Indexed source \"gh\"")
     );
 }
+
+// ---- a repo with a local clone (tephra-6) ----------------------------------
+
+#[test]
+fn a_skipped_repo_prints_the_same_line_in_every_mode_and_lists_nothing() {
+    let line = "Added \"github-atlas\": skipped, local copy at /Users/dan/dev/atlas?[31m?\n";
+    for (tty, no_wait, unwatched) in [
+        (true, false, Unwatched::NoWaitLine),
+        (false, false, Unwatched::NoWaitLine),
+        (true, true, Unwatched::NoWaitLine),
+        (false, false, Unwatched::Rendered),
+    ] {
+        let command = Command::SourceAddGithub {
+            name: "github-atlas".to_string(),
+            repo: Some("danrfletcher/atlas".to_string()),
+            branch: None,
+            include_orgs: true,
+            include_forks: true,
+            no_wait,
+        };
+        let setup = Setup {
+            tty,
+            unwatched,
+            ..Setup::tty()
+        };
+        let ran = run(
+            &command,
+            setup,
+            vec![respond(load_fixture("source_add_github_skipped"))],
+        );
+        assert_eq!(ran.code, 0, "stderr: {}", ran.err);
+        assert_eq!(ran.out, line, "tty {tty}, no_wait {no_wait}");
+        assert_eq!(ran.err, "");
+        assert_eq!(ran.methods(), ["source.add_github"]);
+        assert!(ran.screen.frames().is_empty());
+    }
+}

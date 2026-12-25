@@ -1002,6 +1002,49 @@ fn e18_a_second_start_with_nothing_changed_writes_nothing_and_announces_nothing(
 }
 
 #[test]
+fn a_second_start_with_a_stored_clone_writes_no_clone_row_and_sends_no_event() {
+    let w = World::new(&[]);
+    fs::create_dir_all(w.root().join(".git")).unwrap();
+    fs::write(
+        w.root().join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:danrfletcher/Notes.git\n",
+    )
+    .unwrap();
+    drop(w.boot());
+    let cache = Cache::open(&w.cache_path).unwrap();
+    let stored = cache.local_clones().unwrap();
+    assert_eq!(stored.len(), 1, "the first start stores it");
+    // Every write to the table from here on leaves a mark.
+    cache
+        .connection()
+        .execute_batch(
+            "CREATE TABLE clone_writes (what TEXT);
+             CREATE TRIGGER w_i AFTER INSERT ON local_clones
+                 BEGIN INSERT INTO clone_writes VALUES ('insert'); END;
+             CREATE TRIGGER w_u AFTER UPDATE ON local_clones
+                 BEGIN INSERT INTO clone_writes VALUES ('update'); END;
+             CREATE TRIGGER w_d AFTER DELETE ON local_clones
+                 BEGIN INSERT INTO clone_writes VALUES ('delete'); END;",
+        )
+        .unwrap();
+
+    let (registry, _engine) = w.registry();
+    let mut events = registry.subscribe();
+    registry.start_all(|| false);
+    // A negative check (see `NEGATIVE_WAIT`).
+    std::thread::sleep(NEGATIVE_WAIT);
+
+    let writes: i64 = cache
+        .connection()
+        .query_row("SELECT COUNT(*) FROM clone_writes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(writes, 0);
+    assert_eq!(cache.local_clones().unwrap(), stored);
+    let pushed = drain(&mut events);
+    assert!(pushed.is_empty(), "{pushed:?}");
+}
+
+#[test]
 fn e7_an_exact_event_after_the_catch_up_fixed_the_rename_is_already_applied() {
     let w = World::new(&GP1_FILES);
     w.rename("Training Plan.md", "Plan.md");

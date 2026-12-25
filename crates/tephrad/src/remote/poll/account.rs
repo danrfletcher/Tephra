@@ -34,6 +34,11 @@
 //! before it leaves the repo as it was, so the next poll reads it again from
 //! the stored head sha.
 //!
+//! A repo released after a skip (its row has no head sha and no push time,
+//! so it compares as changed) with nothing stored under it is read like a
+//! new one, by tarball. With a kept copy it is read file by file: the
+//! tarball reader leaves an item with a reason alone.
+//!
 //! A repo the table does not have is listed the same way (its items and
 //! their empty unit rows, in one transaction), and then read by the first
 //! index's tarball reader ([`crate::remote_github::IndexJob`], run silent:
@@ -78,11 +83,15 @@ use tephra_cache::{
     is_clone_reason, AccountRepoRow, Cache, CacheError, PollState, RemoteSourceRow, STATUS_ACTIVE,
     STATUS_AUTH_REQUIRED, STATUS_OFFLINE, STATUS_SYNCING,
 };
-use tephra_cache::{ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_REMOTE};
+use tephra_cache::{is_kept_deleted, ITEM_STATE_NEEDS_ATTENTION, ITEM_STATE_REMOTE};
+use tephra_cache::{REASON_DELETED_ON_REMOTE, REASON_READDED_AFTER_DELETE, REASON_RELISTED_KEPT};
 use tephra_remote::github::{complete_tree, AccountRepo, RepoRef};
 use tephra_remote::{Conditional, RemoteError};
 
-use super::{apply_plan, build_plan, offline_reason, Plan, PollJob, Step, REASON_TOKEN};
+use super::{
+    apply_plan, build_plan, offline_reason, Committed, Plan, PollJob, Step, Unread, REASON_TOKEN,
+};
+use crate::clones::unread_row;
 use crate::file_kind::MAX_INDEXED_BYTES;
 use crate::remote::github_account::per_repo_failure;
 use crate::remote_github::{hhmm_utc, now_secs, tree_items, IndexJob, RunEnd, TreeItem};
@@ -249,6 +258,38 @@ fn compare(rows: &[AccountRepoRow], listed: &[AccountRepo], complete: bool) -> C
     out
 }
 
+/// Takes the repos with a local clone out of what `found` reads, after the
+/// comparison (so the list still accounts for them). Returns the rows to
+/// write for them: a new one, and one whose flags or default branch changed.
+/// A skipped repo whose row still holds something read is left alone: the
+/// clone check clears it. `skipped` holds [`key_of`] names; `missing` is not
+/// touched, so a repo gone from GitHub still loses its row.
+fn leave_skipped(found: &mut Comparison, skipped: &HashSet<String>) -> Vec<AccountRepoRow> {
+    let mut rows = Vec::new();
+    found.reread.retain(|(row, listed)| {
+        if !skipped.contains(&key_of(&row.owner, &row.repo)) {
+            return true;
+        }
+        if row.head_sha.is_none() && row.pushed_at.is_none() {
+            let now = unread_row(&row.owner, &row.repo, listed);
+            if now != *row {
+                rows.push(now);
+            }
+        }
+        false
+    });
+    found.new.retain(|listed| {
+        if !skipped.contains(&listed.full_name.to_lowercase()) {
+            return true;
+        }
+        if let Some((owner, name)) = listed.full_name.split_once('/') {
+            rows.push(unread_row(owner, name, listed));
+        }
+        false
+    });
+    rows
+}
+
 /// The switches a source was added with.
 struct Scope {
     /// The signed-in login; `None` when the source stored none.
@@ -356,7 +397,12 @@ enum Done {
 
 impl PollJob {
     /// One poll of the whole-account source `source`.
-    pub(super) async fn poll_account(&self, source: &RemoteSourceRow, state: &PollState) -> Step {
+    pub(super) async fn poll_account(
+        &self,
+        source: &RemoteSourceRow,
+        state: &PollState,
+        unread: &Unread,
+    ) -> Step {
         let started = self.hub.clock.now();
         let scope = match self.db(|c, n| c.remote_source_options(n)).await {
             Ok(Some(o)) => Scope {
@@ -393,6 +439,8 @@ impl PollJob {
             Ok(Done::Applied { etag }) => {
                 if full {
                     self.account.full_finished(started);
+                    // Only a full list is sure to read a released repo.
+                    self.read_again(unread);
                 } else if run.denied {
                     self.account.want_full();
                 }
@@ -447,7 +495,18 @@ impl PollJob {
             .db(|c, n| c.remote_account_repos(n))
             .await
             .map_err(Halt::Quiet)?;
-        let found = compare(&rows, &listed, listing.complete);
+        let mut found = compare(&rows, &listed, listing.complete);
+        let names: Vec<String> = found
+            .reread
+            .iter()
+            .map(|(row, _)| key_of(&row.owner, &row.repo))
+            .chain(found.new.iter().map(|r| r.full_name.to_lowercase()))
+            .collect();
+        let skipped = self
+            .db(move |c, _| skipped_among(c, &names))
+            .await
+            .map_err(Halt::Quiet)?;
+        let unread = leave_skipped(&mut found, &skipped);
 
         // Nothing is read for these, so they go first: a limit met later
         // does not hold them back.
@@ -458,6 +517,13 @@ impl PollJob {
         if !found.flags.is_empty() {
             let flags = found.flags.clone();
             self.db(move |c, n| write_rows(c, n, &flags))
+                .await
+                .map_err(Halt::Quiet)?;
+            run.changed = true;
+        }
+        if !unread.is_empty() {
+            let unread = unread.clone();
+            self.db(move |c, n| write_rows(c, n, &unread))
                 .await
                 .map_err(Halt::Quiet)?;
             run.changed = true;
@@ -617,20 +683,36 @@ impl PollJob {
         let items = Arc::new(items);
 
         let clone_root = self.hub.cache_dir(&self.name).join("clone");
-        let plan = {
+        let (plan, stored) = {
             let (items, prefix, root) = (items.clone(), prefix.clone(), clone_root.clone());
-            self.db(move |c, n| build_plan(c, n, &prefix, &items, &root))
-                .await
-                .map_err(Halt::Quiet)?
+            self.db(move |c, n| {
+                let plan = build_plan(c, n, &prefix, &items, &root)?;
+                Ok((plan, stored_under(c, n, &prefix)?))
+            })
+            .await
+            .map_err(Halt::Quiet)?
         };
-        // A repo read for the first time is read by tarball afterwards. One
-        // that is read again gets the text of what changed from its blobs.
-        let staged = match known {
-            Some(_) => match self.stage_blobs(&target, &items, &plan).await {
+        // A repo with nothing read and nothing stored (new, or released after
+        // a skip with no copy kept) is read by tarball afterwards. Any other
+        // gets the text of what changed from its blobs.
+        let by_tarball = match known {
+            None => true,
+            Some(k) => k.head_sha.is_none() && k.pushed_at.is_none() && !stored.any,
+        };
+        let staged = if by_tarball {
+            Vec::new()
+        } else {
+            match self
+                .stage_blobs(&target, &items, &plan, &stored.marked)
+                .await
+            {
                 Ok((staged, _left_unread)) => staged,
-                Err(e) => return self.repo_failed(&owner, &name, true, e, run).await,
-            },
-            None => Vec::new(),
+                Err(e) => {
+                    return self
+                        .repo_failed(&owner, &name, known.is_some(), e, run)
+                        .await
+                }
+            }
         };
 
         let plan = Arc::new(plan);
@@ -638,13 +720,18 @@ impl PollJob {
         let committed = {
             let (items, plan, staged, row) =
                 (items.clone(), plan.clone(), staged.clone(), row.clone());
-            self.db(move |c, n| commit_repo(c, n, &items, &plan, &staged, &row))
+            let known = known.cloned();
+            self.db(move |c, n| commit_repo(c, n, &items, &plan, &staged, &row, known.as_ref()))
                 .await
                 .map_err(Halt::Quiet)?
         };
         drop(staged);
-        if !committed {
-            return Err(Halt::Quiet("the source is gone".to_string()));
+        match committed {
+            Committed::Stored => {}
+            // Nothing of what was read is kept, so there is nothing to
+            // tidy, fix or announce.
+            Committed::Discarded => return Ok(()),
+            Committed::Gone => return Err(Halt::Quiet("the source is gone".to_string())),
         }
         self.drop_copies(&plan, &clone_root).await;
         // The renames inside THIS repo are logged and fixed (G16, PR-6): a
@@ -860,14 +947,81 @@ fn under_any(folders: &[String], path: &str) -> bool {
     })
 }
 
-/// Writes rows as they are (new flags, a new `pushed_at`), in one
-/// transaction.
+/// What a repo already has in `remote_items`.
+struct Stored {
+    any: bool,
+    /// The paths whose edited copy was kept, now or once.
+    marked: HashSet<String>,
+}
+
+fn stored_under(cache: &Cache, name: &str, prefix: &str) -> Result<Stored, CacheError> {
+    let mut stored = Stored {
+        any: false,
+        marked: HashSet::new(),
+    };
+    for item in cache.remote_items(name)? {
+        if !item.path.starts_with(prefix) {
+            continue;
+        }
+        stored.any = true;
+        if is_kept_deleted(&item)
+            || matches!(
+                item.reason.as_deref(),
+                Some(REASON_READDED_AFTER_DELETE | REASON_RELISTED_KEPT)
+            )
+        {
+            stored.marked.insert(item.path);
+        }
+    }
+    Ok(stored)
+}
+
+/// The names among `names` (`owner/repo`, lower case) that are skipped.
+fn skipped_among(cache: &Cache, names: &[String]) -> Result<HashSet<String>, CacheError> {
+    let mut skipped = HashSet::new();
+    for name in names {
+        if let Some((owner, repo)) = name.split_once('/') {
+            if cache.is_skipped(owner, repo)? {
+                skipped.insert(name.clone());
+            }
+        }
+    }
+    Ok(skipped)
+}
+
+/// The stored row of `owner/repo`, if the source has one.
+fn stored_row(
+    cache: &Cache,
+    name: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<Option<AccountRepoRow>, CacheError> {
+    let key = key_of(owner, repo);
+    Ok(cache
+        .remote_account_repos(name)?
+        .into_iter()
+        .find(|r| key_of(&r.owner, &r.repo) == key))
+}
+
+/// Writes rows that read nothing (new flags, a new `pushed_at`, a skipped
+/// repo), in one transaction. No row's head commit moves here: a row whose
+/// stored head is no longer the one it was made from is left as it is. A
+/// skipped repo takes only a row with no head commit and no push time.
 fn write_rows(cache: &Cache, name: &str, rows: &[AccountRepoRow]) -> Result<(), CacheError> {
     let tx = cache.connection().unchecked_transaction()?;
     for row in rows {
         // A repo promoted since the poll compared its list is not the
         // parent's any more (PR-9): its row must not come back.
         if cache.remote_repo_promoted(name, &row.owner, &row.repo)? {
+            continue;
+        }
+        if (row.head_sha.is_some() || row.pushed_at.is_some())
+            && cache.is_skipped(&row.owner, &row.repo)?
+        {
+            continue;
+        }
+        let head = stored_row(cache, name, &row.owner, &row.repo)?.and_then(|r| r.head_sha);
+        if head != row.head_sha {
             continue;
         }
         cache.upsert_account_repo(name, row)?;
@@ -877,7 +1031,10 @@ fn write_rows(cache: &Cache, name: &str, rows: &[AccountRepoRow]) -> Result<(), 
 }
 
 /// One repo's diff and its row, in ONE transaction: the head sha in
-/// `remote_account_repos` moves only here. `false` when the source is gone.
+/// `remote_account_repos` moves only here (and is cleared by a skip).
+/// `known` is the row the poll compared with, `None` for a new repo.
+/// Nothing is written for a repo that is skipped, or whose stored head is no
+/// longer `known`'s.
 fn commit_repo(
     cache: &Cache,
     name: &str,
@@ -885,29 +1042,48 @@ fn commit_repo(
     plan: &Plan,
     staged: &[(usize, Vec<u8>)],
     row: &AccountRepoRow,
-) -> Result<bool, CacheError> {
+    known: Option<&AccountRepoRow>,
+) -> Result<Committed, CacheError> {
     let Some(source) = cache.get_source(name)? else {
-        return Ok(false);
+        return Ok(Committed::Gone);
     };
     let tx = cache.connection().unchecked_transaction()?;
     // A repo promoted while this poll was reading it is the child's now
     // (PR-9): what was read is thrown away, and nothing of it is written.
     if cache.remote_repo_promoted(name, &row.owner, &row.repo)? {
-        return Ok(true);
+        return Ok(Committed::Discarded);
+    }
+    // A repo skipped while this poll was reading it, or skipped and released
+    // again (its head was cleared): what was read is not the whole repo.
+    let stored = stored_row(cache, name, &row.owner, &row.repo)?;
+    let moved = match known {
+        Some(known) => stored.is_none_or(|s| s.head_sha != known.head_sha),
+        None => stored.is_some_and(|s| s.head_sha.is_some()),
+    };
+    if moved || cache.is_skipped(&row.owner, &row.repo)? {
+        return Ok(Committed::Discarded);
     }
     // A folder of this repo promoted while this poll was reading it is the
     // child's now (PR-10): what was read has items in it, and is thrown away
     // whole. The repo's row does not move, so the next poll reads it again.
     let folders = cache.remote_promoted_folders(name, &row.owner, &row.repo)?;
     if items.iter().any(|i| under_any(&folders, &i.path)) {
-        return Ok(true);
+        return Ok(Committed::Discarded);
     }
     // A repo that reads again is no longer one that could not be read.
     clear_unreadable(cache, name, &format!("{}/{}/", row.owner, row.repo))?;
-    apply_plan(cache, name, source.id, items, plan, staged)?;
+    apply_plan(
+        cache,
+        name,
+        source.id,
+        items,
+        plan,
+        staged,
+        REASON_DELETED_ON_REMOTE,
+    )?;
     cache.upsert_account_repo(name, row)?;
     tx.commit()?;
-    Ok(true)
+    Ok(Committed::Stored)
 }
 
 /// Removes the repo's items, units and row in ONE transaction. The plan is
@@ -926,7 +1102,15 @@ fn remove_commit(
     };
     let plan = build_plan(cache, name, prefix, &[], clone_root)?;
     let tx = cache.connection().unchecked_transaction()?;
-    apply_plan(cache, name, source.id, &[], &plan, &[])?;
+    apply_plan(
+        cache,
+        name,
+        source.id,
+        &[],
+        &plan,
+        &[],
+        REASON_DELETED_ON_REMOTE,
+    )?;
     cache.delete_account_repo(name, owner, repo)?;
     tx.commit()?;
     Ok(Some(plan))
@@ -1202,5 +1386,179 @@ mod tests {
         memory.want_unread();
         assert!(memory.look_for_unread());
         assert!(!memory.look_for_unread());
+    }
+
+    /// New, re-read, flags-only and missing repos, each skipped and not.
+    #[test]
+    fn skipped_repos_are_taken_out_after_the_comparison() {
+        let unread = |mut r: AccountRepoRow| {
+            r.head_sha = None;
+            r.pushed_at = None;
+            r
+        };
+        let new = || vec![listed("dan", "New", Some(T2), "main")];
+        let cases = [
+            // (name, stored rows, listed, skipped, read after, rows written)
+            ("new", vec![], new(), false, 1, 0),
+            ("new, skipped", vec![], new(), true, 0, 1),
+            (
+                "pushed",
+                vec![row("dan", "New", Some(T1), "main")],
+                new(),
+                false,
+                1,
+                0,
+            ),
+            (
+                "pushed, skipped and still to clear",
+                vec![row("dan", "New", Some(T1), "main")],
+                new(),
+                true,
+                0,
+                0,
+            ),
+            (
+                "skipped and cleared",
+                vec![unread(row("dan", "New", None, "main"))],
+                new(),
+                true,
+                0,
+                0,
+            ),
+            (
+                "skipped and cleared, default branch changed",
+                vec![unread(row("dan", "New", None, "trunk"))],
+                new(),
+                true,
+                0,
+                1,
+            ),
+        ];
+        for (name, rows, page, skip, read, written) in cases {
+            let mut found = compare(&rows, &page, true);
+            let skipped: HashSet<String> = skip.then(|| key_of("dan", "new")).into_iter().collect();
+            let out = leave_skipped(&mut found, &skipped);
+            assert_eq!(found.new.len() + found.reread.len(), read, "{name}");
+            assert_eq!(out.len(), written, "{name}");
+            for r in out {
+                assert_eq!((r.head_sha, r.pushed_at), (None, None), "{name}");
+                assert_eq!(r.repo, "New", "{name}: GitHub's spelling");
+            }
+        }
+        // Flags only: nothing is read or written here, skipped or not.
+        // `write_rows` is what refuses a skipped row that still holds
+        // something read.
+        type Change = fn(&mut AccountRepo);
+        let changes: [(&str, Change); 3] = [
+            ("can_push", |r| r.can_push = false),
+            ("archived", |r| r.archived = true),
+            ("fork", |r| r.fork = true),
+        ];
+        for (name, change) in changes {
+            for skip in [false, true] {
+                let rows = [row("dan", "New", Some(T2), "main")];
+                let mut page = new();
+                change(&mut page[0]);
+                let mut found = compare(&rows, &page, true);
+                let skipped: HashSet<String> =
+                    skip.then(|| key_of("dan", "new")).into_iter().collect();
+                let out = leave_skipped(&mut found, &skipped);
+                assert!(found.new.is_empty() && found.reread.is_empty(), "{name}");
+                assert_eq!(found.flags.len(), 1, "{name}, skipped: {skip}");
+                assert!(out.is_empty(), "{name}, skipped: {skip}");
+            }
+        }
+        // Missing from a complete list: it goes, skipped or not. From a
+        // partial one it stays.
+        for complete in [true, false] {
+            for skip in [false, true] {
+                let rows = [unread(row("dan", "New", None, "main"))];
+                let mut found = compare(&rows, &[], complete);
+                let skipped: HashSet<String> =
+                    skip.then(|| key_of("dan", "new")).into_iter().collect();
+                assert!(leave_skipped(&mut found, &skipped).is_empty());
+                assert_eq!(found.missing.len(), usize::from(complete), "{skip}");
+            }
+        }
+    }
+
+    /// `commit_repo` and `write_rows` against a repo that moved on, or was
+    /// skipped, while the poll was reading it.
+    #[test]
+    fn nothing_read_is_stored_for_a_repo_that_is_skipped_or_has_moved_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path().join("cache.db")).unwrap();
+        cache
+            .add_whole_github_source(
+                &tephra_cache::NewRemoteSource {
+                    name: "gh",
+                    kind: "github",
+                    target: "*",
+                    branch: None,
+                    cursor: "c",
+                    now: 1,
+                },
+                &tephra_cache::RemoteSourceOptions {
+                    account: Some("dan".into()),
+                    include_orgs: true,
+                    include_forks: true,
+                    include_shared_drives: true,
+                    include_shared_with_me: true,
+                    subpath: None,
+                },
+                &[],
+                &[],
+                MAX_INDEXED_BYTES,
+            )
+            .unwrap();
+        let read = row("dan", "New", Some(T1), "main");
+        let cleared = AccountRepoRow {
+            head_sha: None,
+            pushed_at: None,
+            ..read.clone()
+        };
+        let plan = build_plan(&cache, "gh", "dan/New/", &[], dir.path()).unwrap();
+        let commit = |known: Option<&AccountRepoRow>| {
+            commit_repo(&cache, "gh", &[], &plan, &[], &read, known).unwrap()
+        };
+        let stored = || cache.remote_account_repos("gh").unwrap();
+
+        // Cleared since the poll compared (skipped, then released).
+        cache.upsert_account_repo("gh", &cleared).unwrap();
+        assert_eq!(commit(Some(&read)), Committed::Discarded);
+        write_rows(&cache, "gh", std::slice::from_ref(&read)).unwrap();
+        assert_eq!(stored(), std::slice::from_ref(&cleared));
+
+        cache
+            .register_source("dev", "/nowhere", tephra_cache::SourceStatus::Active)
+            .unwrap();
+        cache
+            .insert_local_clone(&tephra_cache::LocalCloneRow {
+                source: "dev".into(),
+                rel_path: "new".into(),
+                owner: "dan".into(),
+                repo: "new".into(),
+                is_worktree: false,
+            })
+            .unwrap();
+        assert_eq!(commit(Some(&cleared)), Committed::Discarded);
+        assert_eq!(commit(None), Committed::Discarded);
+        let pushed = AccountRepoRow {
+            pushed_at: Some(T2.into()),
+            ..cleared.clone()
+        };
+        write_rows(&cache, "gh", &[pushed]).unwrap();
+        assert_eq!(stored(), std::slice::from_ref(&cleared));
+        let archived = AccountRepoRow {
+            archived: true,
+            ..cleared.clone()
+        };
+        write_rows(&cache, "gh", std::slice::from_ref(&archived)).unwrap();
+        assert_eq!(stored(), [archived]);
+
+        cache.delete_local_clone("dev", "new").unwrap();
+        cache.upsert_account_repo("gh", &cleared).unwrap();
+        assert_eq!(commit(Some(&cleared)), Committed::Stored);
+        assert_eq!(stored(), std::slice::from_ref(&read));
     }
 }
