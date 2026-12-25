@@ -27,7 +27,8 @@ use crate::remote::reasons::skipped_local_primary;
 use crate::remote_github::{printable, GITHUB_KIND, WHOLE_ACCOUNT_TARGET};
 use crate::writer_gate::WriterGate;
 
-/// The primary clone of a skipped repo, as the reply of an add names it.
+/// The primary clone of a skipped repo, as the reply of an add and a
+/// `source.list` row name it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SkippedRepoWire {
     /// `owner/repo` in GitHub's spelling.

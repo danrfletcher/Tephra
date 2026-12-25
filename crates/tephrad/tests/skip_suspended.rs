@@ -695,6 +695,8 @@ fn e2_a_missing_source_root_keeps_it_suspended_and_offline() {
         w.d.registry.check_clones_now(true);
     }
     w.assert_suspended(SRC);
+    let row = w.d.source_row(SRC).unwrap();
+    assert_eq!(row["skipped_repos"][0]["offline"], true, "{row}");
     let reply =
         w.d.ok("source.add_github", json!({"name": "two", "repo": REPO}));
     assert_eq!(reply["skipped_repos"][0]["offline"], true, "{reply}");
@@ -846,4 +848,31 @@ fn a_whole_source_stored_during_the_add_refuses_it_as_skipped() {
         "{reply}"
     );
     assert!(w.cache().remote_source(SRC).unwrap().is_none());
+}
+
+// ---- G13: the row of a suspended source ------------------------------------
+
+#[test]
+fn g13_a_suspended_source_names_its_own_repo_until_release() {
+    let w = World::new();
+    let before = w.d.source_row(SRC).unwrap();
+    assert!(before.get("skipped_repos").is_none(), "{before}");
+    let clone = w.skip("tool");
+
+    let row = w.d.source_row(SRC).unwrap();
+    assert_eq!(
+        row["skipped_repos"],
+        json!([{"repo": REPO, "source": "dev", "rel_path": "tool",
+                "path": fs::canonicalize(&clone).unwrap().to_str().unwrap(),
+                "offline": false}]),
+        "{row}"
+    );
+    // No new status value (F10).
+    assert_eq!(row["status"], "active", "{row}");
+    assert!(row.get("status_reason").is_none(), "{row}");
+    assert!(!row.to_string().contains(PASSWORD), "{row}");
+
+    w.drop_clone(&clone);
+    let row = w.d.source_row(SRC).unwrap();
+    assert!(row.get("skipped_repos").is_none(), "{row}");
 }

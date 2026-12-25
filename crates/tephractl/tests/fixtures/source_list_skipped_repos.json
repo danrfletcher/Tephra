@@ -1,0 +1,140 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": [
+    {
+      "name": "notes",
+      "path": "/Users/dan/Documents/Notes",
+      "status": "active",
+      "last_scanned_at": null
+    },
+    {
+      "name": "gh",
+      "path": "github:@account",
+      "status": "active",
+      "last_scanned_at": null,
+      "kind": "github",
+      "repo": "@account",
+      "branch": null,
+      "cache": true,
+      "cache_bytes": 2048,
+      "git_bytes": 0,
+      "index_done": 3,
+      "index_total": 3,
+      "not_pushed": 0,
+      "behind": 0,
+      "head_sha": null,
+      "scope": "all repos",
+      "repo_count": 2,
+      "skipped_repos": [
+        {
+          "repo": "danrfletcher/Notes",
+          "source": "notes",
+          "rel_path": "",
+          "path": "/Users/dan/Documents/Notes",
+          "offline": false
+        },
+        {
+          "repo": "danrfletcher/Tephra",
+          "source": "dev",
+          "rel_path": "Tephra",
+          "path": "/Users/dan/Developer/Tephra",
+          "offline": true
+        }
+      ]
+    },
+    {
+      "name": "atlas",
+      "path": "github:danrfletcher/atlas",
+      "status": "active",
+      "last_scanned_at": null,
+      "kind": "github",
+      "repo": "danrfletcher/atlas",
+      "branch": "main",
+      "cache": true,
+      "cache_bytes": 0,
+      "git_bytes": 0,
+      "index_done": 0,
+      "index_total": 0,
+      "not_pushed": 0,
+      "behind": 0,
+      "skipped_repos": [
+        {
+          "repo": "danrfletcher/atlas",
+          "source": "dev",
+          "rel_path": "atlas",
+          "path": "/Users/dan/Developer/atlas",
+          "offline": false
+        }
+      ]
+    },
+    {
+      "name": "docs",
+      "path": "github:danrfletcher/atlas",
+      "status": "active",
+      "last_scanned_at": null,
+      "kind": "github",
+      "repo": "danrfletcher/atlas",
+      "branch": "main",
+      "cache": true,
+      "cache_bytes": 0,
+      "index_done": 0,
+      "index_total": 0,
+      "not_pushed": 0,
+      "behind": 0,
+      "skipped_repos": [
+        {
+          "repo": "danrfletcher/atlas",
+          "source": "dev",
+          "rel_path": "atlas",
+          "path": "/Users/dan/Developer/atlas",
+          "offline": false
+        }
+      ]
+    },
+    {
+      "name": "tool",
+      "path": "github:danrfletcher/tool",
+      "status": "active",
+      "last_scanned_at": null,
+      "kind": "github",
+      "repo": "danrfletcher/tool",
+      "branch": "main",
+      "cache": true,
+      "cache_bytes": 10,
+      "git_bytes": 20,
+      "index_done": 0,
+      "index_total": 0,
+      "not_pushed": 0,
+      "behind": 0
+    },
+    {
+      "name": "gh-empty",
+      "path": "github:@account",
+      "status": "active",
+      "last_scanned_at": null,
+      "kind": "github",
+      "repo": "@account",
+      "branch": null,
+      "cache": true,
+      "cache_bytes": 0,
+      "git_bytes": 0,
+      "index_done": 0,
+      "index_total": 0,
+      "not_pushed": 0,
+      "behind": 0,
+      "head_sha": null,
+      "scope": "all repos",
+      "repo_count": 0,
+      "skipped_repos": [
+        {
+          "repo": "o/bad\u001b[2Jname",
+          "source": "ev\nil",
+          "rel_path": "x",
+          "path": "/tmp/x\u0007y",
+          "offline": false
+        }
+      ]
+    }
+  ]
+}

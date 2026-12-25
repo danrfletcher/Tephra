@@ -1592,6 +1592,23 @@ struct WritePause {
     written: HashSet<PathBuf>,
 }
 
+/// Sets `offline` of every skipped repo from the disk: true when the root of
+/// its primary's source cannot be read now, whatever the stored status says.
+/// Each root is read at most once.
+fn mark_unreadable_primaries(
+    rows: &[SourceRow],
+    remotes: &mut HashMap<String, crate::remote_github::RemoteListing>,
+) {
+    let mut unreadable: HashMap<String, bool> = HashMap::new();
+    for skipped in remotes.values_mut().flat_map(|l| &mut l.skipped_repos) {
+        skipped.offline = *unreadable.entry(skipped.source.clone()).or_insert_with(|| {
+            rows.iter()
+                .find(|r| r.name == skipped.source)
+                .is_none_or(|r| std::fs::read_dir(&r.path).is_err())
+        });
+    }
+}
+
 /// One `source.list` row: the stored row plus the runtime
 /// `permission_denied` overlay.
 #[derive(Debug, Clone, PartialEq)]
@@ -2950,10 +2967,12 @@ impl SourceRegistry {
     /// source whose initial scan has not finished, the live
     /// `(index_done, index_total)` counters. Like [`SourceRegistry::list`]
     /// it reads on its own read-only connection and takes no cache lock.
+    /// Whether a skipped repo's local copy is offline is read from the
+    /// disk, one read per local source root.
     pub fn list_with_runtime_status(&self) -> Result<Vec<SourceListing>, RegistryError> {
         let cache = Cache::open_read_only(&self.cache_path)?;
         let rows = cache.list_sources()?;
-        let remotes: HashMap<String, crate::remote_github::RemoteListing> =
+        let mut remotes: HashMap<String, crate::remote_github::RemoteListing> =
             if rows.iter().any(|r| r.is_remote()) {
                 cache
                     .remote_sources()?
@@ -2967,6 +2986,7 @@ impl SourceRegistry {
                 HashMap::new()
             };
         drop(cache);
+        mark_unreadable_primaries(&rows, &mut remotes);
         let denied = self.permission_denied.lock().unwrap();
         let jobs = self.scan_jobs.lock().unwrap_or_else(|p| p.into_inner());
         Ok(rows

@@ -429,7 +429,8 @@ pub struct RemoteAddWire {
     pub status: String,
     pub index_done: usize,
     pub index_total: usize,
-    /// The repos listed (a whole-account add only; left out for one repo).
+    /// The repos listed, less those with a local clone (a whole-account
+    /// add only; left out for one repo).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repos: Option<usize>,
     /// The repos a whole-account add left out, each `needs_attention` with
@@ -484,6 +485,8 @@ pub struct RemoteListing {
     /// its row: its scope and its count. `None` for a single repo or
     /// folder.
     pub whole: Option<WholeListing>,
+    /// The repos left out of a GitHub source for a local clone, by `repo`.
+    pub skipped_repos: Vec<SkippedRepoWire>,
 }
 
 /// The scope and the count of a whole-account source's `source.list` row.
@@ -1163,15 +1166,45 @@ impl SourceRegistry {
                 DriveHolds::default()
             },
             whole,
+            skipped_repos: skipped_listing(cache, source),
         })
     }
+}
+
+/// The skipped repos a GitHub source's `source.list` row names, sorted by
+/// `repo`: for a whole account, those its repo rows list (in GitHub's
+/// spelling); for a one-repo or repo-folder source, its own repo if it is
+/// suspended. Empty for any other source. `offline` is not final: the caller
+/// looks at the disk once the cache connection is closed.
+fn skipped_listing(cache: &Cache, source: &RemoteSourceRow) -> Vec<SkippedRepoWire> {
+    if source.kind != GITHUB_KIND {
+        return Vec::new();
+    }
+    let repos: Vec<(String, String)> = if source.target == WHOLE_ACCOUNT_TARGET {
+        cache
+            .remote_account_repos(&source.name)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.owner, r.repo))
+            .collect()
+    } else {
+        RepoRef::parse(&source.target)
+            .map(|r| vec![(r.owner().to_string(), r.name().to_string())])
+            .unwrap_or_default()
+    };
+    let mut skipped: Vec<SkippedRepoWire> = repos
+        .iter()
+        .filter_map(|(owner, repo)| skipped_repo(cache, owner, repo).ok().flatten())
+        .collect();
+    skipped.sort_by(|a, b| a.repo.cmp(&b.repo));
+    skipped
 }
 
 /// The scope and count of `source` when it is a whole-account GitHub source
 /// (`target` `@account`) or a whole-Drive source (`@drive`), else `None`.
 /// The switches come from the source's `remote_source_options` row (all on
-/// when it has none); the count is the repos of its last listing (GitHub)
-/// or the folders its items sit in (Drive).
+/// when it has none); the count is the repos of its last listing that are
+/// not skipped (GitHub) or the folders its items sit in (Drive).
 fn whole_listing(cache: &Cache, source: &RemoteSourceRow) -> Option<WholeListing> {
     const SEP: &str = " · ";
     let options = cache.remote_source_options(&source.name).ok().flatten();

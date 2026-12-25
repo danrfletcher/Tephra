@@ -773,3 +773,239 @@ fn a_restart_with_only_a_kept_copy_left_writes_nothing() {
     assert_eq!(w.d.source_row(SRC).unwrap()["status"], "active");
     w.d.close();
 }
+
+// ---- G13: the `source.list` row --------------------------------------------
+
+/// The `repo` of every entry of the account row's `skipped_repos`.
+fn skipped_names(row: &Value) -> Vec<String> {
+    row["skipped_repos"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|e| e["repo"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn keys(row: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = row.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// The empty-folder and file paths `unit.list` shows for the account.
+fn listed_paths(w: &World) -> Vec<String> {
+    w.d.entries(SRC)
+        .iter()
+        .map(|e| e["rel_path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+impl World {
+    fn gh_row(&self) -> Value {
+        self.d.source_row(SRC).expect("the account")
+    }
+}
+
+#[test]
+fn g13_the_row_names_each_skipped_repo_and_counts_and_folders_leave_it_out() {
+    const EMPTY: &str = "danrfletcher/empty";
+    let w = World::with(|fake| {
+        add_repo(fake, ALPHA, "zebrafinch");
+        add_repo(fake, BETA, "yellowhammer");
+        add_repo(fake, COURSE, "xenops");
+        fake.gh.add_repo(EMPTY, "main");
+        fake.gh.set_empty(EMPTY, true);
+    });
+    w.add();
+    let dev = w.register_dev();
+    let local_keys = keys(&w.d.source_row("dev").unwrap());
+    let before = w.gh_row();
+    assert!(before.get("skipped_repos").is_none(), "{before}");
+    assert_eq!(before["repo_count"], 4);
+
+    // A source whose root is itself a clone.
+    let root = w.home.path().join("root");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("local.md"), "# local\n").unwrap();
+    fs::write(
+        root.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:danrfletcher/beta.git\n",
+    )
+    .unwrap();
+    w.d.registry
+        .register_and_wait("root", root.clone())
+        .expect("register root");
+    w.clone_of("alpha", ALPHA);
+    w.clone_of("empty", EMPTY);
+    // A clone of a repo the account does not list.
+    w.clone_of("other", "someone/other");
+    w.pass();
+
+    let requests = w.fake.requests();
+    let watch = w.cache();
+    let version = World::data_version(&watch);
+    let row = w.gh_row();
+    assert_eq!(w.fake.requests(), requests, "source.list sends nothing");
+    assert_eq!(World::data_version(&watch), version, "and writes nothing");
+
+    let entry = |repo: &str, source: &str, rel: &str, path: &Path| {
+        json!({"repo": repo, "source": source, "rel_path": rel,
+               "path": path.to_str().unwrap(), "offline": false})
+    };
+    // A source's path is kept with its links resolved.
+    let root = fs::canonicalize(&root).unwrap();
+    let dev = fs::canonicalize(&dev).unwrap();
+    // By `repo` in byte order, in GitHub's spelling.
+    assert_eq!(
+        row["skipped_repos"],
+        json!([
+            entry(BETA, "root", "", &root),
+            entry(ALPHA, "dev", "alpha", &dev.join("alpha")),
+            entry(EMPTY, "dev", "empty", &dev.join("empty")),
+        ]),
+        "{row}"
+    );
+    assert_eq!(row["repo_count"], 1, "{row}");
+    assert_eq!(row["status"], "active", "{row}");
+    let paths = listed_paths(&w);
+    assert!(paths.iter().any(|p| p.starts_with(COURSE)), "{paths:?}");
+    for gone in [ALPHA, BETA, EMPTY] {
+        assert!(!paths.iter().any(|p| p.starts_with(gone)), "{paths:?}");
+    }
+    assert_eq!(keys(&w.d.source_row("dev").unwrap()), local_keys);
+    assert!(w
+        .d
+        .source_row("root")
+        .unwrap()
+        .get("skipped_repos")
+        .is_none());
+    w.d.close();
+}
+
+#[test]
+fn g13_a_repo_with_no_commit_still_shows_as_an_empty_folder() {
+    const EMPTY: &str = "danrfletcher/empty";
+    let w = World::with(|fake| {
+        add_repo(fake, ALPHA, "zebrafinch");
+        fake.gh.add_repo(EMPTY, "main");
+        fake.gh.set_empty(EMPTY, true);
+    });
+    w.add();
+    w.skip("alpha", ALPHA);
+    let paths = listed_paths(&w);
+    assert!(paths.iter().any(|p| p == EMPTY), "{paths:?}");
+    assert!(!paths.iter().any(|p| p == ALPHA), "{paths:?}");
+    w.d.close();
+}
+
+#[test]
+fn g13_an_add_counts_only_the_repos_it_does_not_skip() {
+    let w = World::new();
+    w.register_dev();
+    w.clone_of("alpha", ALPHA);
+    let reply = w.add();
+    assert_eq!(reply["repos"], 2, "{reply}");
+    assert_eq!(w.gh_row()["repo_count"], 2);
+    assert_eq!(skipped_names(&w.gh_row()), [ALPHA]);
+    w.d.close();
+}
+
+#[test]
+fn e1_one_entry_names_the_primary_of_two_clones_then_the_other() {
+    let w = World::added();
+    w.skip("alpha", ALPHA);
+    w.skip("deeper/alpha", ALPHA);
+    let entries = w.gh_row()["skipped_repos"].clone();
+    assert_eq!(entries.as_array().unwrap().len(), 1, "{entries}");
+    assert_eq!(entries[0]["rel_path"], "alpha");
+
+    assert!(Cache::open(&w.d.cache_path)
+        .unwrap()
+        .delete_local_clone("dev", "alpha")
+        .unwrap());
+    let entries = w.gh_row()["skipped_repos"].clone();
+    assert_eq!(entries.as_array().unwrap().len(), 1, "{entries}");
+    assert_eq!(entries[0]["rel_path"], "deeper/alpha");
+    w.d.close();
+}
+
+#[test]
+fn e2_offline_follows_the_source_root_with_no_restart() {
+    let w = World::added();
+    w.skip("alpha", ALPHA);
+    let online = w.gh_row()["skipped_repos"].clone();
+    assert_eq!(online[0]["offline"], false);
+    let dev = w.home.path().join("dev");
+    let away = w.home.path().join("away");
+    fs::rename(&dev, &away).unwrap();
+    let mut offline = online.clone();
+    offline[0]["offline"] = json!(true);
+    assert_eq!(w.gh_row()["skipped_repos"], offline);
+    fs::rename(&away, &dev).unwrap();
+    assert_eq!(w.gh_row()["skipped_repos"], online);
+    w.d.close();
+}
+
+#[test]
+fn g13_every_repo_skipped_counts_none_and_release_brings_one_back() {
+    let w = World::added();
+    w.skip("alpha", ALPHA);
+    w.skip("beta", BETA);
+    w.skip("course", COURSE);
+    let row = w.gh_row();
+    assert_eq!(row["repo_count"], 0, "{row}");
+    assert_eq!(skipped_names(&row), [BETA, ALPHA, COURSE]);
+
+    fs::remove_dir_all(w.home.path().join("dev/alpha/.git")).unwrap();
+    w.pass();
+    w.pass();
+    let row = w.gh_row();
+    assert_eq!(row["repo_count"], 1, "{row}");
+    assert_eq!(skipped_names(&row), [BETA, COURSE]);
+    w.d.close();
+}
+
+#[test]
+fn g13_a_restart_with_github_unreachable_names_the_same_repos() {
+    let w = World::added();
+    w.skip("alpha", ALPHA);
+    let before = w.gh_row();
+    let World {
+        fake,
+        clock,
+        d,
+        home,
+    } = w;
+    let data = d.close_keeping_sources().expect("its own data dir");
+    fake.network_down();
+    let d = start(&fake, &clock, Some(data.path()), true);
+    let w = World {
+        fake,
+        clock,
+        d,
+        home,
+    };
+    let row = w.gh_row();
+    assert_eq!(row["skipped_repos"], before["skipped_repos"], "{row}");
+    assert_eq!(row["repo_count"], before["repo_count"], "{row}");
+    w.d.close();
+}
+
+#[test]
+fn f4_no_part_of_the_origin_url_but_the_repo_is_listed() {
+    let w = World::added();
+    w.skip("alpha", ALPHA);
+    fs::write(
+        w.home.path().join("dev/alpha/.git/config"),
+        "[remote \"origin\"]\n\turl = ssh://urluser9:urlpass9@github.com:2222/danrfletcher/alpha.git\n",
+    )
+    .unwrap();
+    w.pass();
+    let list = w.d.ok("source.list", json!({})).to_string();
+    assert!(list.contains("skipped_repos"), "{list}");
+    for part in ["urluser9", "urlpass9", "2222", "github.com"] {
+        assert!(!list.contains(part), "{part}: {list}");
+    }
+    w.d.close();
+}

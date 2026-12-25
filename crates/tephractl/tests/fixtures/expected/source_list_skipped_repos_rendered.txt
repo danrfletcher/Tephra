@@ -1,0 +1,12 @@
+NAME                 STATUS    PATH
+notes                active    /Users/dan/Documents/Notes
+gh                   active    github (all repos)
+                     2 repos, 2 skipped (local copy), cache on, cached 2048 bytes, last sync never
+atlas                active    github:danrfletcher/atlas
+                     skipped (local copy), branch main, cache on, cached 0 bytes, .git 0 bytes, last sync never
+docs                 active    github:danrfletcher/atlas
+                     skipped (local copy), branch main, cache on, cached 0 bytes, last sync never
+tool                 active    github:danrfletcher/tool
+                     branch main, cache on, cached 10 bytes, .git 20 bytes, last sync never
+gh-empty             active    github (all repos)
+                     0 repos, 1 skipped (local copy), cache on, cached 0 bytes, last sync never

@@ -517,16 +517,24 @@ impl Cache {
     }
 
     /// `owner/repo` of every repo of the whole-account source `name` that
-    /// has no commit: listed as an empty folder. Read-only.
+    /// has no commit: listed as an empty folder. A skipped repo
+    /// ([`Cache::is_skipped`]) keeps its row with no commit and is not one
+    /// of them. Read-only.
     pub fn remote_empty_repo_folders(&self, name: &str) -> Result<Vec<String>, CacheError> {
         let mut stmt = self.connection().prepare(
-            "SELECT owner || '/' || repo FROM remote_account_repos \
+            "SELECT owner, repo FROM remote_account_repos \
              WHERE source = ?1 AND head_sha IS NULL ORDER BY owner, repo",
         )?;
         let rows = stmt
-            .query_map([name], |r| r.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
-        Ok(rows)
+            .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?;
+        let mut folders = Vec::new();
+        for (owner, repo) in rows {
+            if !self.is_skipped(&owner, &repo)? {
+                folders.push(format!("{owner}/{repo}"));
+            }
+        }
+        Ok(folders)
     }
 
     /// The first half of adding a source whose feed position must be kept
@@ -770,14 +778,19 @@ impl Cache {
     }
 
     /// How many repos the last listing of the whole-account source `name`
-    /// saw (its `remote_account_repos` rows). Read-only.
+    /// saw (its `remote_account_repos` rows), skipped repos
+    /// ([`Cache::is_skipped`]) left out. Read-only.
     pub fn remote_account_repo_count(&self, name: &str) -> Result<u64, CacheError> {
-        let count: i64 = self.connection().query_row(
-            "SELECT count(*) FROM remote_account_repos WHERE source = ?1",
-            [name],
-            |r| r.get(0),
-        )?;
-        Ok(count.max(0) as u64)
+        let mut stmt = self
+            .connection()
+            .prepare("SELECT owner, repo FROM remote_account_repos WHERE source = ?1")?;
+        let mut rows = stmt.query([name])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let (owner, repo): (String, String) = (row.get(0)?, row.get(1)?);
+            count += u64::from(!self.is_skipped(&owner, &repo)?);
+        }
+        Ok(count)
     }
 
     /// How many folders the items of the remote source `name` sit in,

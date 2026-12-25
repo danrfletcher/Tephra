@@ -648,3 +648,42 @@ fn f4_no_refusal_and_no_log_line_shows_the_origin_url() {
         }
     }
 }
+
+// ---- G13: which rows name a promoted child's repo --------------------------
+
+/// The `repo`s of the `skipped_repos` of `source`'s row.
+fn skipped_on(w: &World, source: &str) -> Vec<String> {
+    let row = w.d.source_row(source).expect("listed");
+    row["skipped_repos"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|e| e["repo"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn g13_a_suspended_whole_repo_child_shows_the_repo_on_its_own_row_only() {
+    let w = World::promoted();
+    let count = w.d.source_row(SRC).unwrap()["repo_count"].clone();
+    w.skip("tool", ALPHA);
+    w.sync();
+    assert_eq!(skipped_on(&w, CHILD), [ALPHA]);
+    assert_eq!(skipped_on(&w, SRC), Vec::<String>::new());
+    assert_eq!(w.d.source_row(SRC).unwrap()["repo_count"], count);
+}
+
+#[test]
+fn g13_a_suspended_folder_child_shows_the_repo_on_both_rows() {
+    let w = World::new();
+    w.promote_ok("docs", &format!("{ALPHA}/docs"));
+    let count = w.d.source_row(SRC).unwrap()["repo_count"]
+        .as_u64()
+        .expect("a count");
+    w.skip("tool", ALPHA);
+    w.sync();
+    assert_eq!(skipped_on(&w, "docs"), [ALPHA]);
+    assert_eq!(skipped_on(&w, SRC), [ALPHA]);
+    assert_eq!(w.d.source_row(SRC).unwrap()["repo_count"], count - 1);
+}

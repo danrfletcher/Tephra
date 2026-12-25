@@ -363,6 +363,10 @@ pub struct RemoteRowWire {
     /// how many there are). Left out when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attention: Vec<HeldItemWire>,
+    /// The repos a GitHub source leaves out for a local clone, sorted by
+    /// `repo`. Left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_repos: Vec<crate::clones::SkippedRepoWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_reason: Option<String>,
     /// The keys only a whole-account source (a whole GitHub account or a
@@ -459,6 +463,7 @@ impl From<SourceListing> for SourceRowWire {
                     .into_iter()
                     .map(|(path, reason)| HeldItemWire { path, reason })
                     .collect(),
+                skipped_repos: remote.skipped_repos,
                 status_reason: remote.status_reason,
                 whole: remote.whole.map(|w| WholeRowWire {
                     head_sha: None,

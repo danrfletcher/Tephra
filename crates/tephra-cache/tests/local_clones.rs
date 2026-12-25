@@ -4,8 +4,8 @@
 mod common;
 
 use tephra_cache::{
-    Cache, CacheError, FaultInjector, LocalCloneRow, NewFixLog, NewSourceRename, SourceRenamed,
-    SourceStatus, CURRENT_SCHEMA_VERSION, REMOTE_SOURCE_TABLES,
+    AccountRepoRow, Cache, CacheError, FaultInjector, LocalCloneRow, NewFixLog, NewSourceRename,
+    SourceRenamed, SourceStatus, CURRENT_SCHEMA_VERSION, REMOTE_SOURCE_TABLES,
 };
 
 fn row(source: &str, rel_path: &str, owner: &str, repo: &str, is_worktree: bool) -> LocalCloneRow {
@@ -451,4 +451,79 @@ fn write_for_local_source_checks_the_source_by_id() {
         .write_for_local_source("dev", Some(id), insert)
         .unwrap());
     assert_eq!(cache.local_clones().unwrap(), [clone]);
+}
+
+#[test]
+fn both_account_repo_counts_leave_skipped_repos_out() {
+    /// (owner, repo as GitHub spells it, has a commit, the source of its
+    /// clone, counted, listed as an empty folder)
+    type Case = (
+        &'static str,
+        &'static str,
+        bool,
+        Option<&'static str>,
+        bool,
+        bool,
+    );
+    let cases: [Case; 7] = [
+        ("o", "indexed", true, None, true, false),
+        ("o", "empty", false, None, true, true),
+        ("o", "skipped", false, Some("dev"), false, false),
+        // A clone found and not yet cleared: the row still has its commit.
+        ("o", "uncleared", true, Some("dev"), false, false),
+        ("Org-X", "MiXed", false, Some("dev"), false, false),
+        ("o", "orphan", false, Some("gone"), true, true),
+        ("o", "orphan-indexed", true, Some("gone"), true, false),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let cache = common::open_temp_cache(&dir);
+    register(&cache, "dev", "/dev");
+    for (i, (owner, repo, commit, clone, ..)) in cases.iter().enumerate() {
+        cache
+            .upsert_account_repo(
+                "gh",
+                &AccountRepoRow {
+                    owner: owner.to_string(),
+                    repo: repo.to_string(),
+                    default_branch: Some("main".to_string()),
+                    head_sha: commit.then(|| "abc".to_string()),
+                    pushed_at: None,
+                    can_push: true,
+                    archived: false,
+                    fork: false,
+                },
+            )
+            .unwrap();
+        if let Some(source) = clone {
+            let rel = format!("c{i}");
+            cache
+                .insert_local_clone(&row(source, &rel, owner, repo, false))
+                .unwrap();
+        }
+    }
+
+    let counted = cases.iter().filter(|c| c.4).count() as u64;
+    assert_eq!(cache.remote_account_repo_count("gh").unwrap(), counted);
+    let mut folders: Vec<String> = cases
+        .iter()
+        .filter(|c| c.5)
+        .map(|c| format!("{}/{}", c.0, c.1))
+        .collect();
+    folders.sort();
+    assert_eq!(cache.remote_empty_repo_folders("gh").unwrap(), folders);
+
+    // Once the clones are gone every repo is back.
+    for clone in cache.local_clones().unwrap() {
+        cache
+            .delete_local_clone(&clone.source, &clone.rel_path)
+            .unwrap();
+    }
+    assert_eq!(
+        cache.remote_account_repo_count("gh").unwrap(),
+        cases.len() as u64
+    );
+    assert_eq!(
+        cache.remote_empty_repo_folders("gh").unwrap().len(),
+        cases.iter().filter(|c| !c.2).count()
+    );
 }

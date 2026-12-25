@@ -1161,3 +1161,51 @@ fn a_scanning_local_row_sits_in_the_same_table_as_a_remote_one() {
          \x20                    branch main, cache on, cached 0 bytes, .git 0 bytes, last sync never\n"
     );
 }
+
+// ---- G13: skipped repos ---------------------------------------------------
+
+fn run_skipped(command: &Command, json: bool) -> (commands::CommandOutcome, MockServer) {
+    let server = MockServer::start(vec![Behavior::Respond {
+        status: 200,
+        body: load_fixture("source_list_skipped_repos"),
+    }]);
+    let client = client_for(&server);
+    let mut stdin: &[u8] = &[];
+    let outcome = commands::execute(command, json, &client, &mut stdin);
+    (outcome, server)
+}
+
+#[test]
+fn source_list_counts_skipped_repos_and_marks_a_suspended_source() {
+    let (outcome, _server) = run_skipped(&Command::SourceList, false);
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        load_expected("source_list_skipped_repos_rendered")
+    );
+}
+
+#[test]
+fn status_prints_one_line_per_skipped_repo_after_the_table() {
+    let (outcome, server) = run_skipped(&Command::Status, false);
+    assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        load_expected_templated("status_skipped_repos.template", &server.addr)
+    );
+}
+
+#[test]
+fn json_output_of_both_commands_carries_skipped_repos_as_the_daemon_sent_it() {
+    let fixture = load_fixture("source_list_skipped_repos");
+    let sent = &fixture["result"];
+    assert!(sent[1]["skipped_repos"].is_array());
+
+    let (list, _server) = run_skipped(&Command::SourceList, true);
+    let list: serde_json::Value = serde_json::from_str(&list.stdout).unwrap();
+    assert_eq!(&list, sent);
+
+    let (status, _server) = run_skipped(&Command::Status, true);
+    let status: serde_json::Value = serde_json::from_str(&status.stdout).unwrap();
+    assert_eq!(&status["sources"], sent);
+}

@@ -616,6 +616,31 @@ fn a_clone_deleted_while_down_is_dropped_by_the_second_counting_pass() {
     assert_eq!(w.stored(), [""; 0]);
 }
 
+/// The README's way to choose between two clones: an edit to
+/// `.tephraignore` counts from the next restart, not before.
+#[test]
+fn ignoring_the_primary_moves_it_to_the_other_clone_after_a_restart() {
+    let mut w = World::new();
+    for (source, rel) in [("a", "a/tool"), ("b", "bb/tool")] {
+        w.clone_at(rel, "o/r");
+        w.write(&format!("{rel}/n.md"), "# N\n");
+        w.register(source, rel.trim_end_matches("/tool"));
+    }
+    w.pass();
+    assert_eq!(w.primary().as_deref(), Some("a"));
+
+    w.write("a/.tephraignore", "tool\n");
+    w.passes(3);
+    assert_eq!(w.primary().as_deref(), Some("a"), "not reloaded yet");
+
+    restart(&mut w);
+    w.registry.start_all(|| false);
+    w.pass();
+    assert_eq!(w.primary().as_deref(), Some("a"));
+    w.pass();
+    assert_eq!(w.primary().as_deref(), Some("b"));
+}
+
 #[test]
 fn a_shutdown_stops_a_running_pass_before_its_next_folder() {
     let w = World::new();

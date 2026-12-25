@@ -169,7 +169,7 @@ impl SourceRegistry {
 
         // 6. One transaction. The checks are made again under the cache
         // lock, so of two adds racing for one login exactly one stores.
-        let (adoption, rows, files) = {
+        let (adoption, rows, repos, files) = {
             let cache = self.cache.lock().unwrap();
             let lowered = name.to_lowercase();
             if cache
@@ -240,7 +240,13 @@ impl SourceRegistry {
                     MAX_INDEXED_BYTES,
                 )
             })?;
-            (adoption, rows, new_items.len())
+            // The reply's count leaves skipped repos out, as `source.list`
+            // does.
+            let mut repos = 0;
+            for row in &rows {
+                repos += usize::from(!cache.is_skipped(&row.owner, &row.repo)?);
+            }
+            (adoption, rows, repos, new_items.len())
         };
         tracing::info!(
             source = %name,
@@ -270,7 +276,7 @@ impl SourceRegistry {
             status: STATUS_INDEXING.to_string(),
             index_done: progress.done,
             index_total: progress.total,
-            repos: Some(rows.len()),
+            repos: Some(repos),
             skipped: Some(skipped),
             adopted: (!adoption.adopted.is_empty()).then_some(adoption.adopted),
             not_adopted: (!adoption.left.is_empty()).then_some(adoption.left),

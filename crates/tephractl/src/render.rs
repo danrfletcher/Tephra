@@ -706,7 +706,10 @@ pub fn behind_line(name: &str, behind: u64, fixes: u64) -> String {
 /// `github:owner/repo` as the path and one detail line under it (a whole
 /// account or whole Drive source, which carries a `scope`, shows
 /// `github (all repos)` as the path and its count, cache and last sync on
-/// the detail line, with no branch and no `.git`), then (when
+/// the detail line, with no branch and no `.git`). A GitHub row with
+/// `skipped_repos` says `N skipped (local copy)` after the repo count of a
+/// whole account, and starts the detail line of a suspended source (any
+/// other) with `skipped (local copy)`; its status is shown as sent. Then (when
 /// the source has a git clone) `<name>: N changes not pushed` and
 /// `<name>: behind by N` (`behind by N (Tephra fix)` when every one of the
 /// N commits is a link fix Tephra made, `behind by N (F Tephra fix)` when F
@@ -827,6 +830,14 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
             .get("last_scanned_at")
             .and_then(Value::as_i64)
             .map_or_else(|| "never".to_string(), format_time);
+        let skipped = skipped_repos(row).len();
+        // A one-repo or repo-folder source has skipped repos only when it
+        // is suspended for its own.
+        let suspended = if scope.is_none() && skipped > 0 {
+            "skipped (local copy), "
+        } else {
+            ""
+        };
         if scope.is_some() {
             // A whole source has its count (repos or folders), and no branch
             // and no `.git`: it has no clone.
@@ -836,8 +847,12 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
                 (bytes("repo_count"), "repo")
             };
             let plural = if count == 1 { "" } else { "s" };
+            let skipped = match skipped {
+                0 => String::new(),
+                n => format!(", {n} skipped (local copy)"),
+            };
             out.push_str(&format!(
-                "{:<20} {count} {noun}{plural}, cache {cache}, cached {} bytes, last sync {synced}\n",
+                "{:<20} {count} {noun}{plural}{skipped}, cache {cache}, cached {} bytes, last sync {synced}\n",
                 "",
                 bytes("cache_bytes"),
             ));
@@ -850,7 +865,7 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
             ));
         } else if let Some(git) = row.get("git_bytes").and_then(Value::as_u64) {
             out.push_str(&format!(
-                "{:<20} branch {branch}, cache {cache}, cached {} bytes, .git {git} bytes, last sync {synced}\n",
+                "{:<20} {suspended}branch {branch}, cache {cache}, cached {} bytes, .git {git} bytes, last sync {synced}\n",
                 "",
                 bytes("cache_bytes"),
             ));
@@ -858,7 +873,7 @@ fn render_source_table_remote(rows: &[Value], format_time: &dyn Fn(i64) -> Strin
             // A folder of a repo has no clone slot: the daemon sends no
             // `git_bytes`, so no `.git` figure is shown.
             out.push_str(&format!(
-                "{:<20} branch {branch}, cache {cache}, cached {} bytes, last sync {synced}\n",
+                "{:<20} {suspended}branch {branch}, cache {cache}, cached {} bytes, last sync {synced}\n",
                 "",
                 bytes("cache_bytes"),
             ));
@@ -1063,6 +1078,14 @@ pub fn render_drive_source_added(result: &Value) -> String {
     out
 }
 
+/// The `skipped_repos` of a `source.list` row (left out when empty).
+fn skipped_repos(row: &Value) -> &[Value] {
+    row.get("skipped_repos")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
 /// `status` (G8): bound address (known client-side — this crate
 /// always dials the address it was told to, so there is nothing to
 /// ask the daemon for here) plus per-source scan state from
@@ -1070,10 +1093,29 @@ pub fn render_drive_source_added(result: &Value) -> String {
 /// PR-6's RPC surface exposes no verb that reports it (see this
 /// crate's top-level doc comment / the coder's summary for this PR),
 /// so that line says so plainly instead of inventing a number.
+/// After the whole table comes one line for each skipped repo of each
+/// source, `<source>: <owner/repo> skipped: local copy at <path>`, with
+/// ` (offline)` when the copy cannot be read, in row order and then
+/// `skipped_repos` order.
 pub fn render_status(addr: &str, rows: &[Value]) -> String {
     let mut out = format!("Daemon address: {addr}\n");
     out.push_str("Daemon uptime: unavailable (tephrad does not expose an uptime RPC method)\n");
     out.push_str(&render_source_table(rows));
+    for row in rows {
+        let name = printable(str_field(row, "name"));
+        for skipped in skipped_repos(row) {
+            let offline = if bool_field(skipped, "offline") {
+                " (offline)"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "{name}: {} skipped: local copy at {}{offline}\n",
+                printable(str_field(skipped, "repo")),
+                printable(str_field(skipped, "path")),
+            ));
+        }
+    }
     out
 }
 
