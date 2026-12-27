@@ -33,6 +33,50 @@ Every pull request had to pass those last three before it was opened.
 
 On a Mac, `tephractl daemon install` runs `tephrad` as a launchd agent instead (see [the daemon section](docs/ARCHITECTURE.md#running-the-daemon-on-macos)).
 
+## Deploying from `dev`
+
+The build pipeline keeps a checkout on the Mac up to date with `dev` and runs `.vector/deploy/deploy` there, then `.vector/deploy/health`.
+
+**Before the first deploy**, the Mac needs the "Tephra Local" signing identity. Without it the deploy hook does nothing and fails, because creating it asks for your approval. Run `tephractl daemon install` once by hand in Terminal (`cargo build --release --locked`, then `./target/release/tephractl daemon install`). If that was interrupted while creating the identity, run `security delete-identity -c "Tephra Local"` and delete any `$TMPDIR/tephra-identity-*` folder (it can hold the unencrypted key) before trying again.
+
+A deploy:
+
+1. builds with `cargo build --release --locked` (a failed build touches nothing installed, and a build that leaves more than 900 s used installs nothing);
+2. if the installed daemon passes the check below, copies the installed binary and plist to `tephrad.previous` and `plist.previous` in `~/Library/Application Support/tephra/bin/` (one generation);
+3. runs `target/release/tephractl daemon install`, stopped after 120 s;
+4. checks the result: `daemon status` shows the agent installed, running, signed by "Tephra Local" and able to read `~/Documents`; every local source that was active before is still active (if there was no healthy daemon before: none is `permission_denied`); and the pid is the same 15 s later.
+
+`health` runs the same check without changing anything, and fails if any local source is `permission_denied`. Remote sources are not judged.
+
+**Every deploy restarts the daemon**, a docs-only merge included. `daemon install` stops every `tephrad` this user runs, not only the agent's, so it can also stop one started by hand or by a `cargo test` running at the same time.
+
+If the install or the check fails, and the installed files changed or the daemon no longer works, the hook restores the backup it took in this run, reloads the agent and checks again. Its last line says `restored and healthy` or `restore failed`, and the deploy still fails. With no backup from this run it restores nothing and prints the path of any older one. If `daemon install` was waiting on a signing prompt, unlock the keychain and queue a new deploy (`deploy.py request`).
+
+If the **first** deploy with these hooks fails, the previous commit has no hook, so the pipeline records the deploy as `failed` with a rollback-failed item. A failure inside the deploy hook is still restored as above; a failure only in the health hook is not repaired.
+
+Known limit: the check does not wait for indexing, so after an index schema bump the deploy passes while the sources are still being re-indexed.
+
+### Recovering by hand
+
+Put the backup back (check its date first: it is from the last deploy that found a healthy daemon):
+
+```sh
+launchctl bootout gui/$(id -u)/com.danrfletcher.tephrad
+cd ~/Library/Application\ Support/tephra/bin
+cp -p tephrad.previous tephrad.new && mv -f tephrad.new tephrad
+cp -p plist.previous ~/Library/LaunchAgents/com.danrfletcher.tephrad.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.danrfletcher.tephrad.plist
+```
+
+Or install an older commit from a separate worktree (leave the deploy checkout alone), then revert the bad change on `dev`, or the next deploy installs it again:
+
+```sh
+git worktree add ../tephra-recover <good commit>
+cd ../tephra-recover
+cargo build --release --locked
+./target/release/tephractl daemon install
+```
+
 ## Local clones of GitHub repos
 
 If a local source holds a git clone of a repo (its `origin` is on GitHub), the local clone wins: GitHub's copy of that repo is not indexed, and links written to the GitHub name open the local file. `tephractl source list` and `tephractl status` say what was skipped and where the local copy is.
