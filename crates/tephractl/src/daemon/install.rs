@@ -17,7 +17,8 @@
 //!    `~/Library/LaunchAgents` and `~/Library/Logs/tephra`;
 //! 5. `launchctl bootout` if the agent is loaded;
 //! 6. stop a hand-started tephrad (SIGTERM, wait up to 5 s for the
-//!    port), when the label is the default one;
+//!    port), when the label is the default one; a process that exits
+//!    on its own meanwhile (the booted-out daemon) is not an error;
 //! 7. `launchctl bootstrap` (on failure: bootout, retry once);
 //! 8. wait up to 10 s for an `access.json` written by the new pid.
 
@@ -598,8 +599,26 @@ fn port_listeners(runner: &mut dyn CommandRunner) -> Result<Vec<u32>> {
     Ok(parse_pids(&o.stdout))
 }
 
-/// Stops a `tephrad` that launchd doesn't manage (this runs after the
-/// agent was booted out, so any `tephrad` left is hand-started).
+/// The command name of `pid`, or `None` if there is no such process.
+fn process_name(runner: &mut dyn CommandRunner, pid: u32) -> Result<Option<String>> {
+    let o = runner.run(
+        PS,
+        &[
+            "-p".to_string(),
+            pid.to_string(),
+            "-o".to_string(),
+            "comm=".to_string(),
+        ],
+    )?;
+    let name = o.stdout.trim();
+    // `ps -p` exits 1 and prints nothing for a pid that isn't there.
+    Ok((o.code != Some(1) || !name.is_empty()).then(|| name.to_string()))
+}
+
+/// Stops a `tephrad` that launchd doesn't manage. This runs after the
+/// agent was booted out, but `bootout` can return before the old daemon
+/// has exited, so a `tephrad` found here may be gone a moment later:
+/// that is what was wanted, not a failure.
 ///
 /// A process holding the port that is *not* named `tephrad` is never
 /// signalled: install fails and names it instead.
@@ -619,39 +638,32 @@ fn stop_hand_started(runner: &mut dyn CommandRunner, uid: u32, out: &mut dyn Wri
         if targets.contains(&pid) {
             continue;
         }
-        let comm = runner.run(
-            PS,
-            &[
-                "-p".to_string(),
-                pid.to_string(),
-                "-o".to_string(),
-                "comm=".to_string(),
-            ],
-        )?;
-        let name = comm.stdout.trim();
-        let base = name.rsplit('/').next().unwrap_or(name);
+        let Some(name) = process_name(runner, pid)? else {
+            continue;
+        };
+        let base = name.rsplit('/').next().unwrap_or(&name);
         if base == "tephrad" {
             targets.push(pid);
         } else {
             return err(format!(
                 "127.0.0.1:{DEFAULT_PORT} is already in use by pid {pid} ({}), which is not tephrad; not touching it. The agent was written but not loaded.",
-                if name.is_empty() { "unknown process" } else { name }
+                if name.is_empty() { "unknown process" } else { &name }
             ));
         }
     }
-    if targets.is_empty() {
-        return Ok(());
-    }
-
     for pid in &targets {
         let _ = writeln!(out, "stopping hand-started tephrad (pid {pid})");
         let o = runner.run(KILL, &["-TERM".to_string(), pid.to_string()])?;
-        if !o.success() {
+        if !o.success() && process_name(runner, *pid)?.is_some() {
             return err(format!(
                 "couldn't stop hand-started tephrad (pid {pid}): {}. The agent was written but not loaded.",
                 o.first_line()
             ));
         }
+    }
+
+    if targets.is_empty() {
+        return Ok(());
     }
 
     for _ in 0..PORT_FREE_POLLS {
@@ -804,6 +816,10 @@ mod tests {
         /// repeats.
         lsof: VecDeque<Vec<u32>>,
         ps_comm: String,
+        /// pids that have exited by the time `ps` or `kill` sees them.
+        exited: Vec<u32>,
+        /// `kill` is refused for a process that is still there.
+        kill_refused: bool,
         key_paths: Vec<PathBuf>,
     }
 
@@ -822,6 +838,8 @@ mod tests {
                 pgrep: Vec::new(),
                 lsof: VecDeque::from([Vec::new()]),
                 ps_comm: "tephrad".to_string(),
+                exited: Vec::new(),
+                kill_refused: false,
                 key_paths: Vec::new(),
             }
         }
@@ -1026,8 +1044,23 @@ mod tests {
                         Mock::ok(&pids.iter().map(|p| format!("{p}\n")).collect::<String>())
                     }
                 }
-                "ps" => Mock::ok(&format!("{}\n", self.ps_comm)),
-                "kill" => Mock::ok(""),
+                "ps" => {
+                    if self.exited.contains(&args[1].parse().unwrap()) {
+                        Mock::fail(1, "")
+                    } else {
+                        Mock::ok(&format!("{}\n", self.ps_comm))
+                    }
+                }
+                "kill" => {
+                    let pid: u32 = args[1].parse().unwrap();
+                    if self.exited.contains(&pid) {
+                        Mock::fail(1, &format!("kill: {pid}: No such process"))
+                    } else if self.kill_refused {
+                        Mock::fail(1, &format!("kill: {pid}: Operation not permitted"))
+                    } else {
+                        Mock::ok("")
+                    }
+                }
                 other => panic!("unexpected call: {other} {args:?}"),
             })
         }
@@ -1323,6 +1356,53 @@ mod tests {
         );
         assert!(mock.position("kill") < mock.position("launchctl bootstrap"));
         assert_eq!(mock.count("kill"), 1);
+    }
+
+    #[test]
+    fn a_booted_out_daemon_that_exits_before_the_kill_does_not_fail_the_install() {
+        let f = fixture();
+        let mut mock = Mock::new(&f.layout);
+        run_install(&f, &mut mock).0.unwrap();
+        mock.calls.clear();
+        // Still listed by pgrep after bootout, gone when signalled.
+        mock.pgrep = vec![30836];
+        mock.exited = vec![30836];
+        let (result, out) = run_install(&f, &mut mock);
+        result.unwrap();
+
+        assert!(mock.position("launchctl bootout") < mock.position("kill"));
+        assert!(mock.position("kill") < mock.position("launchctl bootstrap"));
+        assert!(out.contains("installed, running (pid 4242)"), "{out}");
+    }
+
+    #[test]
+    fn a_port_listener_that_has_already_exited_is_not_taken_for_a_stranger() {
+        let f = fixture();
+        let mut mock = Mock::new(&f.layout);
+        mock.identity_present = true;
+        mock.lsof = VecDeque::from([vec![900], Vec::new()]);
+        mock.exited = vec![900];
+        run_install(&f, &mut mock).0.unwrap();
+
+        assert_eq!(mock.count("kill"), 0);
+        assert_eq!(mock.count("launchctl bootstrap"), 1);
+    }
+
+    #[test]
+    fn a_refused_kill_of_a_live_tephrad_still_fails_the_install() {
+        let f = fixture();
+        let mut mock = Mock::new(&f.layout);
+        mock.identity_present = true;
+        mock.pgrep = vec![777];
+        mock.kill_refused = true;
+        let message = run_install(&f, &mut mock).0.unwrap_err().0;
+
+        assert!(
+            message.contains("couldn't stop hand-started tephrad (pid 777)"),
+            "{message}"
+        );
+        assert!(message.contains("Operation not permitted"), "{message}");
+        assert_eq!(mock.count("launchctl bootstrap"), 0);
     }
 
     #[test]
