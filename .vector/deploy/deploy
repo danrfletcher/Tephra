@@ -1,0 +1,157 @@
+#!/bin/bash
+# Deploy hook: build this checkout, install and restart tephrad, check it,
+# and put the previous daemon back if that fails. cwd is the checkout.
+# The pipeline's runner kills the hook after 1200 s.
+
+set -u
+SECONDS=0
+
+if [ -z "${VECTOR_DEPLOY_SHA:-}" ]; then
+  echo "deploy: VECTOR_DEPLOY_SHA is not set; nothing done" >&2
+  exit 1
+fi
+
+# shellcheck source=check.sh
+. "$(cd "$(dirname "$0")" && pwd)/check.sh"
+
+INSTALL_LIMIT=${DEPLOY_HOOK_INSTALL_LIMIT:-120}
+BUILD_BUDGET=${DEPLOY_HOOK_BUILD_BUDGET:-900}
+BOOTSTRAP_LIMIT=${DEPLOY_HOOK_BOOTSTRAP_LIMIT:-20}
+
+LABEL=com.danrfletcher.tephrad
+BINARY="$HOME/Library/Application Support/tephra/bin/tephrad"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+BINARY_BACKUP="$BINARY.previous"
+PLIST_BACKUP="$HOME/Library/Application Support/tephra/bin/plist.previous"
+
+CARGO=$(command -v cargo) || CARGO="$HOME/.cargo/bin/cargo"
+if [ ! -x "$CARGO" ]; then
+  echo "deploy: cargo is neither on PATH nor at ~/.cargo/bin/cargo; nothing done" >&2
+  exit 1
+fi
+
+# `daemon install` creates the signing identity when it finds none. That
+# needs someone to approve it, and the watchdog killing it part-way would
+# skip tephractl's cleanup: the unencrypted key could stay in TMPDIR, and a
+# half-made identity would be taken for a whole one next time. So the hook
+# only installs where tephractl's own lookup already finds the identity.
+if ! run_limited "$CALL_LIMIT" security find-certificate -c "Tephra Local" >/dev/null 2>&1; then
+  echo "deploy: no \"Tephra Local\" signing identity found; nothing done. Run tephractl daemon install once by hand in Terminal (README, Deploying from dev), then queue a new deploy (deploy.py request)." >&2
+  exit 1
+fi
+
+if ! "$CARGO" build --release --locked; then
+  echo "deploy: the build failed; the installed daemon is untouched" >&2
+  exit 1
+fi
+
+# Copies both files beside their backup names before renaming either, so a
+# failed copy never leaves a mismatched pair.
+save_backup() {
+  cp -p "$BINARY" "$BINARY_BACKUP.tmp" &&
+    cp -p "$PLIST" "$PLIST_BACKUP.tmp" &&
+    mv -f "$BINARY_BACKUP.tmp" "$BINARY_BACKUP" &&
+    mv -f "$PLIST_BACKUP.tmp" "$PLIST_BACKUP"
+}
+
+# A backup is only taken of a daemon that works, and only a backup taken by
+# this run is ever restored.
+HEALTHY_BEFORE=0
+ACTIVE_BEFORE=
+if [ -f "$BINARY" ] && [ -f "$PLIST" ] && hook_check none_denied; then
+  ACTIVE_BEFORE=$LOCAL_ACTIVE
+  if ! save_backup; then
+    echo "deploy: could not back up the installed daemon; not installing" >&2
+    exit 1
+  fi
+  HEALTHY_BEFORE=1
+  echo "deploy: the installed daemon is healthy; backed it up"
+else
+  echo "deploy: no healthy installed daemon; no backup taken"
+fi
+
+check_new() {
+  if [ "$HEALTHY_BEFORE" = 1 ]; then
+    hook_check required "$ACTIVE_BEFORE"
+  else
+    hook_check none_denied
+  fi
+}
+
+if [ "$SECONDS" -gt "$BUILD_BUDGET" ]; then
+  echo "deploy: more than $BUILD_BUDGET s used before the install; not installing" >&2
+  exit 1
+fi
+
+restore_files() {
+  cp -p "$BINARY_BACKUP" "$BINARY.restore" &&
+    mv -f "$BINARY.restore" "$BINARY" &&
+    cp -p "$PLIST_BACKUP" "$PLIST.restore" &&
+    mv -f "$PLIST.restore" "$PLIST"
+}
+
+# Bootout then bootstrap: `kickstart` would keep the loaded job definition
+# and never read the restored plist.
+reload_agent() {
+  local domain deadline
+  domain="gui/$(id -u)"
+  if run_limited "$CALL_LIMIT" launchctl print "$domain/$LABEL" >/dev/null 2>&1; then
+    run_limited "$CALL_LIMIT" launchctl bootout "$domain/$LABEL"
+  fi
+  deadline=$((SECONDS + BOOTSTRAP_LIMIT))
+  until run_limited "$CALL_LIMIT" launchctl bootstrap "$domain" "$PLIST"; do
+    [ "$SECONDS" -ge "$deadline" ] && return 1
+    run_limited "$CALL_LIMIT" launchctl bootout "$domain/$LABEL" >/dev/null 2>&1
+    sleep 1
+  done
+}
+
+# Ends the hook. The last line says how the restore went.
+restore() {
+  echo "deploy: restoring the previous daemon"
+  if ! restore_files; then
+    echo "deploy: could not copy the backup back"
+  elif ! reload_agent; then
+    echo "deploy: launchctl bootstrap kept failing"
+  elif ! hook_check required "$ACTIVE_BEFORE"; then
+    echo "deploy: the restored daemon fails the check: $CHECK_WHY"
+  else
+    echo "restored and healthy"
+    exit 1
+  fi
+  echo "restore failed"
+  exit 1
+}
+
+run_limited "$INSTALL_LIMIT" "$CLI" daemon install
+install_code=$?
+
+if [ "$install_code" = 0 ]; then
+  if check_new; then
+    echo "deploy: ok, $VECTOR_DEPLOY_SHA is installed and healthy"
+    exit 0
+  fi
+  echo "deploy: the new daemon fails the check: $CHECK_WHY"
+elif [ "$TIMED_OUT" = 1 ]; then
+  echo "deploy: daemon install did not finish within $INSTALL_LIMIT s and was stopped. If macOS was waiting on a signing prompt, unlock the keychain, then queue a new deploy (deploy.py request)."
+else
+  echo "deploy: daemon install failed (exit $install_code)"
+fi
+
+if [ "$HEALTHY_BEFORE" = 0 ]; then
+  echo "deploy: no backup was saved by this run; nothing restored"
+  for backup in "$BINARY_BACKUP" "$PLIST_BACKUP"; do
+    [ -f "$backup" ] && echo "deploy: an older backup is at $backup"
+  done
+  exit 1
+fi
+
+# A failed install that changed nothing and left the daemon working needs no
+# restore. A failed check after a successful install always does.
+if [ "$install_code" != 0 ] &&
+  cmp -s "$BINARY" "$BINARY_BACKUP" && cmp -s "$PLIST" "$PLIST_BACKUP" &&
+  check_new; then
+  echo "deploy: the installed files are unchanged and the old daemon is healthy; nothing to restore"
+  exit 1
+fi
+restore

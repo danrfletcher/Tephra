@@ -1,0 +1,18 @@
+#!/bin/bash
+# Health hook: exits 0 only when the running tephrad passes the check in
+# check.sh. Read-only. cwd is the checkout.
+
+set -u
+
+# shellcheck source=check.sh
+. "$(cd "$(dirname "$0")" && pwd)/check.sh"
+
+if [ ! -x "$CLI" ]; then
+  echo "health: $CLI is missing" >&2
+  exit 1
+fi
+if ! hook_check none_denied; then
+  echo "health: failed: $CHECK_WHY" >&2
+  exit 1
+fi
+echo "health: ok (pid $CHECK_PID)"

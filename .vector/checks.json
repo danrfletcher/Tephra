@@ -6,6 +6,11 @@
       "why": "Tests scripts/linux-tephrad.sh argument handling, exit codes, --help and refusals against a stubbed docker, so it needs no Docker or container."
     },
     {
+      "name": "deploy hook script tests",
+      "cmd": "scripts/tests/deploy-hook.test.sh",
+      "why": "Tests .vector/deploy/deploy and health (backup, restore, watchdogs, exit codes) in a temp HOME with stubbed cargo, launchctl and tephractl."
+    },
+    {
       "name": "cargo fmt",
       "cmd": "cargo fmt --all -- --check",
       "why": "Every PR must be formatted."
